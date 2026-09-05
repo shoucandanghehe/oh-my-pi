@@ -24,6 +24,7 @@ import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as clipboardUtils from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -118,10 +119,28 @@ describe("InputController.handleImagePaste smart-paste fallback", () => {
 		expect(t.editor.richText()).toEqual(["copied text\nsecond line"]);
 		expect(t.ctx.showStatus).not.toHaveBeenCalled();
 	});
+
+	it("restores matching RichText from the snapshot before its bitmap fallback", async () => {
+		vi.spyOn(clipboardUtils, "copyToClipboard").mockResolvedValue(undefined);
+		const rich: RichTextPart[] = ["before\n", { type: "md", data: "**bold**" }, " after"];
+		const t = createContext({
+			...EMPTY_CLIPBOARD,
+			readContent: async () => ({
+				image: ICON,
+				text: "before\r\n**bold** after",
+				fileUrls: [],
+			}),
+		});
+		await t.controller.copyRichText(rich);
+
+		expect(await t.controller.handleImagePaste()).toBe(true);
+		expect(t.editor.richText()).toEqual(rich);
+		expect(t.editor.pendingImages).toEqual([]);
+	});
 });
 
 describe("InputController protected paste", () => {
-	it("holds Enter until a detected credential is represented by a session-only atom", async () => {
+	it.each(["bracketed paste", "clipboard snapshot"])("protects credentials before Enter after %s", async source => {
 		using dir = TempDir.createSync("@omp-input-secret-");
 		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
 		const settings = Settings.isolated({ "secrets.enabled": "auto" });
@@ -144,7 +163,11 @@ describe("InputController protected paste", () => {
 				return "";
 			});
 			const t = createInputContext({ ctx: { settings, session, onInputCallback, showHookInput } });
-			const controller = new InputController(t.ctx);
+			const text = `Use ${credential} for this request.`;
+			const controller = new InputController(t.ctx, {
+				...EMPTY_CLIPBOARD,
+				readContent: async () => ({ image: null, text, fileUrls: [] }),
+			});
 			controller.setupKeyHandlers();
 			controller.setupEditorSubmitHandler();
 
@@ -156,7 +179,7 @@ describe("InputController protected paste", () => {
 				displayedBeforeEnter = t.editor.text();
 				return replay(event);
 			};
-			t.paste(`Use ${credential} for this request.`);
+			const pending = source === "bracketed paste" ? t.paste(text) : controller.handleImagePaste();
 			expect(t.press("enter")).toBe("intercepted");
 			await naming.entered;
 			expect(t.editor.text()).not.toContain(credential);
@@ -166,6 +189,7 @@ describe("InputController protected paste", () => {
 			const submitted = nextCall(onInputCallback);
 			naming.release();
 			await submitted;
+			await pending;
 			const [registered] = session.obfuscator?.getNamedSecrets() ?? [];
 			expect(registered).toMatchObject({ ephemeral: true, n: 1 });
 			const placeholder = registered && session.obfuscator?.placeholderForNamedSecret(registered.id);
@@ -287,6 +311,21 @@ describe("InputController.handleImagePaste image files on the clipboard", () => 
 		expect(t.editor.pendingImages).toHaveLength(images);
 		expect(t.editor.pendingImages[0]?.type).toBe("image");
 		expect(t.ctx.showStatus).not.toHaveBeenCalledWith("Clipboard is empty");
+	});
+
+	it("uses one snapshot when its clipboard image path has disappeared", async () => {
+		const readImage = vi.fn(async () => ICON);
+		const readText = vi.fn(async () => "later clipboard");
+		const readContent = vi.fn(async () => ({ image: null, text: file("vanished.png"), fileUrls: [] }));
+		const t = createContext({ readImage, readText, readContent });
+
+		expect(await t.controller.handleImagePaste()).toBe(true);
+		expect(readContent).toHaveBeenCalledTimes(1);
+		expect(readImage).not.toHaveBeenCalled();
+		expect(readText).not.toHaveBeenCalled();
+		expect(t.status()).toContain("Image not found at");
+		expect(t.editor.pendingImages).toEqual([]);
+		expect(t.editor.text()).toBe("");
 	});
 
 	it("attaches the file bytes, not the co-advertised Finder icon bitmap, but falls to the bitmap for a non-image file URL", async () => {
