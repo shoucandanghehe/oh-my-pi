@@ -48,6 +48,7 @@ import { vi } from "bun:test";
 import type { FigureCell } from "../../src/ui/transcript/figures/svg";
 import { isSettingsInitialized, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { TerminalActivityController } from "@oh-my-pi/pi-coding-agent/modes/controllers/terminal-activity-controller";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPDroppedServer } from "@oh-my-pi/pi-coding-agent/mcp/transforms";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
@@ -57,6 +58,7 @@ import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-m
 import {
 	cfgDisplayRequestStatusDelaySeconds,
 	cfgTerminalShowImages,
+	cfgTerminalShowProgress,
 	type ToolActivityMode,
 	usageItems,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -90,7 +92,10 @@ export type Deep<T> = T extends AnyFn | RichTextNode | readonly RichText[]
 		? { [K in keyof T]?: Deep<T[K]> }
 		: T;
 
-export type ContextOverrides = Omit<Deep<InteractiveModeContext>, "viewSession"> & { viewSession?: Deep<AgentSession> };
+export type ContextOverrides = Omit<Deep<InteractiveModeContext>, "viewSession"> & {
+	viewSession?: Deep<AgentSession>;
+	terminalProgress?: (active: boolean) => void;
+};
 export type SessionOverrides = Deep<AgentSession>;
 export type McpManagerOverrides = Deep<MCPManager>;
 
@@ -264,6 +269,7 @@ const RESOLVED_AHEAD: Record<string, true> = {
 	viewSession: true,
 	sessionManager: true,
 	settings: true,
+	terminalProgress: true,
 };
 
 /** Build a controller-ready context; see the module doc for override semantics. */
@@ -319,7 +325,11 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		addGlobalKeyHandler: vi.fn((handler: (key: KeyEvent) => boolean) => register(input.globalKeys, handler)),
 		suspend: <R>(run: () => Promise<R>) => run(),
 		dialogVim: vi.fn(() => undefined),
-		setTerminalProgress: vi.fn(),
+		terminalActivity: new TerminalActivityController({
+			isProgressEnabled: () => cfgTerminalShowProgress.get(contextSettings),
+			setProgress: overrides.terminalProgress ?? vi.fn(),
+			setTitleState: vi.fn(),
+		}),
 		showEditorAreaDialog: vi.fn((factory: () => JSXNode, options?: OverlayOptions) => {
 			editorAreaDialog = shell.overlays.show(factory, options);
 			return editorAreaDialog;

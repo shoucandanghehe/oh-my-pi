@@ -41,9 +41,9 @@ async function createModeWithExtension(on: (pi: ExtensionAPI) => void): Promise<
 
 describe("session teardown ordering", () => {
 	it("clears terminal progress, OSC 7501 status, and background compaction on session replacement", async () => {
-		const h = await createModeHarness();
+		const h = await createModeHarness({ startTerminal: true });
 		try {
-			const setTerminalProgressSpy = spyOn(h.mode, "setTerminalProgress");
+			const setTerminalProgressSpy = spyOn(h.mode.shell.host!.driver, "setProgress");
 			const setRunStatusSpy = spyOn(runStatus, "setRunStatus");
 			const prevTermProgram = Bun.env.TERM_PROGRAM;
 			Bun.env.TERM_PROGRAM = "tern";
@@ -68,9 +68,9 @@ describe("session teardown ordering", () => {
 	});
 
 	it("preserves a focused running subagent's terminal progress and run status on non-replacement clearTransientSessionUi", async () => {
-		const h = await createModeHarness();
+		const h = await createModeHarness({ startTerminal: true });
 		try {
-			const setTerminalProgressSpy = spyOn(h.mode, "setTerminalProgress");
+			const setTerminalProgressSpy = spyOn(h.mode.shell.host!.driver, "setProgress");
 			const setRunStatusSpy = spyOn(runStatus, "setRunStatus");
 			const subagentView = {
 				isStreaming: true,
@@ -274,7 +274,7 @@ describe("session teardown ordering", () => {
 		Bun.env.TERM_PROGRAM = "tern";
 		try {
 			await h.mode.init({ suppressWelcomeIntro: true });
-			const setTerminalProgressSpy = spyOn(h.mode, "setTerminalProgress");
+			const setTerminalProgressSpy = spyOn(h.mode.shell.host!.driver, "setProgress");
 			const listeners: Array<(event: Parameters<Parameters<typeof h.session.subscribe>[0]>[0]) => void> = [];
 			const origSubscribe = h.session.subscribe.bind(h.session);
 			spyOn(h.session, "subscribe").mockImplementation(listener => {
@@ -403,7 +403,7 @@ describe("session teardown ordering", () => {
 			await h.mode.init({ suppressWelcomeIntro: true });
 			const guest = new CollabGuestLink(h.mode);
 			h.mode.setCollabGuest(guest);
-			const setTerminalProgressSpy = spyOn(h.mode, "setTerminalProgress");
+			const setTerminalProgressSpy = spyOn(h.mode.shell.host!.driver, "setProgress");
 			const setRunStatusSpy = spyOn(runStatus, "setRunStatus");
 
 			await h.mode.eventController.dispatchMainEvent({ type: "agent_start" });
