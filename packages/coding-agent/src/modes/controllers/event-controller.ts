@@ -79,7 +79,6 @@ import {
 	cfgDisplaySmoothStreaming,
 	cfgErrorNotify,
 	cfgTerminalShowImages,
-	cfgTerminalShowProgress,
 	usageItems,
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
@@ -485,7 +484,6 @@ export class EventController {
 	#toolArgsReveal: ToolArgsRevealController;
 	#prevHideThinking = false;
 	#handlers: AgentSessionEventHandlers;
-	#terminalProgressActive = false;
 	/**
 	 * The main session's run is open, from its `agent_start` until its end settles
 	 * ({@link #settleMainRun}). Tracked by the main-session subscription whatever
@@ -717,9 +715,9 @@ export class EventController {
 		this.#streamingReveal.stop();
 		this.#toolArgsReveal.stop();
 		this.composerPrediction.cancel();
-		this.#setTerminalProgress(false);
 		this.#unwatchMainRun?.();
 		this.#unwatchMainRun = undefined;
+		this.ctx.terminalActivity.release(this);
 		this.#clearIrcExpiry();
 	}
 
@@ -1482,7 +1480,11 @@ export class EventController {
 	 * auto-compaction, or a focused subagent's own.
 	 */
 	#syncTerminalProgress(): void {
-		this.#setTerminalProgress(this.#mainRunning || this.#mainCompacting || this.#viewRunning || this.#viewCompacting);
+		if (this.#mainRunning || this.#mainCompacting || this.#viewRunning || this.#viewCompacting) {
+			this.ctx.terminalActivity.set(this, "working");
+		} else {
+			this.ctx.terminalActivity.release(this);
+		}
 	}
 
 	/**
@@ -1783,24 +1785,6 @@ export class EventController {
 
 		const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;
 		await run(event);
-	}
-
-	#setTerminalProgress(active: boolean): void {
-		if (active) {
-			// Tern reads the progress as the pane's busy state (its tab's live
-			// dot), so it gets it whatever the setting says. Tern's panes carry
-			// `KITTY_WINDOW_ID`, so the terminal identity says kitty there.
-			const wanted =
-				Bun.env.TERM_PROGRAM?.toLowerCase() === "tern" ||
-				(this.ctx.settings ? cfgTerminalShowProgress.get(this.ctx.settings) : undefined) === true;
-			if (this.#terminalProgressActive || !wanted) return;
-			this.ctx.setTerminalProgress(true);
-			this.#terminalProgressActive = true;
-			return;
-		}
-		if (!this.#terminalProgressActive) return;
-		this.ctx.setTerminalProgress(false);
-		this.#terminalProgressActive = false;
 	}
 
 	/**
@@ -3593,7 +3577,9 @@ export class EventController {
 			this.ctx.showWarning(`${label("pending")} failed; continuing without maintenance`);
 		}
 		this.ctx.syncComposerState();
-		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
+		if (main) {
+			await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
+		}
 		this.#ensureWorkingLoaderWhileStreaming();
 	}
 

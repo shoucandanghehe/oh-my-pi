@@ -178,7 +178,7 @@ describe("collab guest extension lifecycle mirror", () => {
 		cfgTerminalShowProgress.set(settings, true);
 		const report = spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		const setProgress = vi.fn((_busy: boolean) => {});
-		const controller = new EventController(createInteractiveModeContext({ setTerminalProgress: setProgress }));
+		const controller = new EventController(createInteractiveModeContext({ terminalProgress: setProgress }));
 		const room = await openRoom({ eventController: controller });
 		sendEvents(room, { type: "agent_start" });
 		await room.barrier();
@@ -198,7 +198,7 @@ describe("collab guest extension lifecycle mirror", () => {
 		cfgTerminalShowProgress.set(settings, true);
 		const report = spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		const setProgress = vi.fn((_busy: boolean) => {});
-		const controller = new EventController(createInteractiveModeContext({ setTerminalProgress: setProgress }));
+		const controller = new EventController(createInteractiveModeContext({ terminalProgress: setProgress }));
 		const room = await openRoom({ eventController: controller });
 		sendEvents(room, { type: "agent_start" });
 		await room.barrier();
@@ -323,7 +323,7 @@ describe("collab guest compaction and leave reconciliation", () => {
 		cfgTerminalShowProgress.set(settings, true);
 		const setProgress = vi.fn((_busy: boolean) => {});
 		const ctx = createInteractiveModeContext({
-			setTerminalProgress: setProgress,
+			terminalProgress: setProgress,
 		});
 		const controller = new EventController(ctx);
 		const clearWorking = vi.fn(() => true);
