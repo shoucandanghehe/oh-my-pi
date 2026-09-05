@@ -85,6 +85,7 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 	return {
 		...btwShellMembers(new Shell()),
 		keybindings: KeybindingsManager.inMemory(),
+		terminalActivity: { set: vi.fn(), release: vi.fn() },
 		session,
 		settings: Settings.isolated(settings),
 		sessionManager: {
