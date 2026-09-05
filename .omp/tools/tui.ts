@@ -57,10 +57,7 @@ interface ToolUpdate {
 	details?: Record<string, unknown>;
 }
 interface ToolResult {
-	content: (
-		| { type: "text"; text: string }
-		| { type: "image"; data: string; mimeType: string }
-	)[];
+	content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[];
 	details?: Record<string, unknown>;
 }
 
@@ -103,16 +100,15 @@ export interface TuiParams {
 
 // ─── VT screen emulator ──────────────────────────────────────────────────────
 
-/** Lazily loaded kitty-vt-wasm module: a missing install degrades `start`, not module load. */
+/** Runtime-resolved because compiled OMP hosts cannot resolve project packages while importing custom tools. */
 let vtApi: Promise<typeof KittyVt> | null = null;
 
-function loadVt() {
-	// Lazy import: a missing optional install must degrade `start`, not fail tool load.
-	vtApi ??= import("kitty-vt-wasm").catch((error) => {
+export function loadVt(
+	modulePath = resolve(import.meta.dir, "../../node_modules/kitty-vt-wasm/dist/index.js"),
+): Promise<typeof KittyVt> {
+	vtApi ??= (import(modulePath) as Promise<typeof KittyVt>).catch(error => {
 		vtApi = null;
-		throw new Error(
-			`screen emulation needs kitty-vt-wasm — run \`bun install\` in .omp/tools (${error})`,
-		);
+		throw new Error(`screen emulation needs kitty-vt-wasm — run \`bun install\` in the project root (${error})`);
 	});
 	return vtApi;
 }
@@ -194,18 +190,16 @@ async function loadCanvas() {
 	if (canvasApi) return canvasApi;
 	let mod: typeof CanvasModule;
 	try {
-		// Lazy import: a missing optional install must degrade `shot`, not fail tool load.
-		mod = await import("@napi-rs/canvas");
+		// Canvas stays optional, but compiled hosts still need an absolute project dependency path.
+		const modulePath = resolve(import.meta.dir, "../../node_modules/@napi-rs/canvas/index.js");
+		mod = (await import(modulePath)) as typeof CanvasModule;
 	} catch (error) {
-		throw new Error(
-			`shot needs @napi-rs/canvas — run \`bun install\` in .omp/tools (${error})`,
-		);
+		throw new Error(`shot needs @napi-rs/canvas — run \`bun install\` at the repository root (${error})`);
 	}
-	const families = mod.GlobalFonts.families.map((entry) => entry.family);
+	const families = mod.GlobalFonts.families.map(entry => entry.family);
 	const stack = ["Menlo"];
 	const nerd =
-		families.find((family) => /nerd font mono/i.test(family)) ??
-		families.find((family) => /nerd font/i.test(family));
+		families.find(family => /nerd font mono/i.test(family)) ?? families.find(family => /nerd font/i.test(family));
 	if (nerd) stack.push(nerd);
 	for (const wanted of [
 		"Apple Braille",
@@ -220,7 +214,7 @@ async function loadCanvas() {
 	canvasApi = {
 		create: mod.createCanvas,
 		load: mod.loadImage,
-		stack: stack.map((family) => `"${family}"`).join(", "),
+		stack: stack.map(family => `"${family}"`).join(", "),
 	};
 	return canvasApi;
 }
@@ -270,7 +264,7 @@ export class Screen {
 		this.#term = term;
 	}
 
-	/** Loads the wasm module (cached process-wide) and allocates a terminal. */
+	/** Loads the project-resolved wasm module once and allocates a terminal. */
 	static async create(cols: number, rows: number): Promise<Screen> {
 		const vt = await loadVt();
 		const term = await vt.KittyTerminal.create({
@@ -279,10 +273,10 @@ export class Screen {
 			scrollback: 2000,
 		});
 		const screen = new Screen(term);
-		term.onOutput = (bytes) => screen.onReply?.(bytes);
+		term.onOutput = bytes => screen.onReply?.(bytes);
 		// Image transmissions are kept for `shot`; the handler also keeps
 		// core logs and other host events off the host's stderr.
-		term.onEvent = (event) => {
+		term.onEvent = event => {
 			if (event.type === "graphics_command") screen.#graphics(event);
 		};
 		return screen;
@@ -309,10 +303,7 @@ export class Screen {
 		if (cmd.payload) pending.chunks.push(Buffer.from(cmd.payload, "base64"));
 		if (cmd.more) return;
 		this.#pending = null;
-		let bytes: Buffer =
-			pending.chunks.length === 1
-				? pending.chunks[0]
-				: Buffer.concat(pending.chunks);
+		let bytes: Buffer = pending.chunks.length === 1 ? pending.chunks[0] : Buffer.concat(pending.chunks);
 		if (pending.compressed) {
 			try {
 				bytes = inflateSync(bytes);
@@ -368,8 +359,7 @@ export class Screen {
 		}
 		const channels = image.format === 24 ? 3 : 4;
 		const { width, height } = image;
-		if (!width || !height || image.bytes.length < width * height * channels)
-			return null;
+		if (!width || !height || image.bytes.length < width * height * channels) return null;
 		const off = create(width, height);
 		const ctx = off.getContext("2d");
 		const data = ctx.createImageData(width, height);
@@ -396,13 +386,10 @@ export class Screen {
 		if (history > 0) {
 			const total = term.scrollbackLength;
 			for (let i = Math.max(0, total - history); i < total; i++) {
-				out.push(
-					`┆${(term.scrollbackLine(i) ?? "").replace(PLACEHOLDER_RE, "▒")}`,
-				);
+				out.push(`┆${(term.scrollbackLine(i) ?? "").replace(PLACEHOLDER_RE, "▒")}`);
 			}
 		}
-		for (let y = 0; y < term.rows; y++)
-			out.push(`│${term.line(y).replace(PLACEHOLDER_RE, "▒")}`);
+		for (let y = 0; y < term.rows; y++) out.push(`│${term.line(y).replace(PLACEHOLDER_RE, "▒")}`);
 		return out.join("\n");
 	}
 
@@ -467,11 +454,7 @@ export class Screen {
 					// Image placeholder: fg encodes the image id, combining
 					// diacritics the tile row/col; omitted diacritics continue
 					// the previous cell's run (kitty spec).
-					const id = cell.fg
-						? "rgb" in cell.fg
-							? cell.fg.rgb
-							: cell.fg.index
-						: 0;
+					const id = cell.fg ? ("rgb" in cell.fg ? cell.fg.rgb : cell.fg.index) : 0;
 					const row = rowcolIndex.get(cell.combining[0]?.codePointAt(0) ?? -1);
 					const col = rowcolIndex.get(cell.combining[1]?.codePointAt(0) ?? -1);
 					const prev = holders.at(-1);
@@ -501,11 +484,8 @@ export class Screen {
 		}
 		// Decode every image referenced by a placement or placeholder cell.
 		const placements = term.graphicsPlacements();
-		const drawable = new Map<
-			number,
-			CanvasModule.Image | CanvasModule.Canvas
-		>();
-		const wanted = new Set(holders.map((holder) => holder.id));
+		const drawable = new Map<number, CanvasModule.Image | CanvasModule.Canvas>();
+		const wanted = new Set(holders.map(holder => holder.id));
 		for (const placement of placements) {
 			if (!placement.unicodePlacement) wanted.add(placement.imageId);
 		}
@@ -515,9 +495,7 @@ export class Screen {
 			const image = await this.#decodeImage(create, load, stored);
 			if (image) drawable.set(id, image);
 		}
-		const direct = placements
-			.filter((placement) => !placement.unicodePlacement)
-			.sort((a, b) => a.zIndex - b.zIndex);
+		const direct = placements.filter(placement => !placement.unicodePlacement).sort((a, b) => a.zIndex - b.zIndex);
 		const drawDirect = (placement: (typeof direct)[number]) => {
 			const image = drawable.get(placement.imageId);
 			if (!image) return;
@@ -525,29 +503,11 @@ export class Screen {
 			// assumes 10x20px cells when sizing them.
 			const spanCols = placement.numCols || Math.ceil(image.width / 10);
 			const spanRows = placement.numRows || Math.ceil(image.height / 20);
-			ctx.drawImage(
-				image,
-				placement.col * CW,
-				placement.row * CH,
-				spanCols * CW,
-				spanRows * CH,
-			);
+			ctx.drawImage(image, placement.col * CW, placement.row * CH, spanCols * CW, spanRows * CH);
 		};
 		// kitty z-order: negative z-index draws under text, the rest above.
-		for (const placement of direct)
-			if (placement.zIndex < 0) drawDirect(placement);
-		for (const {
-			px,
-			py,
-			ch,
-			fg,
-			deco,
-			bold,
-			italic,
-			underline,
-			strike,
-			span,
-		} of cells) {
+		for (const placement of direct) if (placement.zIndex < 0) drawDirect(placement);
+		for (const { px, py, ch, fg, deco, bold, italic, underline, strike, span } of cells) {
 			if (underline) {
 				// Coarse style fidelity: double gets two bars; straight,
 				// curly, dotted, and dashed all render as one.
@@ -586,22 +546,15 @@ export class Screen {
 				}
 				continue;
 			}
-			ctx.font =
-				`${italic ? "italic " : ""}${bold ? "bold " : ""}` +
-				`${FONT_PX}px ${stack}`;
+			ctx.font = `${italic ? "italic " : ""}${bold ? "bold " : ""}` + `${FONT_PX}px ${stack}`;
 			ctx.fillText(ch, px, py + BASELINE);
 		}
-		for (const placement of direct)
-			if (placement.zIndex >= 0) drawDirect(placement);
+		for (const placement of direct) if (placement.zIndex >= 0) drawDirect(placement);
 		// Placeholder tiles: scale each image to its virtual grid (or the max
 		// extent seen) and draw the cell's slice.
 		const grids = new Map<number, { cols: number; rows: number }>();
 		for (const placement of placements) {
-			if (
-				placement.unicodePlacement &&
-				placement.numCols &&
-				placement.numRows
-			) {
+			if (placement.unicodePlacement && placement.numCols && placement.numRows) {
 				grids.set(placement.imageId, {
 					cols: placement.numCols,
 					rows: placement.numRows,
@@ -620,17 +573,7 @@ export class Screen {
 			if (!image || !grid) continue;
 			const sw = image.width / grid.cols;
 			const sh = image.height / grid.rows;
-			ctx.drawImage(
-				image,
-				holder.col * sw,
-				holder.row * sh,
-				sw,
-				sh,
-				holder.px,
-				holder.py,
-				CW,
-				CH,
-			);
+			ctx.drawImage(image, holder.col * sw, holder.row * sh, sw, sh, holder.px, holder.py, CW, CH);
 		}
 		const cursor = term.cursor;
 		if (cursor.visible) {
@@ -699,11 +642,7 @@ function capture(session: Session, chunk: Uint8Array) {
 	}
 }
 
-function connectSocket(
-	session: Session,
-	path: string,
-	timeoutMs: number,
-): Promise<boolean> {
+function connectSocket(session: Session, path: string, timeoutMs: number): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	const { promise, resolve } = Promise.withResolvers<boolean>();
 	const attempt = async () => {
@@ -714,8 +653,7 @@ function connectSocket(
 				timeoutMs: Math.max(1, Math.min(1_000, deadline - Date.now())),
 			});
 		} catch {
-			if (Date.now() >= deadline || session.exit !== null || session.closed)
-				resolve(false);
+			if (Date.now() >= deadline || session.exit !== null || session.closed) resolve(false);
 			else setTimeout(attempt, 150);
 			return;
 		}
@@ -725,7 +663,7 @@ function connectSocket(
 			return;
 		}
 		conn.start(
-			(frame) => {
+			frame => {
 				const waiter = session.waiters.shift();
 				if (!waiter) return;
 				clearTimeout(waiter.timer);
@@ -761,10 +699,9 @@ function request(
 			),
 		);
 	}
-	const { promise, resolve, reject } =
-		Promise.withResolvers<Record<string, unknown>>();
+	const { promise, resolve, reject } = Promise.withResolvers<Record<string, unknown>>();
 	const timer = setTimeout(() => {
-		const index = session.waiters.findIndex((waiter) => waiter.timer === timer);
+		const index = session.waiters.findIndex(waiter => waiter.timer === timer);
 		if (index >= 0) session.waiters.splice(index, 1);
 		reject(new Error(`debug request timed out: ${JSON.stringify(body)}`));
 	}, timeoutMs);
@@ -856,18 +793,14 @@ function screenshotText(response: Record<string, unknown>): string {
 		`── viewport (window_top=${response.window_top}` +
 		`${response.alt_screen ? ", alt screen" : ""}` +
 		`${response.cursor ? `, cursor=${JSON.stringify(response.cursor)}` : ""}) ──`;
-	return `${header}\n${lines.map((line) => `│${line}`).join("\n")}`;
+	return `${header}\n${lines.map(line => `│${line}`).join("\n")}`;
 }
 
 /**
  * After-input screenshot: the renderer's viewport when a debug socket exists
  * (and answers), else the emulator's screen.
  */
-async function settled(
-	session: Session,
-	note: string,
-	waitMs = 180,
-): Promise<string> {
+async function settled(session: Session, note: string, waitMs = 180): Promise<string> {
 	await sleep(waitMs);
 	if (session.sock) {
 		try {
@@ -895,9 +828,7 @@ function renderTree(node: unknown, depth: number, out: string[]) {
 	out.push(
 		"  ".repeat(depth) +
 			`${field(node, "kind")}${typeof id === "string" ? `#${id}` : ""}` +
-			(Array.isArray(rect)
-				? ` [${rect[0]},${rect[1]} ${rect[2]}x${rect[3]}]`
-				: "") +
+			(Array.isArray(rect) ? ` [${rect[0]},${rect[1]} ${rect[2]}x${rect[3]}]` : "") +
 			(flags ? `  ${flags}` : ""),
 	);
 	const children = field(node, "children");
@@ -937,8 +868,7 @@ function visible(bytes: Buffer): string {
 		if (byte === 0x1b) out += "\\e";
 		else if (byte === 0x0a) out += "\n";
 		else if (byte === 0x0d) out += "\\r";
-		else if (byte < 0x20 || byte === 0x7f)
-			out += `\\x${byte.toString(16).padStart(2, "0")}`;
+		else if (byte < 0x20 || byte === 0x7f) out += `\\x${byte.toString(16).padStart(2, "0")}`;
 		else out += String.fromCharCode(byte);
 	}
 	return out;
@@ -994,10 +924,7 @@ function gated(gate: string, command: string[]): string[] {
  * Launch an executable directly on ConPTY. Race PID delivery against process
  * completion so a failed spawn cannot leave start waiting for a missing callback.
  */
-async function startWindowsPty(
-	options: PtyArgvStartOptions,
-	onData: (chunk: Uint8Array) => void,
-): Promise<Child> {
+async function startWindowsPty(options: PtyArgvStartOptions, onData: (chunk: Uint8Array) => void): Promise<Child> {
 	const pty = new PtySession();
 	const inputDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 	const started = Promise.withResolvers<number>();
@@ -1014,7 +941,7 @@ async function startWindowsPty(
 				else started.resolve(pid);
 			},
 		)
-		.then((result) => result.exitCode ?? (result.cancelled ? -9 : 1))
+		.then(result => result.exitCode ?? (result.cancelled ? -9 : 1))
 		.finally(() => {
 			running = false;
 		});
@@ -1027,7 +954,7 @@ async function startWindowsPty(
 	try {
 		const pid = await Promise.race([
 			started.promise,
-			exited.then((code) => {
+			exited.then(code => {
 				throw new Error(`PTY exited before reporting its pid (code ${code})`);
 			}),
 		]);
@@ -1044,10 +971,9 @@ async function startWindowsPty(
 						try {
 							text = inputDecoder.decode(data);
 						} catch (error) {
-							throw new Error(
-								"Windows PTY input must be valid UTF-8; raw non-UTF-8 bytes are not supported",
-								{ cause: error },
-							);
+							throw new Error("Windows PTY input must be valid UTF-8; raw non-UTF-8 bytes are not supported", {
+								cause: error,
+							});
 						}
 					}
 					pty.write(text);
@@ -1068,9 +994,7 @@ async function startWindowsPty(
 // ─── Tool ────────────────────────────────────────────────────────────────────
 
 function ptyDimensions(cols: number, rows: number): PtyDimensions {
-	return process.platform === "win32"
-		? normalizePtyDimensions(cols, rows)
-		: { cols, rows };
+	return process.platform === "win32" ? normalizePtyDimensions(cols, rows) : { cols, rows };
 }
 
 /**
@@ -1166,19 +1090,13 @@ const factory = (omp: ToolHost) => {
 			// screen's duplicate reply to that first query; keep later cursor
 			// reports and any other replies sharing the same output buffer.
 			let hostCursorHandshake = process.platform === "win32";
-			screen.onReply = (bytes) => {
+			screen.onReply = bytes => {
 				if (hostCursorHandshake) {
-					const reply = Buffer.from(
-						bytes.buffer,
-						bytes.byteOffset,
-						bytes.byteLength,
-					).toString();
+					const reply = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString();
 					const cursor = /\x1b\[\d+;\d+R/.exec(reply);
 					if (cursor) {
 						hostCursorHandshake = false;
-						const remaining =
-							reply.slice(0, cursor.index) +
-							reply.slice(cursor.index + cursor[0].length);
+						const remaining = reply.slice(0, cursor.index) + reply.slice(cursor.index + cursor[0].length);
 						if (remaining) proc.terminal.write(remaining);
 						return;
 					}
@@ -1203,10 +1121,10 @@ const factory = (omp: ToolHost) => {
 			};
 			const active = session;
 			proc.exited.then(
-				(code) => {
+				code => {
 					active.exit = code;
 				},
-				(error) => {
+				error => {
 					active.exit = 1;
 					active.exitError = error;
 				},
@@ -1216,17 +1134,12 @@ const factory = (omp: ToolHost) => {
 			sessions.set(name, session);
 
 			const deadline = Date.now() + (params.timeout ?? 15) * 1000;
-			const connected = await connectSocket(
-				session,
-				sockPath,
-				(params.timeout ?? 15) * 1000,
-			);
+			const connected = await connectSocket(session, sockPath, (params.timeout ?? 15) * 1000);
 			if (session.exit !== null) {
 				const tail = visible(Buffer.concat(session.raw)).slice(-3000);
 				if (session.exitError) throw session.exitError;
 				throw new Error(
-					`"${target}" exited immediately (code ${session.exit}).\n` +
-						`terminal tail: ${tail || "(empty)"}`,
+					`"${target}" exited immediately (code ${session.exit}).\n` + `terminal tail: ${tail || "(empty)"}`,
 				);
 			}
 			let text = `session "${name}": ${target} pid=${proc.pid} pty=${cols}x${rows}`;
@@ -1271,7 +1184,7 @@ const factory = (omp: ToolHost) => {
 			"Run and debug omp/pi-ui apps headlessly on a real PTY plus the " +
 			"OMP_TUI_DEBUG socket. Start defaults to omp itself " +
 			"(packages/coding-agent/src/cli.ts); override with file (a TS/JS entry, e.g. " +
-			"file: \"packages/tui/examples/debug-demo.tsx\") or bin (an executable name/path), plus optional rows/cols and args. Any omp/pi-ui app serves " +
+			'file: "packages/tui/examples/debug-demo.tsx") or bin (an executable name/path), plus optional rows/cols and args. Any omp/pi-ui app serves ' +
 			"OMP_TUI_DEBUG. Ops: text (viewport screenshot as plain text), screen " +
 			"(plain-text screen from kitty's real terminal core — works for any app, no " +
 			"debug socket needed; peek=N prepends N scrollback lines), frame (full " +
@@ -1294,62 +1207,29 @@ const factory = (omp: ToolHost) => {
 				.describe(
 					"operation: start | stop | list | text | screen | shot | frame | tree | values | info | keys | type | paste | mouse | send | resize | raw",
 				),
-			name: omp.zod
-				.string()
-				.optional()
-				.describe("session name (default: main)"),
+			name: omp.zod.string().optional().describe("session name (default: main)"),
 			file: omp.zod
 				.string()
 				.optional()
-				.describe("start: TS/JS entry path relative to cwd (default: packages/coding-agent/src/cli.ts — omp itself)"),
-			bin: omp.zod
-				.string()
-				.optional()
-				.describe("start: executable name or path"),
-			args: omp.zod
-				.array(omp.zod.string())
-				.optional()
-				.describe("start: program argv"),
-			rows: omp.zod
-				.number()
-				.optional()
-				.describe("start/resize: pty rows (default 30)"),
-			cols: omp.zod
-				.number()
-				.optional()
-				.describe("start/resize: pty cols (default 100)"),
-			keys: omp.zod
-				.string()
-				.optional()
-				.describe("keys: spec, e.g. \"tab tab enter C-c pgdn 'hello'\""),
-			text: omp.zod
-				.string()
-				.optional()
-				.describe("type/paste/send: payload text"),
+				.describe(
+					"start: TS/JS entry path relative to cwd (default: packages/coding-agent/src/cli.ts — omp itself)",
+				),
+			bin: omp.zod.string().optional().describe("start: executable name or path"),
+			args: omp.zod.array(omp.zod.string()).optional().describe("start: program argv"),
+			rows: omp.zod.number().optional().describe("start/resize: pty rows (default 30)"),
+			cols: omp.zod.number().optional().describe("start/resize: pty cols (default 100)"),
+			keys: omp.zod.string().optional().describe("keys: spec, e.g. \"tab tab enter C-c pgdn 'hello'\""),
+			text: omp.zod.string().optional().describe("type/paste/send: payload text"),
 			x: omp.zod.number().optional().describe("mouse: zero-based column"),
 			y: omp.zod.number().optional().describe("mouse: zero-based viewport row"),
-			action: omp.zod
-				.string()
-				.optional()
-				.describe("mouse: gesture (default click)"),
+			action: omp.zod.string().optional().describe("mouse: gesture (default click)"),
 			peek: omp.zod
 				.number()
 				.optional()
-				.describe(
-					"screen: scrollback lines to include; raw: tail bytes (default 2000)",
-				),
-			clear: omp.zod
-				.boolean()
-				.optional()
-				.describe("raw: reset capture after reading"),
-			quiet: omp.zod
-				.boolean()
-				.optional()
-				.describe("input ops: skip the after-screenshot"),
-			timeout: omp.zod
-				.number()
-				.optional()
-				.describe("start: socket wait seconds (default 15)"),
+				.describe("screen: scrollback lines to include; raw: tail bytes (default 2000)"),
+			clear: omp.zod.boolean().optional().describe("raw: reset capture after reading"),
+			quiet: omp.zod.boolean().optional().describe("input ops: skip the after-screenshot"),
+			timeout: omp.zod.number().optional().describe("start: socket wait seconds (default 15)"),
 		}),
 
 		async execute(
@@ -1357,10 +1237,7 @@ const factory = (omp: ToolHost) => {
 			params: TuiParams,
 			_onUpdate?: (update: ToolUpdate) => void,
 		): Promise<ToolResult> {
-			const reply = (
-				text: string,
-				details?: Record<string, unknown>,
-			): ToolResult => ({
+			const reply = (text: string, details?: Record<string, unknown>): ToolResult => ({
 				content: [{ type: "text", text }],
 				details,
 			});
@@ -1370,7 +1247,7 @@ const factory = (omp: ToolHost) => {
 					return reply(await startSession(params));
 				case "list": {
 					const rows = [...sessions.values()].map(
-						(session) =>
+						session =>
 							`${session.name}: ${session.target} pid=${session.proc.pid} ` +
 							`${session.cols}x${session.rows} ` +
 							`${session.exit === null ? "running" : `exited(${session.exit})`}` +
@@ -1385,8 +1262,7 @@ const factory = (omp: ToolHost) => {
 				}
 				case "text": {
 					const session = need(params.name);
-					if (!session.sock)
-						return reply(session.screen.snapshot(params.peek ?? 0));
+					if (!session.sock) return reply(session.screen.snapshot(params.peek ?? 0));
 					const response = await request(session, { op: "text" });
 					return reply(screenshotText(response), response);
 				}
@@ -1395,10 +1271,7 @@ const factory = (omp: ToolHost) => {
 				}
 				case "shot": {
 					const session = need(params.name);
-					const png = join(
-						tmpdir(),
-						`omp-tui-${session.name}-${Date.now()}.png`,
-					);
+					const png = join(tmpdir(), `omp-tui-${session.name}-${Date.now()}.png`);
 					const bytes = await session.screen.png();
 					writeFileSync(png, bytes);
 					return {
@@ -1415,7 +1288,7 @@ const factory = (omp: ToolHost) => {
 				case "frame": {
 					const response = await request(need(params.name), { op: "frame" });
 					const lines = stringLines(response.lines);
-					return reply(lines.map((line) => `│${line}`).join("\n"), response);
+					return reply(lines.map(line => `│${line}`).join("\n"), response);
 				}
 				case "tree": {
 					const response = await request(need(params.name), { op: "tree" });
@@ -1448,14 +1321,10 @@ const factory = (omp: ToolHost) => {
 					});
 					if (!response.ok) throw new Error(String(response.error));
 					const note = `injected ${response.injected} events`;
-					return reply(
-						params.quiet ? note : await settled(session, note),
-						response,
-					);
+					return reply(params.quiet ? note : await settled(session, note), response);
 				}
 				case "type": {
-					if (params.text === undefined)
-						throw new Error("type op needs `text`");
+					if (params.text === undefined) throw new Error("type op needs `text`");
 					const session = need(params.name);
 					const response = await request(session, {
 						op: "bytes",
@@ -1463,24 +1332,17 @@ const factory = (omp: ToolHost) => {
 					});
 					if (!response.ok) throw new Error(String(response.error));
 					const note = `typed ${params.text.length} chars`;
-					return reply(
-						params.quiet ? note : await settled(session, note),
-						response,
-					);
+					return reply(params.quiet ? note : await settled(session, note), response);
 				}
 				case "paste": {
-					if (params.text === undefined)
-						throw new Error("paste op needs `text`");
+					if (params.text === undefined) throw new Error("paste op needs `text`");
 					const session = need(params.name);
 					const response = await request(session, {
 						op: "paste",
 						text: params.text,
 					});
 					if (!response.ok) throw new Error(String(response.error));
-					return reply(
-						params.quiet ? "pasted" : await settled(session, "pasted"),
-						response,
-					);
+					return reply(params.quiet ? "pasted" : await settled(session, "pasted"), response);
 				}
 				case "mouse": {
 					if (params.x === undefined || params.y === undefined) {
@@ -1495,14 +1357,10 @@ const factory = (omp: ToolHost) => {
 					});
 					if (!response.ok) throw new Error(String(response.error));
 					const note = `mouse ${params.action ?? "click"} at ${params.x},${params.y}`;
-					return reply(
-						params.quiet ? note : await settled(session, note),
-						response,
-					);
+					return reply(params.quiet ? note : await settled(session, note), response);
 				}
 				case "send": {
-					if (params.text === undefined)
-						throw new Error("send op needs `text`");
+					if (params.text === undefined) throw new Error("send op needs `text`");
 					const session = need(params.name);
 					const bytes = unescapeBytes(params.text);
 					session.proc.terminal.write(bytes);
@@ -1511,10 +1369,7 @@ const factory = (omp: ToolHost) => {
 				}
 				case "resize": {
 					const session = need(params.name);
-					const { cols, rows } = ptyDimensions(
-						params.cols ?? session.cols,
-						params.rows ?? session.rows,
-					);
+					const { cols, rows } = ptyDimensions(params.cols ?? session.cols, params.rows ?? session.rows);
 					session.proc.terminal.resize(cols, rows);
 					session.screen.resize(cols, rows);
 					session.cols = cols;
@@ -1536,10 +1391,7 @@ const factory = (omp: ToolHost) => {
 					}
 					const peek = params.peek ?? 2000;
 					const tail = peek > 0 ? visible(blob.subarray(-peek)) : "";
-					return reply(
-						`${JSON.stringify(stats)}${tail ? `\n── tail ──\n${tail}` : ""}`,
-						{ stats },
-					);
+					return reply(`${JSON.stringify(stats)}${tail ? `\n── tail ──\n${tail}` : ""}`, { stats });
 				}
 				default:
 					throw new Error(`unknown op ${JSON.stringify(params.op)}`);
