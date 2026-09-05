@@ -166,8 +166,20 @@ describe("searchCodex model selection", () => {
 	});
 
 	it("uses email-only OAuth credentials without an account header", async () => {
+		const model = { ...codexModel("gpt-5.6-luna"), useResponsesLite: true };
+		const response = JSON.stringify({
+			output: "Example Article (https://example.com/article)\nSearch result snippet.",
+			results: [
+				{
+					type: "text_result",
+					title: "Example Article",
+					url: "https://example.com/article",
+					snippet: "Search result snippet.",
+				},
+			],
+		});
 		const result = await searchCodex({
-			...makeSearchParams("email-only Codex search", mockCodexFetch()),
+			...makeSearchParams("email-only Codex search", mockCodexFetch(model.id, response), model),
 			authStorage: emailOnlyAuthStorage,
 			modelRegistry: new ModelRegistry(emailOnlyAuthStorage, modelsYmlPath()),
 		});
@@ -175,7 +187,11 @@ describe("searchCodex model selection", () => {
 		const headers = new Headers(capturedRequest?.headers);
 		expect(headers.get("authorization")).toBe("Bearer email-only-access-token");
 		expect(headers.has("chatgpt-account-id")).toBe(false);
-		expect(result.answer).toBe("Codex answer");
+		expect(capturedRequest?.url).toBe("https://chatgpt.com/backend-api/codex/alpha/search");
+		expect(result.answer).toBe("Example Article (https://example.com/article)\nSearch result snippet.");
+		expect(result.sources).toEqual([
+			{ title: "Example Article", url: "https://example.com/article", snippet: "Search result snippet." },
+		]);
 	});
 
 	it("searches with an OPENAI_CODEX_OAUTH_TOKEN env bearer and no stored OAuth row", async () => {
