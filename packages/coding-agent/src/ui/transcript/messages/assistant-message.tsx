@@ -79,9 +79,13 @@ import {
 	assistantShowsError,
 	resolveAssistantErrorPresentation,
 } from "../../../session/transcript/transcript-render-helpers";
-import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../extensibility/extensions/render-types";
-import { extensionTheme, renderExtension } from "../../extensions/render-output";
 import type { WireReferenceResolver } from "../../../atoms";
+import type {
+	AssistantTextRenderer,
+	AssistantThinkingRenderContext,
+	AssistantThinkingRenderer,
+} from "../../../extensibility/extensions/render-types";
+import { extensionTheme, isExtensionRows, renderExtension } from "../../extensions/render-output";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
 import { figureSegments, holdPartialEmbed, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
 import type { FigureCell } from "../figures/svg";
@@ -254,13 +258,7 @@ type Part =
 			/** A live headline run in a terminal: the painter types or paces its end. */
 			headlines?: HeadlineProgress;
 			spaceAfter: boolean;
-	  }
-	| {
-			kind: "thinkingExtension";
-			/** The thinking block's index in the full reply, and among the reply's thinking blocks. */
-			contentIndex: number;
-			thinkingIndex: number;
-			text: string;
+			renderContext?: Omit<AssistantThinkingRenderContext, "requestRender">;
 	  }
 	| { kind: "image"; image: ImageContent; tool: boolean; path?: string }
 	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
@@ -307,7 +305,7 @@ interface ThinkingRun {
 	took?: number;
 	start?: number;
 	tokens: number;
-	extensions?: Extract<Part, { kind: "thinkingExtension" }>[];
+	renderContext?: ThinkingPart["renderContext"];
 }
 
 function hasVisibleText(content: AssistantMessage["content"][number]): boolean {
@@ -513,7 +511,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const toggles = toggled();
 		const tokens = answer.usage.reasoningTokens ?? answer.usage.output;
 		const textRenderers = read(model.textRenderers) ?? [];
-		const thinkingRenderers = read(model.thinkingRenderers) ?? [];
+		const hasThinkingRenderers = (read(model.thinkingRenderers)?.length ?? 0) > 0;
 		const offset = model.contentOffset ?? 0;
 		let view: AssistantMessage | undefined;
 		let thinkingIndex = 0;
@@ -522,7 +520,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const finishThinking = () => {
 			if (!run) return;
 			// Keep the first key (and any fold choice) as the provider opens more reasoning items.
-			const { first, last, headlines, took, start, tokens, extensions } = run;
+			const { first, last, headlines, took, start, tokens, renderContext } = run;
 			const streaming = live && last === tailIndex;
 			const thinkingLive = last === liveThought;
 			const text = headlines ? headlineText(headlines, thinkingLive) : run.text;
@@ -544,10 +542,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					headlines:
 						headlines && thinkingLive ? { titles: headlines.titles.length, open: headlines.open } : undefined,
 					spaceAfter: lastVisible > last,
+					renderContext,
 				});
-			}
-			if (extensions) {
-				for (const extension of extensions) out.set(`x${extension.contentIndex - offset}`, extension);
 			}
 		};
 		for (let i = 0; i < displayed.content.length; i++) {
@@ -685,8 +681,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				const count = thinkingLive ? tokens : (clock?.tokens ?? 0);
 				// Plain terminals render independent Markdown blocks, with extension output beneath each;
 				// only bare headlines join.
-				const headlines = native ? undefined : blockHeadlines(content, text, proseOnly);
-				if (!native && !(headlines && run?.headlines && thinkingRenderers.length === 0)) finishThinking();
+				const headlines = native || hasThinkingRenderers ? undefined : blockHeadlines(content, text, proseOnly);
+				if (!native && !(headlines && run?.headlines)) finishThinking();
 				if (!run) {
 					run = { first: i, last: i, text, headlines, took, start: clock?.start, tokens: count };
 				} else {
@@ -702,14 +698,23 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					if (took !== undefined) run.took = (run.took ?? 0) + took;
 					run.tokens = count || run.tokens;
 				}
-				if (thinkingRenderers.length > 0) {
-					(run.extensions ??= []).push({
-						kind: "thinkingExtension",
+				if (hasThinkingRenderers) {
+					run.renderContext = {
+						message: {
+							timestamp: answer.timestamp,
+							responseId: answer.responseId,
+							api: answer.api,
+							provider: answer.provider,
+							model: answer.model,
+						},
+						content: { itemId: content.itemId, thinkingSignature: content.thinkingSignature },
 						contentIndex: offset + i,
 						thinkingIndex: ordinal,
-						text: providerDisplayText(content.thinking, obfuscator, streaming),
-					});
+						text: providerDisplayText(text, obfuscator, streaming),
+					};
 				}
+				// A replacement renderer owns one provider item, not its neighbours.
+				if (hasThinkingRenderers) finishThinking();
 			} else if (content.type === "image" && content.data && content.mimeType && showImages) {
 				out.set(`i${i}`, { kind: "image", image: content, tool: false });
 			}
@@ -1110,70 +1115,111 @@ function ReplyPart(props: {
 			return part?.kind === "thinking" ? part : undefined;
 		};
 		const live = (): boolean => thinking()?.live === true;
-		return (
-			<section
-				key={slot}
-				role={() => (live() ? "omp.thinking.live" : "omp.thinking")}
-				collapsible
-				collapsed={() => thinking()?.collapsed ?? true}
-				took={() => {
-					const took = thinking()?.took;
-					return took === undefined ? undefined : Math.max(0, Math.round(took));
-				}}
-				term={() => ({ spaceAfter: thinking()?.spaceAfter })}
-			>
-				{() =>
-					live() ? (
-						<LiveThinkingHead key="head" progress={thinking} now={props.now} rate={props.rate} />
-					) : (
-						<text
-							key="head"
-							spans={() => [{ t: thoughtLabel(thinking()), s: "muted" }]}
-							title={() => thinkingTokenTitle(thinking()?.tokens)}
-						/>
-					)
-				}
-				<md
-					key="body"
-					// A thought's links stay as written, as in the terminal: no extension scheme is routed from it.
-					links={[]}
-					text={() => {
-						const part = thinking();
-						return part?.stream && !part.marks?.length
-							? speculativeStreamingSource(part.text)
-							: (part?.text ?? "");
-					}}
-					marks={() => thinking()?.marks}
-					stream={() => (thinking()?.stream ? true : undefined)}
-					term={() => ({
-						source: thinking()?.text,
-						chips: thinking()?.termChips,
-						headlines: thinking()?.headlines,
-					})}
-				/>
-			</section>
-		);
-	}
-	if (kind === "thinkingExtension") {
-		// A renderer's `requestRender` draws it again.
 		const revision = signal(0);
-		const requestRender = (): void => revision.set(untrack(revision) + 1);
+		const paintRevision = signal(0);
+		const extensions = computed(() => {
+			const context = thinking()?.renderContext;
+			if (!context) return undefined;
+			const renderers = props.thinkingRenderers();
+			if (renderers.length === 0) return undefined;
+			revision();
+			const theme = extensionTheme(currentTheme());
+			const append: JSXNode[] = [];
+			let replace: JSXNode | undefined;
+			for (const renderer of renderers) {
+				let placement: "append" | "replace" = "append";
+				let rows = false;
+				const output = renderExtension(
+					() => {
+						const result = renderer(
+							{
+								...context,
+								requestRender: () => {
+									const target = rows ? paintRevision : revision;
+									target.set(target.peek() + 1);
+								},
+							},
+							theme,
+						);
+						let component = result;
+						if (
+							result &&
+							typeof result === "object" &&
+							!isExtensionRows(result) &&
+							"type" in result &&
+							"component" in result
+						) {
+							placement = result.type;
+							component = result.component;
+						}
+						rows = isExtensionRows(component);
+						return component;
+					},
+					{ revision: paintRevision },
+				);
+				if (output === undefined) continue;
+				if (placement === "append") append.push(output);
+				else if (replace === undefined) replace = output;
+				else logger.warn("Assistant thinking replacement renderer ignored because one is already active");
+			}
+			return { append, replace };
+		});
 		return (
-			<col key={slot} role="omp.thinking.extension">
+			<>
+				<section
+					key={slot}
+					role={() => (live() ? "omp.thinking.live" : "omp.thinking")}
+					collapsible
+					collapsed={() => thinking()?.collapsed ?? true}
+					took={() => {
+						const took = thinking()?.took;
+						return took === undefined ? undefined : Math.max(0, Math.round(took));
+					}}
+					term={() => ({
+						spaceAfter: thinking()?.spaceAfter,
+					})}
+				>
+					{() =>
+						live() ? (
+							<LiveThinkingHead key="head" progress={thinking} now={props.now} rate={props.rate} />
+						) : (
+							<text
+								key="head"
+								spans={() => [{ t: thoughtLabel(thinking()), s: "muted" }]}
+								title={() => thinkingTokenTitle(thinking()?.tokens)}
+							/>
+						)
+					}
+					{() => {
+						const replace = extensions()?.replace;
+						return replace === undefined ? (
+							<md
+								key="body"
+								links={[]}
+								text={() => {
+									const part = thinking();
+									return part?.stream && !part.marks?.length
+										? speculativeStreamingSource(part.text)
+										: (part?.text ?? "");
+								}}
+								marks={() => thinking()?.marks}
+								stream={() => (thinking()?.stream ? true : undefined)}
+								term={() => ({
+									source: thinking()?.text,
+									chips: thinking()?.termChips,
+									headlines: thinking()?.headlines,
+								})}
+							/>
+						) : (
+							<col key="body">{replace}</col>
+						);
+					}}
+				</section>
 				{() => {
-					revision();
-					const part = props.part();
-					if (part?.kind !== "thinkingExtension") return undefined;
-					const theme = extensionTheme(currentTheme());
-					const context = {
-						contentIndex: part.contentIndex,
-						thinkingIndex: part.thinkingIndex,
-						text: part.text,
-						requestRender,
-					};
-					return props.thinkingRenderers().map(renderer => renderExtension(() => renderer(context, theme)));
+					const append = extensions()?.append;
+					return append?.length ? <col role="omp.thinking.extension">{append}</col> : undefined;
 				}}
-			</col>
+			</>
 		);
 	}
 	if (initial?.kind === "reads") {
