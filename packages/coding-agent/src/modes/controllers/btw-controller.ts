@@ -447,6 +447,7 @@ export class BtwController {
 		if (!request || !isRunning(request.record)) return false;
 		this.#updateRequest(request, { status: "cancelled", updatedAt: Date.now() });
 		request.abortController.abort();
+		this.ctx.terminalActivity.release(request);
 		request.panel.markAborted();
 		this.#persist(request);
 		this.#publish(request);
@@ -656,6 +657,7 @@ export class BtwController {
 				note.record.set(request.record);
 				note.folded.set(false);
 			} else if (native && !previous) this.#mountNote(this.#createNote(request.record, false));
+			this.ctx.terminalActivity.set(request, "working");
 			void this.#runRequest(request);
 			return true;
 		} catch (error) {
@@ -878,6 +880,8 @@ export class BtwController {
 				if (cancelled) request.panel.markAborted();
 				else request.panel.markError(message);
 			}
+		} finally {
+			this.ctx.terminalActivity.release(request);
 		}
 		this.#persist(request);
 		if (this.#isActiveRequest(request)) this.#publish(request);

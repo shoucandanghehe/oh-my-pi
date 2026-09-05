@@ -229,6 +229,7 @@ import {
 	setTerminalTitleHandoff,
 	setTerminalTitlePrefix,
 	setTerminalTitleSpinnerStyle,
+	setTerminalTitleState,
 	setTerminalTitleStateEnabled,
 } from "../utils/title-generator";
 import {
@@ -261,6 +262,7 @@ import { SelectorController } from "./controllers/selector-controller";
 import { SessionFocusController } from "./controllers/session-focus-controller";
 import { SSHCommandController } from "./controllers/ssh-command-controller";
 import { TanCommandController } from "./controllers/tan-command-controller";
+import { TerminalActivityController } from "./controllers/terminal-activity-controller";
 import { TodoCommandController } from "./controllers/todo-command-controller";
 import { describeLoopCondition, evaluateLoopCondition, type LoopConditionVerdict } from "./loop-condition";
 import {
@@ -359,6 +361,7 @@ import {
 	cfgStatusLineTransparent,
 	cfgSymbolPreset,
 	cfgTerminalProgramStatus,
+	cfgTerminalShowProgress,
 	cfgTerminalShowImages,
 	cfgTuiHyperlinks,
 	cfgTuiMaxFps,
@@ -816,6 +819,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	readonly statusLine: SessionStatusLine;
+	readonly terminalActivity: TerminalActivityController;
+	/** Live transcript blocks: assistant replies, tool calls, `!`/`$` runs. */
 	readonly #presenter: TranscriptPresenter;
 	readonly #messageEnv: MessageFaceEnv;
 	readonly #working: WorkingRows;
@@ -1951,6 +1956,12 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 
+		this.terminalActivity = new TerminalActivityController({
+			isProgressEnabled: () => cfgTerminalShowProgress.get(this.settings),
+			setProgress: active => this.shell.host?.driver.setProgress(active),
+			setTitleState: setTerminalTitleState,
+		});
+
 		this.#uiHelpers = new UiHelpers(this);
 		this.#btwController = new BtwController(this);
 		this.#tanCommandController = new TanCommandController(this);
@@ -2518,7 +2529,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
 		setTerminalTitlePrefix(cfgTuiTitlePrefix.get(this.settings));
 		setTerminalTitleSpinnerInterval(cfgMotionResolved.get(this.settings).titleSpinnerInterval);
-		initProgramStatus({ startupRun: options.startupRun });
+		initProgramStatus({
+			startupRun: options.startupRun,
+			setTitleState: state => {
+				if (state === "idle") this.terminalActivity.release(initProgramStatus);
+				else this.terminalActivity.set(initProgramStatus, state);
+			},
+		});
 		setProgramStatusEnabled(cfgTerminalProgramStatus.get(this.settings));
 		this.#probeProgramStatus();
 		initProgramResume({
@@ -6535,7 +6552,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		void this.#recorder?.stop();
 		this.#recorder = undefined;
 		this.#working.clear();
-		this.setTerminalProgress(false);
+		this.terminalActivity.clear();
 		this.#editorAreaDialog?.close();
 		this.#micCursor?.dispose();
 		this.#micCursor = undefined;
@@ -6975,11 +6992,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			setTerminalTitleHandoff(false);
 			this.#inputController.enableEnhancedPaste();
 		}
-	}
-
-	/** The terminal's busy indicator (OSC 9;4; the driver keeps it alive where terminals drop it). */
-	setTerminalProgress(busy: boolean): void {
-		this.shell.host?.driver.setProgress(busy);
 	}
 
 	/** Whether a dialog holds the composer's place ({@link showEditorAreaDialog}). */

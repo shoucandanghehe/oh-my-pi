@@ -140,6 +140,7 @@ function focusHarness(): FocusHarness {
 			resetTranscriptAnchors() {},
 			watchRequests() {},
 			restorePendingReply() {},
+			async syncAssistantMessage() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},

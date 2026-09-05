@@ -11,9 +11,9 @@ import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { TerminalActivityController } from "@oh-my-pi/pi-coding-agent/modes/controllers/terminal-activity-controller";
 import { cfgCompletionNotify, cfgErrorNotify } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { initTheme } from "../../../src/ui/theme/service";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
@@ -158,10 +158,15 @@ describe("EventController terminal title across agent_pause", () => {
 
 	/** A controller subscribed to the main session; `send` emits events from it and lets their handling settle. */
 	function spied(session?: object) {
-		const title = vi.spyOn(titleGenerator, "setTerminalTitleState").mockImplementation(() => {});
+		const title = vi.fn();
 		const events = sessionEvents();
 		const ctx = createInteractiveModeContext({
 			sessionManager: { getSessionName: () => "test-session" },
+			terminalActivity: new TerminalActivityController({
+				isProgressEnabled: () => false,
+				setProgress: () => {},
+				setTitleState: title,
+			}),
 			viewSession: { getLastAssistantMessage: () => undefined },
 			session: { ...session, subscribe: events.subscribe },
 		});
@@ -179,8 +184,9 @@ describe("EventController terminal title across agent_pause", () => {
 		const { ctx, title, activityEnd, send } = spied();
 		const modelSwitch = vi.spyOn(ctx, "flushPendingModelSwitch");
 		const commandOutput = vi.spyOn(ctx, "flushPendingCommandOutput");
+		await send({ type: "agent_start" });
 		await send(pause(false));
-		expect(title).not.toHaveBeenCalledWith("idle");
+		expect(title.mock.calls).toEqual([["working"]]);
 		expect(activityEnd).not.toHaveBeenCalled();
 		expect(modelSwitch).toHaveBeenCalledTimes(1);
 		expect(commandOutput).toHaveBeenCalledTimes(1);
@@ -189,14 +195,15 @@ describe("EventController terminal title across agent_pause", () => {
 	it("keeps the working title at a yielded pause that queued input resumes", async () => {
 		const { title, activityEnd, send } = spied({ queuedMessageCount: 1, isRunActive: true });
 		await send(pause(true));
-		expect(title).not.toHaveBeenCalledWith("idle");
+		expect(title.mock.calls).toEqual([["working"]]);
 		expect(activityEnd).not.toHaveBeenCalled();
 	});
 
 	it("transitions to idle and tears down on the terminal agent_end", async () => {
 		const { title, activityEnd, send } = spied();
+		await send({ type: "agent_start" });
 		await send(agentEnd("stop"));
-		expect(title).toHaveBeenCalledWith("idle");
+		expect(title.mock.calls).toEqual([["working"], ["idle"]]);
 		expect(activityEnd).toHaveBeenCalledTimes(1);
 	});
 });
