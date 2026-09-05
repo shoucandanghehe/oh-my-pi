@@ -10,7 +10,7 @@ import * as natives from "@oh-my-pi/pi-natives/clipboard";
 import type { Subprocess } from "bun";
 import { fakeProcess, type SpawnCall, spySpawn, usePlatformEnv } from "../helpers/ucodingagen14";
 
-const setPlatform = usePlatformEnv();
+const setPlatform = usePlatformEnv(["LANG", "LC_ALL", "TERMUX_VERSION", "WSL_DISTRO_NAME", "WSL_INTEROP"]);
 
 /** Darwin with a stubbed native write; `pbcopy` children come from `onPbcopy`. */
 function darwin(onPbcopy: (call: SpawnCall) => Subprocess = () => fakeProcess()) {
@@ -25,6 +25,8 @@ function darwin(onPbcopy: (call: SpawnCall) => Subprocess = () => fakeProcess())
 
 describe("copyToClipboard local backend order", () => {
 	it("writes through pbcopy with a UTF-8 locale, never the AppKit path", async () => {
+		process.env.LANG = "C";
+		process.env.LC_ALL = "C";
 		const { nativeCopy, spawn } = darwin();
 		await copyToClipboard("привет — non-ASCII");
 		expect(spawn.cmds()).toEqual([["pbcopy"]]);
@@ -88,5 +90,55 @@ describe("copyToClipboard local backend order", () => {
 		await copyToClipboard("fallback probe");
 		expect(spawn.cmds()).toEqual([["pbcopy"]]);
 		expect(nativeCopy).toHaveBeenCalledWith("fallback probe");
+	});
+});
+
+describe("copyToClipboard on WSL", () => {
+	it("writes Unicode host text over stdin and skips the local native write", async () => {
+		setPlatform("linux");
+		process.env.WSL_DISTRO_NAME = "Ubuntu";
+		const text = "中文\n'quoted' $text";
+		const spawn = spySpawn();
+		const nativeCopy = vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {});
+
+		await copyToClipboard(text);
+
+		expect(spawn.calls).toHaveLength(1);
+		expect(spawn.calls[0]!.cmd[0]).toBe("powershell.exe");
+		expect(spawn.calls[0]!.cmd).toContain("-Sta");
+		expect(spawn.calls[0]!.options.stdin).toEqual(Buffer.from(text));
+		expect(spawn.calls[0]!.cmd.join(" ")).not.toContain(text);
+		expect(nativeCopy).not.toHaveBeenCalled();
+	});
+
+	it("keeps a newer fallback copy after a slower earlier host write", async () => {
+		setPlatform("linux");
+		process.env.WSL_DISTRO_NAME = "Ubuntu";
+		let clipboard = "";
+		const firstStarted = Promise.withResolvers<void>();
+		const firstFinished = Promise.withResolvers<void>();
+		const spawn = spySpawn(({ stdin }) => {
+			if (stdin !== "older") return fakeProcess("", 1);
+			firstStarted.resolve();
+			return {
+				...fakeProcess(),
+				exited: firstFinished.promise.then(() => {
+					clipboard = stdin;
+					return 0;
+				}),
+			} as unknown as Subprocess;
+		});
+		vi.spyOn(natives, "copyToClipboard").mockImplementation(text => {
+			clipboard = text;
+		});
+		const writes = [copyToClipboard("older"), copyToClipboard("newer")];
+		try {
+			await firstStarted.promise;
+			expect(spawn.calls.map(call => call.stdin)).toEqual(["older"]);
+		} finally {
+			firstFinished.resolve();
+			await Promise.all(writes);
+		}
+		expect(clipboard).toBe("newer");
 	});
 });

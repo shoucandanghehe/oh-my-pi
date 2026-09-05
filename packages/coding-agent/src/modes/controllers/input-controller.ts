@@ -7,7 +7,7 @@ import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrac
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isEnoent, isWsl, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import {
 	compactAudioAtoms,
@@ -69,6 +69,7 @@ import { actionKey, formatDoubleTap } from "../../ui/keys/hints";
 import {
 	copyToClipboard,
 	isClipboardTerminalLocal,
+	readClipboardContent,
 	readImageFromClipboard,
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
@@ -322,6 +323,7 @@ interface ClipboardReads {
 	readImage: typeof readImageFromClipboard;
 	readText: typeof readTextFromClipboard;
 	readMacFileUrls?: typeof readMacFileUrlsFromClipboard;
+	readContent?: typeof readClipboardContent;
 	/** False when the readable clipboard is not the terminal's (SSH); omitted means local. */
 	isTerminalLocal?: typeof isClipboardTerminalLocal;
 }
@@ -334,6 +336,7 @@ export class InputController {
 			readImage: readImageFromClipboard,
 			readText: readTextFromClipboard,
 			readMacFileUrls: readMacFileUrlsFromClipboard,
+			readContent: isWsl() ? readClipboardContent : undefined,
 			isTerminalLocal: isClipboardTerminalLocal,
 		},
 	) {}
@@ -4017,9 +4020,10 @@ export class InputController {
 
 	/** The clipboard's contents read now, for a paste placed later ({@link #pasteClipboard}). */
 	#snapshotClipboard(): ClipboardReads {
-		const image = this.clipboard.readImage();
-		const text = this.clipboard.readText();
-		const fileUrls = this.clipboard.readMacFileUrls?.();
+		const snapshot = this.clipboard.readContent?.();
+		const image = snapshot ? snapshot.then(content => content.image) : this.clipboard.readImage();
+		const text = snapshot ? snapshot.then(content => content.text) : this.clipboard.readText();
+		const fileUrls = snapshot ? snapshot.then(content => content.fileUrls) : this.clipboard.readMacFileUrls?.();
 		// The paste may skip a read (a text-only prompt skips the image): none surfaces as an unhandled rejection.
 		for (const read of [image, text, fileUrls]) read?.catch(() => {});
 		return {
@@ -4030,11 +4034,12 @@ export class InputController {
 		};
 	}
 
-	async #pasteClipboard(hold: PasteHold, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
+	async #pasteClipboard(hold: PasteHold, captured?: ClipboardReads): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) {
 			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
 			return false;
 		}
+		const clipboard = captured ?? (this.clipboard.readContent ? this.#snapshotClipboard() : this.clipboard);
 		let promptPaste: PromptImagePaste | undefined;
 		try {
 			// When a modal paste-capable prompt (login/API-key input) or another dialog owns focus,

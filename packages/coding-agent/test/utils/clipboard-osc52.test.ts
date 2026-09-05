@@ -4,13 +4,14 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Buffer } from "node:buffer";
+import { OMP_RICHTEXT_MIME } from "@oh-my-pi/pi-coding-agent/atoms/clipboard";
 import { copyToClipboard } from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import * as natives from "@oh-my-pi/pi-natives/clipboard";
 import { type ActiveTerminalHarness, startActiveTerminal } from "../helpers/active-terminal";
-import { usePlatformEnv } from "../helpers/ucodingagen14";
+import { fakeProcess, spySpawn, usePlatformEnv } from "../helpers/ucodingagen14";
 
 const osc52 = (text: string) => `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
-const setPlatform = usePlatformEnv();
+const setPlatform = usePlatformEnv(["TERMUX_VERSION", "WSL_DISTRO_NAME", "WSL_INTEROP"]);
 
 describe("copyToClipboard OSC 52 routing", () => {
 	let harness: ActiveTerminalHarness | undefined;
@@ -31,15 +32,15 @@ describe("copyToClipboard OSC 52 routing", () => {
 		expect(harness.direct.join("")).not.toContain("\x1b]52;");
 	});
 
-	it("offers a rich copy's HTML through OSC 5522 after the native text-only copy", async () => {
+	it("offers HTML and RichText through OSC 5522 after the native text-only copy", async () => {
 		harness = await startActiveTerminal();
 		const routedAtNativeCopy: number[] = [];
 		vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {
 			routedAtNativeCopy.push(harness!.routed.length);
 		});
 		const html = `<div>${"x".repeat(5000)}</div>`;
-
-		await copyToClipboard("probe", { html });
+		const richText = '[{"type":"md","data":"probe"}]';
+		await copyToClipboard("probe", { html, richText });
 
 		expect(routedAtNativeCopy).toEqual([0]);
 		const b64 = (value: string) => Buffer.from(value).toString("base64");
@@ -50,8 +51,29 @@ describe("copyToClipboard OSC 52 routing", () => {
 				data("text/plain", "probe") +
 				data("text/html", html.slice(0, 3072)) +
 				data("text/html", html.slice(3072)) +
+				data(OMP_RICHTEXT_MIME, richText) +
 				"\x1b]5522;type=wdata\x07",
 		]);
+	});
+
+	it("does not let an older RichText-only copy overwrite a newer terminal selection", async () => {
+		harness = await startActiveTerminal();
+		process.env.WSL_DISTRO_NAME = "Ubuntu";
+		const started = Promise.withResolvers<void>();
+		const exited = Promise.withResolvers<number>();
+		spySpawn(() => {
+			started.resolve();
+			return { ...fakeProcess(), exited: exited.promise };
+		});
+		const older = copyToClipboard("older", { richText: '["older"]' });
+		try {
+			await started.promise;
+			await copyToClipboard("newer", { terminalOnly: true });
+		} finally {
+			exited.resolve(0);
+			await older;
+		}
+		expect(harness.routed).toEqual([osc52("newer")]);
 	});
 
 	it("writes only to the terminal for a remote transcript selection", async () => {
