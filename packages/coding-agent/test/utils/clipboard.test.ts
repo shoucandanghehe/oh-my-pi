@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import {
 	isClipboardTerminalLocal,
+	readClipboardContent,
 	readImageFromClipboard,
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
@@ -36,9 +37,9 @@ describe("readImageFromClipboard", () => {
 			"-NoProfile",
 		],
 		["on Windows when native image conversion fails", "win32", {}, "-Sta"],
-	] as const)("decodes the PowerShell base64 payload %s", async (_name, platform, env, flag) => {
+	] as const)("decodes the image in a PowerShell clipboard envelope %s", async (_name, platform, env, flag) => {
 		on(platform, env);
-		const spawn = sequence([RED_1X1_PNG_BASE64]);
+		const spawn = sequence([JSON.stringify({ image: RED_1X1_PNG_BASE64, text: "" })]);
 		const nativeSpy = vi
 			.spyOn(native, "readImageFromClipboard")
 			.mockRejectedValue(new Error("The clipboard image could not be converted to the appropriate format."));
@@ -53,12 +54,21 @@ describe("readImageFromClipboard", () => {
 		if (platform === "linux") expect(nativeSpy).not.toHaveBeenCalled();
 	});
 
-	it.each([
-		["WSL PowerShell returns no payload", { WSL_INTEROP: "/run/WSL/1_interop", WAYLAND_DISPLAY: "wayland-0" }, 0],
-		["WSL PowerShell exits non-zero", { WSL_DISTRO_NAME: "Ubuntu", DISPLAY: ":0" }, 1],
-	])("falls back to the native bridge with a display when %s", async (_name, env, exitCode) => {
-		on("linux", env);
-		sequence([exitCode ? "noise" : ""], [exitCode]);
+	it("trusts an empty image from WSL PowerShell over a stale Linux clipboard", async () => {
+		on("linux", { WSL_INTEROP: "/run/WSL/1_interop", WAYLAND_DISPLAY: "wayland-0" });
+		const spawn = sequence(['{"image":null,"text":""}']);
+		const nativeSpy = vi.spyOn(native, "readImageFromClipboard").mockResolvedValue({
+			data: Uint8Array.of(1),
+			mimeType: "image/png",
+		});
+		expect(await readImageFromClipboard()).toBeNull();
+		expect(spawn.calls).toHaveLength(1);
+		expect(nativeSpy).not.toHaveBeenCalled();
+	});
+
+	it("falls back to the native bridge with a display when WSL PowerShell exits non-zero", async () => {
+		on("linux", { WSL_DISTRO_NAME: "Ubuntu", DISPLAY: ":0" });
+		sequence(["noise"], [1]);
 		const nativeSpy = vi.spyOn(native, "readImageFromClipboard").mockResolvedValue(null);
 		expect(await readImageFromClipboard()).toBeNull();
 		expect(nativeSpy).toHaveBeenCalledTimes(1);
@@ -71,7 +81,7 @@ describe("readImageFromClipboard", () => {
 		["Termux", { TERMUX_VERSION: "0.118", WSL_DISTRO_NAME: "Ubuntu" }, 0],
 	])("returns null on %s without the native bridge", async (_name, env, spawns) => {
 		on("linux", env);
-		const spawn = sequence([""]);
+		const spawn = sequence(['{"image":null,"text":""}']);
 		const nativeSpy = vi.spyOn(native, "readImageFromClipboard");
 		expect(await readImageFromClipboard()).toBeNull();
 		expect(spawn.calls).toHaveLength(spawns);
@@ -242,6 +252,86 @@ describe("readTextFromClipboard", () => {
 		expect(spawn.calls).toHaveLength(1);
 		expect(spawn.calls[0]!.cmd[0]).toBe("powershell.exe");
 	});
+});
+
+describe("readClipboardContent", () => {
+	it("reads PNG and Unicode text through one WSL host invocation", async () => {
+		on("linux", { WSL_DISTRO_NAME: "Ubuntu", WAYLAND_DISPLAY: "wayland-0" });
+		const spawn = sequence([`\uFEFF${JSON.stringify({ image: RED_1X1_PNG_BASE64, text: "截图\r\n第二行" })}`]);
+		const nativeImage = vi.spyOn(native, "readImageFromClipboard").mockResolvedValue(null);
+		const content = await readClipboardContent();
+		expect(content.fileUrls).toEqual([]);
+		expect(content.text).toBe("截图\n第二行");
+		expect(content.image?.mimeType).toBe("image/png");
+		expect(Array.from(content.image!.data.subarray(0, 8))).toEqual(PNG_MAGIC);
+		expect(spawn.calls.map(call => call.cmd[0])).toEqual(["powershell.exe"]);
+		expect(nativeImage).not.toHaveBeenCalled();
+	});
+
+	it("does not replace a successful empty host clipboard with stale Linux content", async () => {
+		on("linux", { WSL_INTEROP: "/run/WSL/1_interop", DISPLAY: ":0", WAYLAND_DISPLAY: "wayland-0" });
+		const spawn = sequence(['{"image":null,"text":""}', "stale local text"]);
+		const nativeImage = vi.spyOn(native, "readImageFromClipboard").mockResolvedValue(null);
+		expect(await readClipboardContent()).toEqual({ image: null, text: "", fileUrls: [] });
+		expect(spawn.calls.map(call => call.cmd[0])).toEqual(["powershell.exe"]);
+		expect(nativeImage).not.toHaveBeenCalled();
+	});
+
+	it("reads the local clipboard only after a failed bridge without retrying PowerShell", async () => {
+		on("linux", { WSL_DISTRO_NAME: "Ubuntu", DISPLAY: ":0" });
+		const spawn = sequence(["", "local text"], [1, 0]);
+		const localImage = { data: Uint8Array.of(1), mimeType: "image/png" };
+		vi.spyOn(native, "readImageFromClipboard").mockResolvedValue(localImage);
+		expect(await readClipboardContent()).toEqual({ image: localImage, text: "local text", fileUrls: [] });
+		expect(spawn.calls.map(call => call.cmd[0])).toEqual(["powershell.exe", "xclip"]);
+	});
+
+	it("does not log clipboard payloads when the host envelope is malformed", async () => {
+		on("linux", { WSL_DISTRO_NAME: "Ubuntu" });
+		sequence(["private clipboard contents: malformed JSON"]);
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		expect(await readClipboardContent()).toEqual({ image: null, text: "", fileUrls: [] });
+		expect(warn).toHaveBeenCalled();
+		expect(JSON.stringify(warn.mock.calls)).not.toContain("private clipboard contents");
+	});
+});
+
+describe("clipboard subprocess deadlines", () => {
+	it.each(["unreaped process", "inherited stdout"] as const)(
+		"does not deliver partial text after the deadline with %s",
+		async mode => {
+			on("darwin");
+			vi.useFakeTimers();
+			const exit = Promise.withResolvers<number>();
+			const cancellation = Promise.withResolvers<void>();
+			const exited = mode === "inherited stdout";
+			const proc = {
+				...fakeProcess(),
+				pid: 2_147_483_647,
+				exitCode: exited ? 0 : null,
+				exited: exited ? Promise.resolve(0) : exit.promise,
+				stdout: new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode("partial clipboard data"));
+					},
+					cancel: () => cancellation.promise,
+				}),
+			} as unknown as Subprocess;
+			vi.spyOn(Bun, "spawn").mockReturnValue(proc);
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				const read = readTextFromClipboard();
+				await Promise.resolve(); // Let the pending output actually enter the pipe reader.
+				vi.advanceTimersByTime(2000);
+				expect(await read).toBe("");
+				expect(JSON.stringify(warn.mock.calls)).toContain("timed out");
+			} finally {
+				cancellation.resolve();
+				exit.resolve(0);
+				vi.useRealTimers();
+			}
+		},
+	);
 });
 
 describe("isClipboardTerminalLocal", () => {

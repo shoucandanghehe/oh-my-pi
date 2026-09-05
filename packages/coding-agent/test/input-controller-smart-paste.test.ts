@@ -24,6 +24,7 @@ import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as clipboardUtils from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -120,6 +121,24 @@ describe("InputController.handleImagePaste smart-paste fallback", () => {
 		expect(t.editor.richText()).toEqual(["copied text\nsecond line"]);
 		expect(t.ctx.showStatus).not.toHaveBeenCalled();
 	});
+
+	it("restores matching RichText from the snapshot before its bitmap fallback", async () => {
+		vi.spyOn(clipboardUtils, "copyToClipboard").mockResolvedValue(undefined);
+		const rich: RichTextPart[] = ["before\n", { type: "md", data: "**bold**" }, " after"];
+		const t = createContext({
+			...EMPTY_CLIPBOARD,
+			readContent: async () => ({
+				image: ICON,
+				text: "before\r\n**bold** after",
+				fileUrls: [],
+			}),
+		});
+		await t.controller.copyRichText(rich);
+
+		expect(await t.controller.handleImagePaste()).toBe(true);
+		expect(t.editor.richText()).toEqual(rich);
+		expect(t.editor.pendingImages).toEqual([]);
+	});
 });
 
 /** A real session with paste protection on; `await using` disposes it. */
@@ -146,57 +165,65 @@ function createProtectedSession(dir: TempDir) {
 }
 
 describe("InputController protected paste", () => {
-	it("holds Enter until a detected credential is represented by a session-only atom", async () => {
-		using dir = TempDir.createSync("omp-input-secret-");
-		await using protectedSession = createProtectedSession(dir);
-		const { settings, session } = protectedSession;
-		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
-		const naming = gate();
-		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
-		// Esc on the choice protects the value for this session.
-		const showHookSelector = vi.fn(async (_title: string) => {
-			await naming.hold();
-			return undefined;
-		});
-		const t = createInputContext({ ctx: { settings, session, onInputCallback, showHookSelector } });
-		const controller = new InputController(t.ctx);
-		controller.setupKeyHandlers();
-		controller.setupEditorSubmitHandler();
+	it.each(["bracketed paste", "clipboard snapshot"])(
+		"holds Enter after %s until the credential is represented by a session-only atom",
+		async source => {
+			using dir = TempDir.createSync("omp-input-secret-");
+			await using protectedSession = createProtectedSession(dir);
+			const { settings, session } = protectedSession;
+			const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
+			const naming = gate();
+			const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+			// Esc on the choice protects the value for this session.
+			const showHookSelector = vi.fn(async (_title: string) => {
+				await naming.hold();
+				return undefined;
+			});
+			const t = createInputContext({ ctx: { settings, session, onInputCallback, showHookSelector } });
+			const text = `Use ${credential} for this request.`;
+			const controller = new InputController(t.ctx, {
+				...EMPTY_CLIPBOARD,
+				readContent: async () => ({ image: null, text, fileUrls: [] }),
+			});
+			controller.setupKeyHandlers();
+			controller.setupEditorSubmitHandler();
 
-		let draftBeforeEnter: readonly RichTextPart[] | undefined;
-		let displayedBeforeEnter: string | undefined;
-		const replay = t.fn.shell.input;
-		t.fn.shell.input = event => {
-			draftBeforeEnter = t.editor.richText();
-			displayedBeforeEnter = t.editor.text();
-			return replay(event);
-		};
-		t.paste(`Use ${credential} for this request.`);
-		expect(t.press("enter")).toBe("intercepted");
-		await naming.entered;
-		expect(t.editor.text()).not.toContain(credential);
-		expect(showHookSelector.mock.calls[0]?.[0]).not.toContain(credential);
-		expect(onInputCallback).not.toHaveBeenCalled();
+			let draftBeforeEnter: readonly RichTextPart[] | undefined;
+			let displayedBeforeEnter: string | undefined;
+			const replay = t.fn.shell.input;
+			t.fn.shell.input = event => {
+				draftBeforeEnter = t.editor.richText();
+				displayedBeforeEnter = t.editor.text();
+				return replay(event);
+			};
+			const pending = source === "bracketed paste" ? t.paste(text) : controller.handleImagePaste();
+			expect(t.press("enter")).toBe("intercepted");
+			await naming.entered;
+			expect(t.editor.text()).not.toContain(credential);
+			expect(showHookSelector.mock.calls[0]?.[0]).not.toContain(credential);
+			expect(onInputCallback).not.toHaveBeenCalled();
 
-		const submitted = nextCall(onInputCallback);
-		naming.release();
-		await submitted;
-		const [registered] = session.obfuscator?.getNamedSecrets() ?? [];
-		expect(registered).toMatchObject({ ephemeral: true, n: 1 });
-		const placeholder = registered && session.obfuscator?.placeholderForNamedSecret(registered.id);
-		expect(placeholder && session.obfuscator?.deobfuscate(placeholder)).toBe(credential);
-		expect(draftBeforeEnter).toEqual([
-			"Use ",
-			{ type: "secret", id: registered?.id, ephemeral: true, n: 1 },
-			" for this request.",
-		]);
-		const input = onInputCallback.mock.calls[0]?.[0];
-		expect(input?.richText).toEqual(draftBeforeEnter);
-		expect(t.fn.showStatus.mock.calls.at(-1)?.[0]).toContain("this session only");
-		expect(JSON.stringify([displayedBeforeEnter, draftBeforeEnter, t.fn.showStatus.mock.calls, input])).not.toContain(
-			credential,
-		);
-	});
+			const submitted = nextCall(onInputCallback);
+			naming.release();
+			await submitted;
+			await pending;
+			const [registered] = session.obfuscator?.getNamedSecrets() ?? [];
+			expect(registered).toMatchObject({ ephemeral: true, n: 1 });
+			const placeholder = registered && session.obfuscator?.placeholderForNamedSecret(registered.id);
+			expect(placeholder && session.obfuscator?.deobfuscate(placeholder)).toBe(credential);
+			expect(draftBeforeEnter).toEqual([
+				"Use ",
+				{ type: "secret", id: registered?.id, ephemeral: true, n: 1 },
+				" for this request.",
+			]);
+			const input = onInputCallback.mock.calls[0]?.[0];
+			expect(input?.richText).toEqual(draftBeforeEnter);
+			expect(t.fn.showStatus.mock.calls.at(-1)?.[0]).toContain("this session only");
+			expect(
+				JSON.stringify([displayedBeforeEnter, draftBeforeEnter, t.fn.showStatus.mock.calls, input]),
+			).not.toContain(credential);
+		},
+	);
 
 	it("pastes a value marked as not a secret verbatim, asking once per distinct value", async () => {
 		using dir = TempDir.createSync("omp-input-secret-");
@@ -319,6 +346,21 @@ describe("InputController.handleImagePaste image files on the clipboard", () => 
 		expect(t.editor.pendingImages).toHaveLength(images);
 		expect(t.editor.pendingImages[0]?.type).toBe("image");
 		expect(t.ctx.showStatus).not.toHaveBeenCalledWith("Clipboard is empty");
+	});
+
+	it("uses one snapshot when its clipboard image path has disappeared", async () => {
+		const readImage = vi.fn(async () => ICON);
+		const readText = vi.fn(async () => "later clipboard");
+		const readContent = vi.fn(async () => ({ image: null, text: file("vanished.png"), fileUrls: [] }));
+		const t = createContext({ readImage, readText, readContent });
+
+		expect(await t.controller.handleImagePaste()).toBe(true);
+		expect(readContent).toHaveBeenCalledTimes(1);
+		expect(readImage).not.toHaveBeenCalled();
+		expect(readText).not.toHaveBeenCalled();
+		expect(t.status()).toContain("Image not found at");
+		expect(t.editor.pendingImages).toEqual([]);
+		expect(t.editor.text()).toBe("");
 	});
 
 	it("attaches the file bytes, not the co-advertised Finder icon bitmap, but falls to the bitmap for a non-image file URL", async () => {
