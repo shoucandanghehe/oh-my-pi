@@ -11,6 +11,9 @@ declare const self: Worker;
 Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
 // Linux keeps macOS runs off the real pbcopy; the native write is stubbed.
 Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+delete process.env.TERMUX_VERSION;
+delete process.env.WSL_DISTRO_NAME;
+delete process.env.WSL_INTEROP;
 const stdout: string[] = [];
 spyOn(process.stdout, "write").mockImplementation(chunk => {
 	stdout.push(typeof chunk === "string" ? chunk : chunk.toString());
