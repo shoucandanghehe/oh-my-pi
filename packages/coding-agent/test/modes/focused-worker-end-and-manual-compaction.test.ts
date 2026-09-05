@@ -88,7 +88,7 @@ function createHarness(options: { compact?: AgentSession["compact"] } = {}) {
 	const ctx = createInteractiveModeContext({
 		settings,
 		session: mainOverrides,
-		setTerminalProgress: active => {
+		terminalProgress: active => {
 			terminalProgress.push(active);
 		},
 		showWorking: (kind, spec) => {

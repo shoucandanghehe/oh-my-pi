@@ -34,7 +34,9 @@ function subscribedController(
 ) {
 	const events = sessionEvents();
 	const state = { runActive: false };
+	const progress = vi.fn((_active: boolean) => {});
 	const ctx = createInteractiveModeContext({
+		terminalProgress: progress,
 		session: {
 			subscribe: events.subscribe,
 			subscribeRunState: events.subscribeRunState,
@@ -50,6 +52,7 @@ function subscribedController(
 	controller.subscribeToAgent();
 	return {
 		ctx,
+		progress,
 		state,
 		controller,
 		emit: events.emit,
@@ -333,9 +336,8 @@ describe("EventController reconcileMainRun and resetMainRun", () => {
 	} as AgentSessionEvent;
 
 	it("preserves terminal progress during active auto-compaction when settling or already idle, and clears it on isCompacting: false", () => {
-		const { ctx, controller, emit } = subscribedController();
+		const { ctx, controller, emit, progress } = subscribedController();
 		cfgTerminalShowProgress.set(ctx.settings, true);
-		const progress = vi.spyOn(ctx, "setTerminalProgress");
 
 		emit(AGENT_START);
 		emit(compactionStart);
@@ -355,9 +357,8 @@ describe("EventController reconcileMainRun and resetMainRun", () => {
 	});
 
 	it("leaves #mainCompacting untouched when reconcileMainRun(false) omits isCompacting while main is idle", () => {
-		const { ctx, controller, emit } = subscribedController();
+		const { ctx, controller, emit, progress } = subscribedController();
 		cfgTerminalShowProgress.set(ctx.settings, true);
-		const progress = vi.spyOn(ctx, "setTerminalProgress");
 
 		emit(compactionStart);
 		expect(progress).toHaveBeenLastCalledWith(true);
@@ -370,9 +371,8 @@ describe("EventController reconcileMainRun and resetMainRun", () => {
 
 	it("resetMainRun clears compaction progress, resets status to idle, and fences out queued agent_end", async () => {
 		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
-		const { ctx, controller, emit, settled } = subscribedController();
+		const { ctx, controller, emit, progress, settled } = subscribedController();
 		cfgTerminalShowProgress.set(ctx.settings, true);
-		const progress = vi.spyOn(ctx, "setTerminalProgress");
 
 		emit(AGENT_START);
 		emit(compactionStart);
@@ -408,9 +408,8 @@ describe("EventController reconcileMainRun and resetMainRun", () => {
 	});
 
 	it("turns progress on for a snapshot reporting compaction the guest never saw start", () => {
-		const { ctx, controller } = subscribedController();
+		const { ctx, controller, progress } = subscribedController();
 		cfgTerminalShowProgress.set(ctx.settings, true);
-		const progress = vi.spyOn(ctx, "setTerminalProgress");
 
 		// Joined during the host's idle auto-compaction: no auto_compaction_start was mirrored.
 		controller.reconcileMainRun(false, { isCompacting: true });
