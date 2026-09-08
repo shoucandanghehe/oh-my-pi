@@ -16,6 +16,7 @@ import {
 } from "./details/resolve";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import { createReportIssueTool, isAutoQaEnabled } from "./report-tool-issue";
+import { createRoastTool } from "./roast";
 import { toolCommandCallName, toolCommandDispatches } from "./tool-commands";
 import { ToolError } from "./tool-errors";
 
@@ -207,7 +208,7 @@ const STAGED_ACTION_TOOLS = [
 	{ action: "discard", name: REJECT_COMMAND_NAME, label: "Reject", verb: "Discard", parameters: rejectSchema },
 ] as const;
 
-/** Tools behind the session's single-string special commands: `resolve`, `reject`, `propose`, and `report_issue` under Auto-QA. */
+/** Tools behind the session's single-string commands: `resolve`, `reject`, `propose`, `roast`, and `report_issue` under Auto-QA. */
 export function specialToolCommands(session: ToolSession): Tool[] {
 	const tools: Tool[] = STAGED_ACTION_TOOLS.map(
 		({ action, name, label, verb, parameters }): AgentTool<typeof resolveSchema> => ({
@@ -249,7 +250,7 @@ export function specialToolCommands(session: ToolSession): Tool[] {
 			}
 		},
 	};
-	tools.push(propose);
+	tools.push(propose, createRoastTool(session));
 	if (isAutoQaEnabled(session.settings)) tools.push(createReportIssueTool(session));
 	return tools;
 }
