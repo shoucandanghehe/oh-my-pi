@@ -101,7 +101,9 @@ describe("createTools", () => {
 			["read", "write"],
 		],
 	])("%s", async (_name, overrides, settings, requested, expected) => {
-		expect(await toolNames(overrides, settings, requested)).toEqual(expected);
+		expect(await toolNames(overrides, settings, requested)).toEqual(
+			overrides.restrictToolNames ? expected : [...expected, "roast"],
+		);
 	});
 
 	it.each([true, false])("settles auto-find before publishing tools or hints (enabled=%s)", async enabled => {
@@ -166,14 +168,14 @@ describe("createTools", () => {
 			ok: false,
 			reason: "missing python",
 		});
-		expect(await toolNames({}, {}, ["eval"])).toEqual(["eval"]);
+		expect(await toolNames({}, {}, ["eval"])).toEqual(["eval", "roast"]);
 	});
 
 	it("keeps an explicit tool list top-level when it omits bash", async () => {
 		const session = createTestSession();
 		const tools = await createTools(session, ["read", "lsp", "write"]);
 		expect(session.toolCommands).toBeUndefined();
-		expect(tools.map(tool => tool.name)).toEqual(["read", "lsp", "write"]);
+		expect(tools.map(tool => tool.name)).toEqual(["read", "lsp", "write", "roast"]);
 	});
 
 	it("updates an already-created yield tool to the active workpool key schema", async () => {
@@ -223,12 +225,14 @@ describe("createTools", () => {
 
 	it("presents report_issue top-level without bash and as a command with it when Auto-QA is on", async () => {
 		const topLevel = createTestSession({}, { "dev.autoqa": true });
-		expect((await createTools(topLevel, ["read"])).map(tool => tool.name)).toEqual(["read", "report_issue"]);
+		expect((await createTools(topLevel, ["read"])).map(tool => tool.name)).toEqual(["read", "roast", "report_issue"]);
 		expect(topLevel.toolCommands).toBeUndefined();
 
 		const withBash = createTestSession({}, { "dev.autoqa": true });
-		expect((await createTools(withBash, ["bash", "read"])).map(tool => tool.name)).not.toContain("report_issue");
-		expect(toolCommandNames(withBash)).toContain("report_issue");
+		const names = (await createTools(withBash, ["bash", "read"])).map(tool => tool.name);
+		expect(names).not.toContain("report_issue");
+		expect(names).not.toContain("roast");
+		expect(toolCommandNames(withBash)).toEqual(expect.arrayContaining(["report_issue", "roast"]));
 	});
 
 	it("records active tools on the original session object", async () => {
