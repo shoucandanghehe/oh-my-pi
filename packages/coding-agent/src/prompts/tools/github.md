@@ -2,13 +2,13 @@
 
 <instruction>
 Select via `op`.
-- `repo`: `[host/]owner/repo`; qualify the host for a repo outside the checkout's own GitHub instance.
+- `repo`: `[host/]owner/repo`; omitted host uses `GH_HOST` (otherwise github.com), not necessarily the checkout's host. Qualify targets on another host.
 - `repo_view`: omit `repo` → current checkout.
 - `file_read`: read `path` (optional `:start-end`/`:start-`/`:-N` line range) or list directory from `repo`; omit `path` → root tree, omit `repo` → current checkout, `branch` → default branch.
 - `pr_create`: `head` defaults current branch; for user-owned fork PRs when not on the branch, pass `<fork-owner>:<branch>`.
 - `pr_update`: edit `pr` metadata (`title`, `body`, `base`), add `reviewer`/`assignee`/`label`, toggle draft (`draft: false` marks ready, `true` converts to draft), or change `state` (`open`/`closed`).
 - `pr_checkout`: PR(s) → dedicated git worktrees, never working tree; array `pr` batches multiple in one call.
-- `pr_push`: requires prior `op: pr_checkout`.
+- `pr_push`: requires prior `pr_checkout`; pass its returned local `branch`. Without `branch`, a PR number or URL selects `pr-<number>`; without either, the current branch in session cwd is used.
 - `search_issues`/`search_prs`/`search_commits`/`search_repos`: `query` optional with `since`/`until`; omit for date-only filter. `search_code`: `query` required; rejects `since`/`until`.
 - `search_*`: `repo` defaults current checkout's `owner/repo`; search elsewhere with `repo:`/`org:`/`user:` in `query`. `search_repos`: ignores `repo`; scope via `org:`/`language:` in `query`.
 - Boolean `AND`/`OR`/`NOT` combine text terms (never qualifiers) in `search_issues`/`search_prs`/`search_repos`. `search_code` (REST `/search/code`) treats `OR` as a literal word (run separate queries) and requires double quotes (`"…"`), not single quotes.

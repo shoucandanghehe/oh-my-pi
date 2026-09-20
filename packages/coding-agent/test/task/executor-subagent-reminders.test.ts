@@ -337,7 +337,7 @@ describe("runSubprocess", () => {
 
 		expect(opts?.requireYieldTool).toBe(false);
 		expect(opts?.toolNames).toEqual(["read"]);
-		expect(systemPromptOf(opts, ["system"]).at(-1)).toContain("your final message is your result");
+		expect(systemPromptOf(opts, ["system"]).at(-1)).toContain("Your final message is your result");
 		expect(prompts).toBe(1);
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toBe(report);

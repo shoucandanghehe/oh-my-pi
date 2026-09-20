@@ -7,6 +7,7 @@ const BASE = {
 	askToolName: "ask",
 	writeToolName: "write",
 	editToolName: "edit",
+	proposeIsCommand: false,
 	isHashlineEditMode: false,
 	iterative: false,
 	askAvailable: true,
@@ -30,24 +31,23 @@ describe("plan-mode re-entry prompt", () => {
 });
 
 describe("plan-mode-active tool availability", () => {
-	it("omits ask-tool directives when ask is unavailable", () => {
+	it("asks about material unresolved decisions only when ask is available", () => {
 		const withoutAsk = render({ askAvailable: false, iterative: true });
-		expect(withoutAsk).not.toContain("`ask`: 2–4 mutually exclusive options");
-		expect(withoutAsk).not.toContain("`ask` only for preferences/tradeoffs");
-		expect(withoutAsk).not.toContain("Using `ask` to gather requirements");
-
 		const withAsk = render({ askAvailable: true, iterative: true });
-		expect(withAsk).toContain("`ask`: 2–4 mutually exclusive options");
-		expect(withAsk).toContain("`ask` only for preferences/tradeoffs");
-		expect(withoutAsk).toContain("Record as Assumptions with a recommended default");
-		expect(withoutAsk).toContain("record preferences/tradeoffs as Assumptions");
-
-		const parallelWithoutAsk = render({ askAvailable: false, iterative: false });
-		expect(parallelWithoutAsk).toContain(
-			"record remaining preference questions as Assumptions with a recommended default",
+		expect(withoutAsk).not.toContain("`ask`");
+		expect(withAsk).toContain(
+			"use `ask` when missing information affects correctness, scope, compatibility, or risk",
 		);
-		// A prose question cannot end the turn in plan mode — no prose-terminal option.
-		expect(parallelWithoutAsk).not.toContain("Presenting a choice between approaches");
+		expect(withAsk).toContain("use `ask` for material unresolved decisions; resolve routine choices from context");
+		expect(withoutAsk).toContain("record the missing decision and a recommendation");
+		expect(withoutAsk).toContain(
+			"record unresolved decisions and recommendations; proceed only where the missing answer is not required",
+		);
+		expect(withAsk).not.toContain("record the missing decision and a recommendation");
+
+		const dependency = "record any required decision as a dependency, not an assumed approval";
+		expect(render({ askAvailable: false, iterative: false })).toContain(dependency);
+		expect(render({ askAvailable: true, iterative: false })).not.toContain(dependency);
 	});
 
 	it("omits scout-via-task dispatch when the task tool is unavailable", () => {
