@@ -162,14 +162,15 @@ describe("system prompt templates", () => {
 		{ name: "empty beside a literal", template: " \n\t", literal: true },
 	])("falls back from a $name discovered template", async ({ template, literal }) => {
 		await withDiscoveryHome(async ({ cwd, projectConfig }) => {
-			await Bun.write(path.join(projectConfig, "SYSTEM_TEMPLATE.md"), template);
 			if (literal) await Bun.write(path.join(projectConfig, "SYSTEM.md"), LITERAL);
 
-			const { text } = await render(cwd);
-			// The literal wins without the template rendering; otherwise the bundled prompt applies.
-			expect(text.includes(LITERAL)).toBe(literal);
-			expect(text.includes("⁂ Tool Policy")).toBe(!literal);
-			expect(text).not.toContain("TASK_BRANCH=");
+			const baseline = await render(cwd);
+			await Bun.write(path.join(projectConfig, "SYSTEM_TEMPLATE.md"), template);
+
+			const result = await render(cwd);
+			// The existing literal or bundled prompt wins; the template adds no rendered output.
+			expect(result.systemPrompt).toEqual(baseline.systemPrompt);
+			if (literal) expect(result.text).toContain(LITERAL);
 		});
 	});
 

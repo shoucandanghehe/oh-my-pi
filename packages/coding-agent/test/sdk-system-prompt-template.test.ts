@@ -56,6 +56,7 @@ describe("SDK systemPrompt replacements", () => {
 	});
 
 	it("falls back to the bundled prompt for callbacks when the native template is malformed", async () => {
+		const baseline = await start({});
 		let defaultPrompt: string[] = [];
 		const session = await start(
 			{
@@ -66,7 +67,7 @@ describe("SDK systemPrompt replacements", () => {
 			},
 			MALFORMED,
 		);
-		expect(defaultPrompt.join("\n\n")).toContain("⁂ Tool Policy");
+		expect(defaultPrompt).toEqual(baseline.systemPrompt);
 		expect(session.systemPrompt).toEqual(["callback replacement"]);
 	});
 

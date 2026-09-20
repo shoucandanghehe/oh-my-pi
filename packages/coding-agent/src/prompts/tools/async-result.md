@@ -1,8 +1,7 @@
 <system-notice>
-{% if multiple %}{{ jobs | length }} background jobs have completed. Resume your work using the results below.
+{% if multiple %}{{ jobs | length }} background jobs have completed. Results below.
 
-{% else %}Background job {{ jobs[0].jobId }}{% if jobs[0].namedByCommand %} ({{ jobs[0].headerLabel }}){% endif %} has completed.
-Resume your work using the result below.
+{% else %}Background job {{ jobs[0].jobId }}{% if jobs[0].namedByCommand %} ({{ jobs[0].headerLabel }}){% endif %} has completed. Result below.
 {% endif %}{% for job in jobs %}{% if multiple %}── Job {{ job.jobId }}{% if job.headerLabel %} ({{ job.headerLabel }}){% endif %} ──
 {% endif %}{{ job.result }}{% if job.showAgentUrl %}
 

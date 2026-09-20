@@ -1136,8 +1136,8 @@ describe("AgentSession prewalk", () => {
 			await created.session.prompt("do the task");
 
 			const text = created.contexts.flatMap(messages => messages.map(messageText)).join("\n---\n");
-			expect(text.includes("write complete plan")).toBe(plan);
-			expect(text.includes("You MUST call") && text.includes("first in this turn")).toBe(!plan);
+			expect(text.includes("Consolidate the investigation into an execution plan")).toBe(plan);
+			expect(text.includes("You MUST call `todo` first in this turn")).toBe(!plan);
 		});
 	});
 });

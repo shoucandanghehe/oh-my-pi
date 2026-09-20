@@ -285,14 +285,14 @@ describe("system prompt tool inventory", () => {
 		},
 	);
 
-	it("references mounted-only tools by their bare command name", async () => {
+	it("references mounted-only tools in guidance without listing them as direct tools", async () => {
 		const { text } = await prompt({
 			toolNames: ["read", "bash"],
 			tools: TOOLS,
 			mountedCommands: [{ name: "lsp", summary: "Language server." }],
 		});
-		expect(text).toContain("MUST use `lsp` for definitions");
-		expect(text).toContain("MUST run `lsp` references first");
+		expect(text).toContain("`lsp` for definitions");
+		expect(inventoryNames(text)).toEqual(["read", "bash"]);
 	});
 
 	it.each([
@@ -321,20 +321,26 @@ describe("system prompt tool inventory", () => {
 		},
 	);
 
-	it("renders exactly one of the map-unknown-code, explore and inline-first delegation rules per bias", async () => {
+	it("lets eager task mode override balanced and restrained delegation without overriding gated policy", async () => {
 		const rules = async (delegationBias: DelegationBias, eagerTasks: boolean) => {
-			const { blocks } = await prompt({ toolNames: ["read", "task"], delegationBias, eagerTasks });
-			return ["Map unknown code via `task`", "Unfamiliar subsystem?", "Inline first."].map(
-				needle => blocks[0].split(needle).length - 1,
-			);
+			const { text } = await prompt({ toolNames: ["read", "task"], delegationBias, eagerTasks });
+			const policy = text.match(/^# Delegation\n([\s\S]+?)^## Coordinate assignments$/m)?.[1];
+			if (policy === undefined) throw new Error("Expected a delegation policy");
+			return policy.trim();
 		};
-		expect(await rules("eager", false)).toEqual([1, 0, 0]);
-		expect(await rules("eager", true)).toEqual([1, 0, 0]);
-		expect(await rules("balanced", false)).toEqual([0, 1, 0]);
-		expect(await rules("balanced", true)).toEqual([1, 0, 0]);
-		expect(await rules("restrained", true)).toEqual([1, 0, 0]);
-		expect(await rules("restrained", false)).toEqual([0, 0, 1]);
-		expect(await rules("gated", true)).toEqual([0, 0, 0]);
+		const eager = await rules("eager", true);
+		expect(await rules("balanced", true)).toBe(eager);
+		expect(await rules("restrained", true)).toBe(eager);
+		const [eagerBias, balancedBias, restrainedBias, gated, gatedProactive] = await Promise.all([
+			rules("eager", false),
+			rules("balanced", false),
+			rules("restrained", false),
+			rules("gated", false),
+			rules("gated", true),
+		]);
+		expect(gated).toContain("Subagent use requires an explicit request");
+		expect(gatedProactive).toContain("Proactive multi-agent delegation is active");
+		expect(new Set([eager, eagerBias, balancedBias, restrainedBias, gated, gatedProactive]).size).toBe(6);
 	});
 
 	it("appends each advertised prelude's guidance as its own block, keeping preludes out of the inventory", async () => {
@@ -344,18 +350,24 @@ describe("system prompt tool inventory", () => {
 			description: "Runs code cells.",
 			parameters: { type: "object", properties: {} },
 		});
-		const { blocks, text } = await prompt({
+		const options = {
 			toolNames: ["read", "eval"],
 			tools,
 			nativeTools: true,
 			inlineToolDescriptors: true,
-			evalPreludes: [{ name: "browser" }, { name: "computer", guidance: "COMPUTER-GUIDANCE" }],
+		};
+		const browser = { name: "browser" };
+		const { blocks, text } = await prompt({
+			...options,
+			evalPreludes: [browser, { name: "computer", guidance: "COMPUTER-GUIDANCE" }],
 		});
 		expect(blocks[1]).toBe("COMPUTER-GUIDANCE");
 		expect(blocks.filter(block => block.includes("COMPUTER-GUIDANCE"))).toHaveLength(1);
 		// Prelude names still drive the verification bullets.
-		expect(blocks[0]).toContain("Desktop: eval `computer` helpers");
-		expect(blocks[0]).not.toContain("No runtime for changed surface");
+		const desktopGuidance = "eval `computer` helpers";
+		expect(blocks[0]).toContain(desktopGuidance);
+		const withoutComputer = await prompt({ ...options, evalPreludes: [browser] });
+		expect(withoutComputer.blocks[0]).not.toContain(desktopGuidance);
 		expect(text).toContain("type eval = (");
 		expect(text).not.toContain("type computer = (");
 	});
@@ -413,8 +425,8 @@ describe("system prompt tool inventory", () => {
 			nativeTools: true,
 			inlineToolDescriptors: true,
 		});
-		expect(text).not.toContain("Default for any compute");
-		expect(text).not.toContain("use `eval` cells");
+		expect(text).toContain("type bash = (");
+		expect(text).not.toContain("type eval = (");
 	});
 
 	describe("skill URL guidance", () => {
@@ -565,13 +577,13 @@ describe("system prompt tool inventory", () => {
 		const scout = async (scoutAvailable: boolean) =>
 			(await prompt({ toolNames: ["read", "bash", "task"], tools: TOOLS, delegationBias: "eager", scoutAvailable }))
 				.text;
-		expect(await scout(true)).toContain("read-only scout");
-		expect(await scout(false)).not.toContain("read-only scout");
+		expect(await scout(true)).toContain("`scout`");
+		expect(await scout(false)).not.toContain("`scout`");
 
 		const todo = async (toolNames: string[]) =>
 			(await prompt({ toolNames, tools: TOOLS, nativeTools: true, inlineToolDescriptors: false })).text;
-		expect(await todo(["read", "bash", "todo"])).toContain("Update todos");
-		expect(await todo(["read", "bash"])).not.toContain("Update todos");
+		expect(await todo(["read", "bash", "todo"])).toContain("Use `todo` according to its tracking contract");
+		expect(await todo(["read", "bash"])).not.toContain("Use `todo`");
 	});
 
 	// A session without `read` cannot open `help://read/urls`, so the grammar that link stands for must ship inline.

@@ -3,8 +3,7 @@
 {% endif %}
 {{customPrompt}}
 {% if skills %}
-Skills are specialized knowledge. Scan descriptions for your task domain.
-If a skill applies, you MUST read `skill://<name>` before proceeding.
+When a task matches an available skill, MUST read `skill://<name>` before the work it governs; reuse content already loaded and unchanged. Apply it within the requested scope. Honor applicable approval rules; NEVER invent extra tasks or gates from a suggested workflow.
 <skills>
 {% for skill in skills %}
 <skill name="{{ skill.name }}">
