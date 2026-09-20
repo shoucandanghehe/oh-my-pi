@@ -137,10 +137,14 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			cfgTaskDisabledAgents.get(this.session.settings),
 			this.session.getSessionSpawns?.() ?? "*",
 		);
-		// Both render inputs are booleans; pack them so repeat reads skip the template render.
+		// Only the visibility flags vary during the session.
 		const key = (eagerDelegation ? 1 : 0) | (scoutAvailable ? 2 : 0);
 		if (key !== this.#descriptionKey) {
-			this.#description = prompt.render(astGrepDescription, { eagerDelegation, scoutAvailable });
+			this.#description = prompt.render(astGrepDescription, {
+				eagerDelegation,
+				scoutAvailable,
+				pageSize: DEFAULT_AST_LIMIT,
+			});
 			this.#descriptionKey = key;
 		}
 		return this.#description;

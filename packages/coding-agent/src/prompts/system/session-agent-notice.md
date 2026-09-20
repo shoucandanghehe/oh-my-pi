@@ -1,5 +1,5 @@
 <system-notice id="session-agents">
-User-tagged model agents changed. These `m<N>` pseudonyms are the `agent` names accepted by `task` and eval `agent()`/`workpool()`, each pinned to the model the user tagged; spawn one only when the user names it. This lists only what changed; any pseudonym not named here is unaffected.
+User-tagged model agents changed. `task`, eval `agent()` and `workpool()` accept each `m<N>` as an `agent` pinned to the tagged model. These agents form a reusable pool on this branch. A tag sets no quota: choose the number and split of tasks by the work unless the user specifies them. Only changes are listed.
 {% if added %}
 Now available:
 {% for item in added %}

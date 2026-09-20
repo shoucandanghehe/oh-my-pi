@@ -1,20 +1,9 @@
-One cell per call; top-level state persists, including across compaction.{% if spawns %} Subagents have separate kernels.{% endif %}
-A cell without `timeout` stops after {{timeoutDefault}}s{% if timeoutRaisable %}; pass a larger `timeout` for slow subprocesses, network calls or large scans{% endif %}.
-{% if spawns %}
-{% if eagerDelegation %}
-For 2+ independent items, use a named `workpool()`; results auto-deliver.
-{% if waitTool %}
-If blocked, leave `eval` and call `wait`.
-{% endif %}
-{% endif %}
-{% endif %}
-{% if py %}
-Python: plain Python subprocess, not IPython (no `get_ipython()`, `obj?`, or %matplotlib).
-Magics like %pip, %load, %time and `!cmd` are rewritten to Python.
-Top-level `await` works; so does `asyncio.run(…)`, but its coroutine runs on a worker thread, where main-thread-only APIs (`loop.add_signal_handler`, `signal.signal`) fail.
-{% endif %}
-{% if js %}JS: Bun (Bun.file, Bun.write, Bun.$); top-level `await`/`return` work.{% endif %}
-On error, retry only the failed step; earlier steps may have taken effect.
+One cell per call; {% if js %}JS{% if py %} and retained Python{% endif %}{% else %}retained Python{% endif %} kernels preserve top-level state, including across compaction.{% if py %} `python.kernelMode='per-call'` starts fresh for every Python call; include required setup in every Python cell.{% endif %}{% if spawns %} Subagents have separate kernels.{% endif %}
+A cell without `timeout` stops after {{ timeoutDefault }}s{% if timeoutRaisable %}; pass a larger `timeout` for slow subprocesses, network calls or large scans{% endif %}.
+{% if spawns %}{% if eagerDelegation %}For 2+ independent items, use a named `workpool()`; results auto-deliver.{% if waitTool %} If blocked, leave `eval` and call `wait`.{% endif %}{% endif %}{% endif %}
+{% if py %}Python: plain Python subprocess, not IPython (no `get_ipython()`, `obj?`, or `%matplotlib`). Magics like `%pip`, `%load`, `%time` and `!cmd` are rewritten to Python. Top-level `await` works; `asyncio.run(…)` runs its coroutine on a worker thread, where main-thread-only APIs (`loop.add_signal_handler`, `signal.signal`) fail.{% endif %}
+{% if js %}JS: Bun (`Bun.file`, `Bun.write`, `Bun.$`); top-level `await`/`return` work.{% endif %}
+After an error, earlier steps may already have taken effect; if you rerun, rerun only what failed.
 Printing an image{% if py %} or figure{% endif %} attaches it.
 
 <prelude>
@@ -64,7 +53,7 @@ await sh(command, { timeout? })  await sh`cmd ${arg}` — embedded bash engine, 
 {% else %}
 <namespaces>
 More globals; `read` the linked docs before first use:
-- `judge`, {% if py and js %}`judge_batch` (Py) / `judgeBatch` (JS){% else %}{% if py %}`judge_batch`{% else %}`judgeBatch`{% endif %}{% endif %}, `completion`: classification, bulk judgment, model calls → help://eval/judge
+- `judge`, {% if py and js %}`judge_batch` (Python) / `judgeBatch` (JS){% else %}{% if py %}`judge_batch`{% else %}`judgeBatch`{% endif %}{% endif %}, `completion`: classification, bulk judgment, model calls → help://eval/judge
 - `%load`{% if py %}, `%pip`{% endif %}{% if js %}, `%bun add`{% endif %}, `budget`{% if evalTools %}, `@tool`/`tool(fn)`{% endif %}: setup, installs, utilities → help://eval/helpers
 {% if spawns %}
 - `agent`, `workpool`: background subagents, DAG waves → help://eval/agents
@@ -82,7 +71,7 @@ No `read` needed before first use; the guide follows the first call's result (fu
 {% endif %}
 
 <critical>
-NEVER repeat successful setup. Kernel-loss notice means reload setup.
+Persistent kernels: NEVER repeat successful setup. Kernel-loss notice means reload setup.
 </critical>
 
 {% if timedPromotion %}

@@ -156,7 +156,7 @@ The tool returns a single text block in `content[0].text` plus structured `detai
 - Pagination: `skip` is a file-page offset for multi-file scopes. The result text says `Use skip=<N> for the next page` when more files remain.
 - Native directory-scan cache: disabled natively for this tool — `GrepOptions` has no `cache` field; `build_grep_walk_request` hard-codes `.cache(false)` in `crates/natives/src/grep.rs`.
 - Native grep wall-clock budget: `30_000ms` per invocation (`SEARCH_GREP_TIMEOUT_MS` in `packages/coding-agent/src/tools/grep.ts`); hitting it raises `Grep timed out after 30s; ...`.
-- Native per-file search window: `4 * 1024 * 1024` bytes (`MAX_FILE_BYTES` in `crates/natives/src/grep.rs`, mirrored as `NATIVE_GREP_MAX_FILE_BYTES` in `grep.ts`). Oversized host and internal-URL files are searched only over their leading window; directory scans defer them until normal-sized files have been searched and may omit that pass once the match budget is satisfied. Explicit oversized file scopes receive a partial-coverage note; oversized files whose prefix cannot be read contribute a skipped-file count.
+- Native search window: directory and glob scans, plus multiline searches of named files, cover the first 4 MiB per file (`MAX_FILE_BYTES` in `crates/xfs/src/grep/mod.rs`, mirrored as `NATIVE_GREP_MAX_FILE_BYTES` in `grep.ts`). A line selector filters the results within that window. To reach later content, use a single-line pattern on the explicit file path (streams the whole file) or `read`. Multiline searches on explicit oversized files report partial coverage.
 
 ## Errors
 

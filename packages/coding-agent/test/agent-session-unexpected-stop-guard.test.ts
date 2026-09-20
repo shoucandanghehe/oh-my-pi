@@ -110,10 +110,12 @@ const spyClassifier = (verdict: boolean) =>
 const assistantText = (session: AgentSession) =>
 	JSON.stringify(session.agent.state.messages.filter(message => message.role === "assistant"));
 const reminderCount = (session: AgentSession) =>
-	session.agent.state.messages.filter(
-		message =>
-			message.role === "developer" && JSON.stringify(message.content).includes("You said you would continue"),
-	).length;
+	session.agent.state.messages.filter(message => {
+		if (message.role !== "developer") return false;
+		const content = message.content;
+		const text = typeof content === "string" ? content : (content.find(part => part.type === "text")?.text ?? "");
+		return /^<system-injection>\n[\s\S]+\nAttempt #\d+\/3\n<\/system-injection>$/.test(text.trim());
+	}).length;
 
 /** Spies the judge model call (classifier and prompt rendering stay real); returns rendered judge prompts. */
 function stubJudgeVerdict(verdict: "YES" | "NO"): string[] {

@@ -16,7 +16,11 @@ BLOCKING agents return inline.
 
 # Inputs
 - `agent`: most specific{% if batchEnabled %}, inside each `tasks[]` item, NEVER at the top level{% endif %}.
-  - Omit only for the default (`{{defaultAgent}}`); NEVER name it.
+  - Omit `agent` when the spawn-policy default (`{{ defaultAgent }}`) fits.
+  - `default` and `slow` select general-purpose role agents. Choose the lowest suitable name in Available Agents; keep specialists for specialized work.
+{% if delegation.role %}
+  - Current tier: `{{ delegation.role }}` (`smol` < `default` < `slow`).{% if delegation.subagent %} Need a higher role? Report the blocker to Main; NEVER invoke it yourself.{% else %} Higher role-agent approval: `{{ delegation.approval }}`. Main asks once per session; dismissal records no decision.{% endif %}
+{% endif %}
 {% if scoutAvailable %}
   - Read-only research MUST use `scout` only when files unknown.
 {% endif %}
@@ -83,6 +87,6 @@ Tasks NEVER run full builds or whole test suites mid-flight; you run those once 
 
 # Available Agents
 {% if spawningDisabled %}Agent spawning is currently disabled.
-{% else %}{% if hasModelMentions %}`m<N>` = user-tagged model (`<MDL id="<N>" agent="m<N>" name="…"/>`), not specialist; spawn only when user names it.
+{% else %}{% if hasModelMentions %}`m<N>` = user-tagged model (`<MDL id="<N>" agent="m<N>" name="…"/>`), not a specialist. Reuse any tagged model on this branch as often as needed. Tags form a pool; their count sets neither task count nor allocation.
 {% endif %}{% for agent in agents %}- `{{ agent.name }}`{% if agent.models %} (configured models: {% if agent.modelRole %}`{{ agent.modelRole }}` = {% endif %}{{ agent.models | join("`, else `") | wrap("`", "`") }}; your model if none is usable){% endif %}{% if agent.readOnly %} (read-only, no edits){% endif %}{% if agent.tools %} (tools: {{ agent.tools | join(", ") }}){% endif %}{% if agent.blocking %} (BLOCKING; inline result){% endif %}{% if agent.structured %} (STRUCTURED; schema result){% endif %}: {{ agent.description }}
 {% endfor %}{% endif %}

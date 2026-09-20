@@ -618,13 +618,17 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			cfgTaskDisabledAgents.get(this.session.settings),
 			this.session.getSessionSpawns?.() ?? "*",
 		);
-		// Every render input is a boolean; pack them so repeat reads skip the template render.
+		// Only the three visibility flags vary during the session.
 		const key = (hasFind ? 1 : 0) | (eagerDelegation ? 2 : 0) | (scoutAvailable ? 4 : 0);
 		if (key !== this.#descriptionKey) {
 			this.#description = prompt.render(grepDescription, {
 				hasFind,
 				eagerDelegation,
 				scoutAvailable,
+				filesPerPage: DEFAULT_FILE_LIMIT,
+				multiFileMatches: MULTI_FILE_PER_FILE_MATCHES,
+				singleFileMatches: SINGLE_FILE_MATCHES,
+				prefixMiB: NATIVE_GREP_MAX_FILE_BYTES / (1024 * 1024),
 			});
 			this.#descriptionKey = key;
 		}

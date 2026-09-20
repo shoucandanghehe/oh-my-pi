@@ -49,7 +49,9 @@ describe("AgentSession magic keyword settings", () => {
 	const noticeTypes = (messages: AgentMessage[]) =>
 		messages.flatMap(message => (message.role === "custom" ? [message.customType] : []));
 	const noticeText = (messages: AgentMessage[], customType: string) =>
-		JSON.stringify(messages.flatMap(m => (m.role === "custom" && m.customType === customType ? [m.content] : [])));
+		messages.flatMap(m =>
+			m.role === "custom" && m.customType === customType && typeof m.content === "string" ? [m.content] : [],
+		)[0];
 
 	it.each([
 		["please orchestrate and workflowz this", ["task", "eval"], ["orchestrate-notice", "workflow-notice"]],
@@ -74,22 +76,29 @@ describe("AgentSession magic keyword settings", () => {
 		expect(noticeTypes(toggledOff)).toEqual([]);
 	});
 
-	it("tailors notice content to the session's tools and settings and queues it before the user message", async () => {
+	it("tailors notice content to the session's tools and queues it before the user message", async () => {
 		const jevify = await promptMessages("jevify this commit", ["eval"]);
 		expect(noticeText(jevify, "jevify-notice")).toContain("judge(state, questions)");
-
-		// Scout disabled during the session.
-		const workflow = await promptMessages("please workflowz this", undefined, s =>
-			cfgTaskDisabledAgents.set(s, ["scout"]),
-		);
-		const notice = noticeText(workflow, "workflow-notice");
-		expect(notice.toLowerCase()).not.toContain("scout");
-		expect(notice).toContain("Explore inline FIRST");
 
 		const ultrathink = await promptMessages("ultrathink do the thing");
 		const noticeIdx = ultrathink.findIndex(m => m.role === "custom" && m.customType === "ultrathink-notice");
 		expect(noticeIdx).toBeGreaterThanOrEqual(0);
 		expect(noticeIdx).toBeLessThan(ultrathink.findIndex(m => m.role === "user"));
+	});
+
+	it("updates the workflowz workpool example when scout is disabled during the session", async () => {
+		const { session, settings, promptSpy } = create();
+		await session.prompt("please workflowz this");
+		cfgTaskDisabledAgents.set(settings, ["scout"]);
+		await session.prompt("please workflowz this");
+
+		const [before] = promptSpy.mock.calls[0]!;
+		const [after] = promptSpy.mock.calls[1]!;
+		if (!Array.isArray(before) || !Array.isArray(after)) throw new Error("Expected the queued turn messages");
+		expect(noticeText(before, "workflow-notice")).toContain('workpool("scout",');
+		const updated = noticeText(after, "workflow-notice");
+		expect(updated).toMatch(/workpool\((?:\{|name="review")/);
+		expect(updated).not.toContain('"scout"');
 	});
 
 	it.each([
