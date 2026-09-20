@@ -14,7 +14,7 @@ Failure — e.g., `old_string` absent or multiple matches without `replace_all: 
 </output>
 
 <critical>
-- MUST read file at least once in conversation before editing.
+- MUST read the file before editing. Replace mode leaves this check to you.
 </critical>
 
 <bash-alternatives>

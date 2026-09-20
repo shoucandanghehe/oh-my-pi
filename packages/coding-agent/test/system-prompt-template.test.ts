@@ -168,14 +168,15 @@ describe("system prompt templates", () => {
 		{ name: "empty beside a literal", template: " \n\t", literal: true },
 	])("falls back from a $name discovered template", async ({ template, literal }) => {
 		await withDiscoveryHome(async ({ cwd, projectConfig }) => {
-			await Bun.write(path.join(projectConfig, "SYSTEM_TEMPLATE.md"), template);
 			if (literal) await Bun.write(path.join(projectConfig, "SYSTEM.md"), LITERAL);
 
-			const { text } = await render(cwd);
-			// The literal wins without the template rendering; otherwise the bundled prompt applies.
-			expect(text.includes(LITERAL)).toBe(literal);
-			expect(text.includes("⁂ Tool Policy")).toBe(!literal);
-			expect(text).not.toContain("TASK_BRANCH=");
+			const baseline = await render(cwd);
+			await Bun.write(path.join(projectConfig, "SYSTEM_TEMPLATE.md"), template);
+
+			const result = await render(cwd);
+			// The existing literal or bundled prompt wins; the template adds no rendered output.
+			expect(result.systemPrompt).toEqual(baseline.systemPrompt);
+			if (literal) expect(result.text).toContain(LITERAL);
 		});
 	});
 
@@ -337,7 +338,7 @@ describe("per-model instructions", () => {
 			];
 			const bundled = await render(cwd, { appendSystemPrompt: "USER APPEND", modelInstructions });
 			const general = bundled.text.indexOf("GENERAL NOTE");
-			expect(bundled.text.lastIndexOf("- **Single-pass edits.**", general)).toBeGreaterThan(-1);
+			expect(bundled.text.lastIndexOf("# General", general)).toBeGreaterThan(-1);
 			expect(bundled.text.indexOf("# Tool I/O")).toBeGreaterThan(general);
 			expect(bundled.text).toContain("CRITICAL NOTE\n</critical>");
 			expect(bundled.text.indexOf("APPEND NOTE")).toBeGreaterThan(bundled.text.indexOf("USER APPEND"));
@@ -394,7 +395,7 @@ describe("per-model instructions", () => {
 		expect(message).toContain("/bad.md");
 		expect(message).toContain('unknown key "model"');
 		expect(message).toContain("models must be a glob or a non-empty list of globs, without surrounding spaces");
-		expect(message).toContain("at must be one of engineering,");
+		expect(message).toMatch(/at must be one of [^;]*\bengineering\b/);
 		expect(message).toContain("body must not be empty");
 	});
 });

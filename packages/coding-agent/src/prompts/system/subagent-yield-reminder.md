@@ -13,7 +13,7 @@ Request budget crossed; in-flight turn stopped → forced wrap-up. MUST call `yi
 
 - Consolidate all gathered value; mark remaining gaps incomplete, do not investigate further.
 - Do NOT call another tool or resume assignment.
-- Terminal `yield` only: report in `data`, `type` omitted.
+- Use the active `yield` contract: workpool items require their pending numeric `key` and exactly one of `data` or `error`; ordinary assignments use `data` matching the requested schema or `error` explaining incomplete work. Follow tool responses for remaining item keys.
 </system-reminder>
 {% endif %}
 {% else %}
@@ -52,16 +52,16 @@ Default option 1 unless an item is done or blocked.
 
 {% else %}
 
-Every turn MUST end with a tool call. First applicable:
-1. **Resume work** (assignment incomplete and not recording an incremental section): call next intended tool (edit, write, bash, grep, etc.). NEVER treat this reminder as forced stop.
-2. **Yield incremental section** — only if useful: call `yield` with non-empty `type: string[]`; matching sections accumulate; task continues.
-3. **Yield success** — only if genuinely complete: terminal `yield` carrying the report in `data`, `type` omitted.
-4. **Yield error** — only for a real, concrete, nameable blocker (missing file, unavailable API, contradictory spec): describe attempts and exact blocker. NEVER fabricate a "forced immediate-yield" or "system reminder required termination" reason; reminder not a blocker.
+Choose the next action from the assignment's actual state:
+1. **Continue work** — take the next useful, authorized tool action.
+2. **Return progress** — if useful and supported by the active yield contract, submit an incremental result.
+3. **Return completion** — use `yield` with the completed result.
+4. **Report a blocker** — use `yield` with the exact dependency and relevant findings when further progress needs unavailable input or authority.
 
-Default option 1 unless work done, blocked, or ready for an incremental section.
+Preserve the active tool schema. Workpool results require a numeric `key` and exactly one of `data` or `error`; ordinary structured results belong in `data`. A last-turn text result does not replace required structured data.
 
 {% endif %}
 {% endif %}
-NEVER end this turn with text only.
+This reminder grants no new authorization. NEVER end this turn with text only.
 </system-reminder>
 {% endif %}
