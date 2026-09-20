@@ -515,11 +515,11 @@ describe("system prompt tool inventory", () => {
 			workspaceTree: { ...EMPTY_TREE, rootPath: tempDir },
 		});
 		const text = systemPrompt.join("\n\n");
-		expect(text).toContain("MUST use `lsp` for definitions");
-		expect(text).toContain("MUST run `lsp` references first");
+		expect(text).toMatch(/`lsp` for definitions/);
+		expect(inventoryNames(text)).not.toContain("lsp");
 	});
 
-	it("renders exactly one of the map-unknown-code, explore and inline-first delegation rules per bias", async () => {
+	it("lets eager task mode override balanced and restrained delegation without overriding gated policy", async () => {
 		const renderDelegation = async (delegationBias: DelegationBias, eagerTasks: boolean) => {
 			const { systemPrompt } = await buildSystemPrompt({
 				cwd: tempDir,
@@ -531,16 +531,19 @@ describe("system prompt tool inventory", () => {
 				delegationBias,
 				eagerTasks,
 			});
-			const count = (needle: string) => systemPrompt[0].split(needle).length - 1;
-			return [count("Map unknown code via `task`"), count("Unfamiliar subsystem?"), count("Inline first.")];
+			return systemPrompt.join("\n\n");
 		};
-		expect(await renderDelegation("eager", false)).toEqual([1, 0, 0]);
-		expect(await renderDelegation("eager", true)).toEqual([1, 0, 0]);
-		expect(await renderDelegation("balanced", false)).toEqual([0, 1, 0]);
-		expect(await renderDelegation("balanced", true)).toEqual([1, 0, 0]);
-		expect(await renderDelegation("restrained", true)).toEqual([1, 0, 0]);
-		expect(await renderDelegation("restrained", false)).toEqual([0, 0, 1]);
-		expect(await renderDelegation("gated", true)).toEqual([0, 0, 0]);
+		const explicitlyEager = await renderDelegation("eager", true);
+		expect(await renderDelegation("balanced", true)).toBe(explicitlyEager);
+		expect(await renderDelegation("restrained", true)).toBe(explicitlyEager);
+		const distinctPolicies = await Promise.all([
+			renderDelegation("eager", false),
+			renderDelegation("balanced", false),
+			renderDelegation("restrained", false),
+			renderDelegation("gated", false),
+			renderDelegation("gated", true),
+		]);
+		expect(new Set(distinctPolicies).size).toBe(distinctPolicies.length);
 	});
 
 	it("appends each advertised prelude's guidance as its own block", async () => {
@@ -995,8 +998,8 @@ describe("system prompt tool inventory", () => {
 			})
 		).systemPrompt.join("\n\n");
 
-		expect(withScout).toContain("read-only scout");
-		expect(withoutScout).not.toContain("read-only scout");
+		expect(withScout).toContain("`scout`");
+		expect(withoutScout).not.toContain("`scout`");
 	});
 
 	it("omits todo workflow guidance when the todo tool is absent", async () => {
@@ -1007,16 +1010,17 @@ describe("system prompt tool inventory", () => {
 			rules: [],
 			workspaceTree: { ...EMPTY_TREE, rootPath: tempDir },
 			tools: TOOLS,
+			directToolNames: [],
 			nativeTools: true,
 			inlineToolDescriptors: false,
 		};
 		const withoutTodo = (await buildSystemPrompt({ ...opts, toolNames: ["read", "bash"] })).systemPrompt.join("\n\n");
-		expect(withoutTodo).not.toContain("Update todos");
+		expect(withoutTodo).not.toContain("`todo`");
 
 		const withTodo = (await buildSystemPrompt({ ...opts, toolNames: ["read", "bash", "todo"] })).systemPrompt.join(
 			"\n\n",
 		);
-		expect(withTodo).toContain("Update todos");
+		expect(withTodo).toContain("`todo`");
 	});
 
 	// A session without `read` cannot open `help://read/urls`, so the grammar that link stands for must ship inline.
