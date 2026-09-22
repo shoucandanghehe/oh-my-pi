@@ -16,6 +16,7 @@
  */
 
 import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { validateContextMedia } from "@oh-my-pi/pi-ai/media-input";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
@@ -653,6 +654,10 @@ export function buildOpenAiNativeHistory(
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 	supportsImageDetailOriginal = false,
 ): Array<Record<string, unknown>> {
+	const compactionApi = model.remoteCompaction?.api ?? model.api;
+	const compactionWireModel = model.remoteCompaction?.model ?? model.requestModelId ?? model.id;
+	// Check the compaction route without changing the API that produced the saved reasoning.
+	validateContextMedia({ ...model, api: compactionApi }, { messages }, undefined, compactionWireModel);
 	const input: Array<Record<string, unknown>> = previousReplacementHistory
 		? adaptComputerHistoryForCompaction(
 				[...degradeUnresolvedBlobHistoryItems(previousReplacementHistory)],
@@ -716,7 +721,9 @@ export function buildOpenAiNativeHistory(
 							detail: "auto",
 							image_url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
 						});
+						continue;
 					}
+					throw new Error(`OpenAI remote compaction cannot encode ${block.type} input`);
 				}
 			}
 			if (contentBlocks.length > 0) {

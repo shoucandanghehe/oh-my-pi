@@ -421,6 +421,32 @@ describe("SnapcompactInlineTransformer", () => {
 		framesOf(first).forEach((frame, i) => expect(framesOf(second)[i]).toBe(frame));
 	});
 
+	it("keeps historical tool results carrying audio or video intact", async () => {
+		const audioResult: ToolResultMessage = {
+			...toolResult("audio", LARGE),
+			content: [
+				{ type: "text", text: LARGE },
+				{ type: "audio", data: "YQ==", mimeType: "audio/mpeg" },
+			],
+		};
+		const videoResult: ToolResultMessage = {
+			...toolResult("video", LARGE),
+			content: [
+				{ type: "text", text: LARGE },
+				{ type: "video", data: "YQ==", mimeType: "video/mp4" },
+			],
+		};
+		const context: Context = {
+			messages: [userMessage("first user prompt"), audioResult, videoResult, toolResult("latest", LARGE)],
+		};
+		const compact = new SnapcompactInlineTransformer(withTestShape(TOOLS_ONLY), undefined, fakeFrames().renderer);
+
+		const transformed = await compact.transform(context, makeModel());
+		expect(transformed.messages[1]).toEqual(audioResult);
+		expect(transformed.messages[2]).toEqual(videoResult);
+		expect(transformed.messages[3]).not.toEqual(context.messages[3]);
+	});
+
 	it("compacts text in mixed tool results while preserving every source image and the input context", async () => {
 		const options = withTestShape(EVERYTHING);
 		const frames = fakeFrames();

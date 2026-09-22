@@ -29,6 +29,7 @@ import * as ai from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentials";
+import { UnsupportedMediaError } from "@oh-my-pi/pi-ai/error";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type {
@@ -435,6 +436,37 @@ async function withCodexSocketServer(
 		await server.stop(true);
 	}
 }
+
+describe("buildOpenAiNativeHistory media", () => {
+	test("rejects user audio even when the model metadata advertises it", () => {
+		const message: UserMessage = {
+			role: "user",
+			content: [
+				{ type: "text", text: "before" },
+				{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
+				{ type: "text", text: "after" },
+			],
+			timestamp: 1,
+		};
+		expect(() => buildOpenAiNativeHistory([message], makeOpenAiModel({ input: ["text", "audio"] }))).toThrow(
+			UnsupportedMediaError,
+		);
+	});
+
+	test("rejects tool-result audio before remote compaction can issue a request", () => {
+		const toolResult: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call_audio",
+			toolName: "record",
+			content: [{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" }],
+			isError: false,
+			timestamp: 1,
+		};
+		expect(() => buildOpenAiNativeHistory([toolResult], makeOpenAiModel({ input: ["text", "audio"] }))).toThrow(
+			UnsupportedMediaError,
+		);
+	});
+});
 
 // Codex carries native responses-API items on `providerPayload`. The history
 // builder reads call ids from there (not the message content blocks), so each
@@ -2421,6 +2453,26 @@ describe("compact() remote compaction", () => {
 			"Remote compaction failed",
 		);
 		expect(completeSpy).not.toHaveBeenCalled();
+	});
+
+	test.each(["v1", "v2", "codex-v2"])("falls back locally when %s cannot encode user video", async protocol => {
+		const completeSpy = mockLocalSummary();
+		const { preparation, model } = protocolCase(
+			protocol,
+			{
+				messagesToSummarize: [
+					{ role: "user", content: [{ type: "video", data: "YQ==", mimeType: "video/mp4" }], timestamp: 1 },
+				],
+			},
+			{ input: ["text", "video"] },
+		);
+		const { fetch, requests } = recordFetch(() => new Response());
+
+		const result = await runCompact(preparation, model, { fetch });
+
+		expect(result.summary).toContain("local summary");
+		expect(completeSpy).toHaveBeenCalled();
+		expect(requests).toEqual([]);
 	});
 });
 

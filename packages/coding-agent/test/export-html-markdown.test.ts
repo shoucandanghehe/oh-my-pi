@@ -39,4 +39,41 @@ describe("HTML export Markdown", () => {
 		expect(document.querySelector(".tree-node.active")?.getAttribute("data-id")).toBe("message-0");
 		expect(document.querySelector("#messages")?.textContent).toContain("root");
 	});
+	test("renders audio/video-only and mixed messages", () => {
+		const audio = { type: "audio", mimeType: "audio/wav", data: "UklGRg==" };
+		const video = { type: "video", mimeType: "video/mp4", data: "AAAA" };
+		const { document } = renderExportViewer(
+			[
+				messageEntry("user-audio-only", null, { role: "user", content: [audio] }, 1),
+				messageEntry("user-video-only", "user-audio-only", { role: "user", content: [video] }, 2),
+				messageEntry(
+					"assistant-mixed",
+					"user-video-only",
+					{
+						role: "assistant",
+						content: [
+							{ type: "text", text: "before media" },
+							audio,
+							video,
+							{ type: "text", text: "after media" },
+						],
+					},
+					3,
+				),
+			],
+			"assistant-mixed",
+		);
+
+		const userAudio = document.querySelector("#entry-user-audio-only audio");
+		const userVideo = document.querySelector("#entry-user-video-only video");
+		const assistant = document.getElementById("entry-assistant-mixed");
+		expect(userAudio?.getAttribute("src")).toBe("data:audio/wav;base64,UklGRg==");
+		expect(userAudio?.hasAttribute("controls")).toBe(true);
+		expect(userVideo?.getAttribute("src")).toBe("data:video/mp4;base64,AAAA");
+		expect(userVideo?.hasAttribute("controls")).toBe(true);
+		expect(assistant?.querySelector("audio")?.getAttribute("src")).toBe("data:audio/wav;base64,UklGRg==");
+		expect(assistant?.querySelector("video")?.getAttribute("src")).toBe("data:video/mp4;base64,AAAA");
+		expect(assistant?.textContent).toContain("before media");
+		expect(assistant?.textContent).toContain("after media");
+	});
 });

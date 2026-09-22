@@ -25,6 +25,7 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { validateContextMedia } from "@oh-my-pi/pi-ai/media-input";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
@@ -603,7 +604,8 @@ export function findCutPoint(
 		const message = getMessageFromEntry(entry);
 		if (message) {
 			accumulatedTokens +=
-				i === latestTurnIndex ? tokenizer.countLatestTurn(message) : tokenizer.countMessage(message);
+				(i === latestTurnIndex ? tokenizer.countLatestTurn(message) : tokenizer.countMessage(message)) +
+				estimateMediaTokens(message);
 		}
 		if (i !== cutPoints[cutPointIndex]) continue;
 		if (accumulatedTokens > keepRecentTokens) break;
@@ -951,6 +953,24 @@ function clampConversationToBudget(text: string, budgetTokens: number, tokens: n
 	const keep = Math.max(1024, Math.floor((text.length * budgetTokens * 0.95) / tokens));
 	if (keep >= text.length) return text;
 	return `${text.slice(0, keep)}\n\n[... ${text.length - keep} more characters truncated]`;
+}
+
+const AUDIO_TOKEN_ESTIMATE = 8_000;
+const VIDEO_TOKEN_ESTIMATE = 24_000;
+
+/**
+ * Tokenizer.countMessage intentionally only models text and image blocks.
+ * Compaction still needs a bounded charge for lifecycle media so a large
+ * base64 payload cannot distort cut-point selection.
+ */
+function estimateMediaTokens(message: AgentMessage): number {
+	if (!("content" in message) || typeof message.content === "string" || !Array.isArray(message.content)) return 0;
+	let total = 0;
+	for (const block of message.content) {
+		if (block.type === "audio") total += AUDIO_TOKEN_ESTIMATE;
+		else if (block.type === "video") total += VIDEO_TOKEN_ESTIMATE;
+	}
+	return total;
 }
 
 export async function generateSummary(
@@ -2030,6 +2050,12 @@ export async function compact(
 		const remoteSystemPrompt = summaryOptions.remoteSystemPrompt ?? [SUMMARIZATION_SYSTEM_PROMPT];
 		const buildV2Input = async (includeTail: boolean): Promise<RemoteCompactionV2Input> => {
 			const messages = convertToLlm(includeTail ? remoteMessages : remotePrefixMessages);
+			validateContextMedia(
+				model,
+				{ messages },
+				resolveCompactionEffort(model, summaryOptions.thinkingLevel),
+				model.remoteCompaction?.model,
+			);
 			const userMessages = convertToLlm(
 				[...messagesToSummarize, ...turnPrefixMessages, ...(includeTail ? recentMessages : [])].filter(
 					isUserAuthored,
@@ -2167,11 +2193,13 @@ export async function compact(
 			reportRemoteUsage(remote.usage, startedAt);
 			preserveData = { ...preserveData, ...storeCompactionV2PreserveData(remote, model) };
 		};
-		const whole = await buildV2Input(true);
-		if (whole.remoteHistory.length > 0) {
-			try {
+		let whole: RemoteCompactionV2Input | undefined;
+		try {
+			whole = await buildV2Input(true);
+			if (whole.remoteHistory.length > 0) {
+				const input = whole;
 				await sendRemoteCompaction(
-					() => sendV2(whole, !canCompactBeforeTail),
+					() => sendV2(input, !canCompactBeforeTail),
 					async () => {
 						const prefix = await buildV2Input(false);
 						if (prefix.remoteHistory.length === 0) return false;
@@ -2180,24 +2208,21 @@ export async function compact(
 					},
 				);
 				usedRemoteCompaction = true;
-			} catch (err) {
-				// A user/session abort is a cancellation, not a remote failure —
-				// swallowing it here would downgrade Esc into "fall back to local
-				// summarization" and keep compaction running on an aborted signal.
-				if (signal?.aborted) throw err;
-				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
-				// Claim the V1 fallback only when the V1 block below will run.
-				logger.warn(
-					shouldUseOpenAiRemoteCompaction(model)
-						? "OpenAI V2 remote compaction failed, falling back to V1 remote compaction"
-						: "OpenAI V2 remote compaction failed",
-					{
-						error: err instanceof Error ? err.message : String(err),
-						model: model.id,
-						provider: model.provider,
-					},
-				);
 			}
+		} catch (err) {
+			// Unsupported media disqualifies the native encoder; other history errors stay visible.
+			if (signal?.aborted || (!whole && !(err instanceof AIError.UnsupportedMediaError))) throw err;
+			if (whole) nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
+			logger.warn(
+				shouldUseOpenAiRemoteCompaction(model)
+					? "OpenAI V2 remote compaction failed, falling back to V1 remote compaction"
+					: "OpenAI V2 remote compaction failed",
+				{
+					error: err instanceof Error ? err.message : String(err),
+					model: model.id,
+					provider: model.provider,
+				},
+			);
 		}
 	}
 
@@ -2237,14 +2262,17 @@ export async function compact(
 			reportRemoteUsage(usage, startedAt);
 			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
 		};
-		const whole = buildOpenAiNativeHistory(
-			convertToLlm(remoteMessages),
-			model,
-			previousReplacementHistory,
-			supportsOriginalDetail,
-		);
-		if (whole.length > 0) {
-			try {
+		let remoteHistoryBuilt = false;
+		try {
+			// Unsupported media must fall back to local summarization even when history encoding fails.
+			const whole = buildOpenAiNativeHistory(
+				convertToLlm(remoteMessages),
+				model,
+				previousReplacementHistory,
+				supportsOriginalDetail,
+			);
+			remoteHistoryBuilt = true;
+			if (whole.length > 0) {
 				await sendRemoteCompaction(
 					() => sendV1(whole, !canCompactBeforeTail),
 					async () => {
@@ -2260,18 +2288,25 @@ export async function compact(
 					},
 				);
 				usedRemoteCompaction = true;
-			} catch (err) {
-				// A user/session abort is a cancellation, not a remote failure —
-				// swallowing it here would downgrade Esc into "fall back to local
-				// summarization" and keep compaction running on an aborted signal.
-				if (signal?.aborted) throw err;
+			}
+		} catch (err) {
+			// A user/session abort is a cancellation, not a remote failure —
+			// swallowing it here would downgrade Esc into "fall back to local
+			// summarization" and keep compaction running on an aborted signal.
+			if (signal?.aborted) throw err;
+			if (remoteHistoryBuilt) {
 				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
-				logger.warn("OpenAI remote compaction failed", {
+			}
+			logger.warn(
+				remoteHistoryBuilt
+					? "OpenAI remote compaction failed"
+					: "OpenAI remote compaction history construction failed, falling back to local summarization",
+				{
 					error: err instanceof Error ? err.message : String(err),
 					model: model.id,
 					provider: model.provider,
-				});
-			}
+				},
+			);
 		}
 	}
 

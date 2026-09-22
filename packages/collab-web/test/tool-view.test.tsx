@@ -22,6 +22,19 @@ it("shows only the intent label whether it comes from args or completed executio
 	}
 });
 
+it("renders tool audio and video in the shared browser and HTML export card", () => {
+	const html = render("read", {
+		result: {
+			content: [
+				{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
+				{ type: "video", mimeType: "video/mp4", data: "AAAA" },
+			],
+		},
+	});
+	expect(html).toMatch(/<audio[^>]*src="data:audio\/wav;base64,UklGRg=="/);
+	expect(html).toMatch(/<video[^>]*src="data:video\/mp4;base64,AAAA"/);
+});
+
 const image = { data: "aW1hZ2U=", mimeType: "image/png" };
 const art = {
 	tool: "generate_image",

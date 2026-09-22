@@ -1,5 +1,6 @@
 import type {
 	ImageContent,
+	MediaContent,
 	Message,
 	MessageAttribution,
 	ProviderPayload,
@@ -16,7 +17,7 @@ import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" w
 export interface CustomMessage<T = unknown> {
 	role: "custom";
 	customType: string;
-	content: string | (TextContent | ImageContent)[];
+	content: string | (TextContent | MediaContent)[];
 	display: boolean;
 	details?: T;
 	/** Who initiated this message for billing/attribution semantics. */
@@ -30,7 +31,7 @@ export interface CustomMessage<T = unknown> {
 export interface HookMessage<T = unknown> {
 	role: "hookMessage";
 	customType: string;
-	content: string | (TextContent | ImageContent)[];
+	content: string | (TextContent | MediaContent)[];
 	display: boolean;
 	details?: T;
 	/** Who initiated this message for billing/attribution semantics. */
@@ -60,7 +61,7 @@ export interface CompactionSummaryMessage {
 	/** Runtime-only ordered archive blocks for snapcompact: old text region,
 	 *  imaged middle, then new text region. When present, `summary` is already
 	 *  the final lead-in text (no legacy wrapper applied). */
-	blocks?: (TextContent | ImageContent)[];
+	blocks?: (TextContent | MediaContent)[];
 	/** User-written prompts of the summarized span, shown before `blocks` (see `retained-prompts.md`). Kept apart
 	 *  from `blocks` so a copy of the message still carries them and a text-only reader can swap the archive. */
 	retainedPrompts?: TextContent[];
@@ -90,7 +91,7 @@ declare module "../types" {
 }
 export type ConvertToLlm = (messages: AgentMessage[]) => Message[];
 
-function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | ImageContent)[] {
+function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | MediaContent)[] {
 	if (message.prunedAt === undefined) {
 		return message.content;
 	}
@@ -99,7 +100,7 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 	const firstTextIndex = message.content.findIndex(content => content.type === "text");
 	if (firstTextIndex < 0) return [{ type: "text", text }, ...message.content];
 
-	const content: (TextContent | ImageContent)[] = [];
+	const content: (TextContent | MediaContent)[] = [];
 	for (let index = 0; index < message.content.length; index++) {
 		const block = message.content[index];
 		if (block.type !== "text") content.push(block);
@@ -140,7 +141,7 @@ export interface CompactionSummaryMessageOptions {
 	shortSummary?: string;
 	providerPayload?: ProviderPayload;
 	images?: ImageContent[];
-	blocks?: (TextContent | ImageContent)[];
+	blocks?: (TextContent | MediaContent)[];
 	retainedPrompts?: TextContent[];
 	warning?: string;
 	/** Harness compaction method that produced this summary (e.g. "remote", "soft", "handoff"). */
@@ -190,7 +191,7 @@ export function createCompactionSummaryMessage(
 
 export function createCustomMessage(
 	customType: string,
-	content: string | (TextContent | ImageContent)[],
+	content: string | (TextContent | MediaContent)[],
 	display: boolean,
 	details: unknown | undefined,
 	timestamp: string,

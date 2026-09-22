@@ -24,7 +24,7 @@ import {
 import { buildSessionContext } from "./session-context";
 import type { FileEntry, RawFileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
-import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
+import { isExternalizableMediaPosition, isPersistenceTruncatedString } from "./session-persistence";
 import { FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
@@ -612,11 +612,11 @@ function collectCursorRecordSites(message: Record<string, unknown>, sites: BlobR
 }
 
 /**
- * Collect the blob references in session image blocks and provider image URLs.
+ * Collect the blob references in session media blocks and provider image URLs.
  * Snapcompact frames stay as references until context rebuilding selects them.
  */
 function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string): void {
-	if (key !== "frames" && isExternalizableImagePosition(value, key) && isBlobRef(value.data)) {
+	if (key !== "frames" && isExternalizableMediaPosition(value, key) && isBlobRef(value.data)) {
 		sites.push(fieldSite(value, "data", value.data, false));
 		return;
 	}
@@ -727,7 +727,7 @@ function entriesForBlobResolution(entries: FileEntry[]): FileEntry[] {
 	return sessionEntries;
 }
 
-/** Restore the image data that persistence externalized to the blob store, in place. */
+/** Restore the media data that persistence externalized to the blob store, in place. */
 export async function resolveBlobRefsInEntries(entries: FileEntry[], blobStore: BlobStore): Promise<void> {
 	await resolveBlobRefs(entriesForBlobResolution(entries), blobStore);
 }

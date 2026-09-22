@@ -68,6 +68,8 @@ import type {
 	MessageAttribution,
 	Model,
 	OAuthAccountIdentity,
+	AudioContent,
+	MediaContent,
 	ProviderResponseMetadata,
 	ProviderSessionState,
 	ResetCreditAccountStatus,
@@ -83,6 +85,7 @@ import type {
 	ToolResultMessage,
 	UsageReport,
 	UserMessage,
+	VideoContent,
 } from "@oh-my-pi/pi-ai";
 import { type Effort, SERVICE_TIER_UNAVAILABLE_FEATURE, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -334,7 +337,6 @@ import type { EditModeSetting } from "../edit/settings";
 import { getEditStore } from "../edit/store";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
-import { normalizeModelContextImages } from "../utils/image-loading";
 import { TokenRateMeter } from "../utils/token-rate";
 import { resumeCommand } from "../utils/resume-command";
 import {
@@ -3191,6 +3193,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			model: () => this.model,
+			activeRouteModel: () => this.#models.activeRouteModel,
 			localProtocolOptions: () => this.#localProtocolOptions(),
 			imageDescriptions: config.imageDescriptions,
 			transformContext: (messages, signal) => this.#transformContext(messages, signal),
@@ -9627,10 +9630,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#normalizeImagesForModel(images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, {
-			model: this.model,
-			autoResize: !cfgImagesNoAutoResize.get(this.settings),
-		});
+		return this.#providerBoundary.normalizeImagesForModel(images, !cfgImagesNoAutoResize.get(this.settings));
 	}
 
 	/**
@@ -10081,6 +10081,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
 				promptGeneration: queueGeneration,
+				attachments: options?.attachments,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10110,9 +10111,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		const normalizedImages = await this.#normalizeImagesForModel(options?.images);
 
-		const userContent: (TextContent | ImageContent)[] = [
+		const userContent: (TextContent | MediaContent)[] = [
 			{ type: "text", text: options?.synthetic ? expandedText : input.display },
 		];
+		if (options?.attachments?.length) {
+			userContent.push(...options.attachments);
+		}
 		if (normalizedImages?.length) {
 			userContent.push(...normalizedImages);
 		}
@@ -10155,6 +10159,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				attachments: options?.attachments,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10448,6 +10453,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!first) return undefined;
 		const text: string[] = [];
 		const images: ImageContent[] = [];
+		const attachments: MediaContent[] = [];
 		for (const message of userMessages) {
 			if (!("content" in message)) continue;
 			if (typeof message.content === "string") {
@@ -10458,16 +10464,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const part of message.content) {
 				if (part.type === "text") parts.push(part.text);
 				else if (part.type === "image") images.push(part);
+				else if (part.type === "audio" || part.type === "video") attachments.push(part);
 			}
 			text.push(parts.join(""));
 		}
 		const promptText = text.join("\n\n");
 		const preparationImages = images.length > 0 ? images : undefined;
+		const preparationAttachments = attachments.length > 0 ? attachments : undefined;
 		// Steering amends the running task; only a follow-up starts a new one worth routing.
 		const preparation =
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
-				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
-				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
+				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal, preparationAttachments)
+				: this.#prepareAgentStart(
+						first,
+						promptText,
+						preparationImages,
+						this.#promptGeneration,
+						signal,
+						"queued",
+						preparationAttachments,
+					);
 		return this.#commitOnDelivery(preparation, messages, promptText);
 	};
 
@@ -10526,6 +10542,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		prompt: string,
 		images: ImageContent[] | undefined,
 		signal: AbortSignal,
+		attachments?: MediaContent[],
 	): Promise<QueuedMessagePreparation> {
 		const generation = this.#promptGeneration;
 		const laps = new Laps();
@@ -10544,7 +10561,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					() => !signal.aborted && this.#promptGeneration === generation,
 				);
 		laps.lap("prewalkRouteMs");
-		const preparation = await this.#prepareAgentStart(message, prompt, images, generation, signal, "queued");
+		const preparation = await this.#prepareAgentStart(
+			message,
+			prompt,
+			images,
+			generation,
+			signal,
+			"queued",
+			attachments,
+		);
 		laps.lap("agentStartMs");
 		const decision = await autoPrewalk?.decision;
 		laps.lap("prewalkJudgeMs");
@@ -10584,6 +10609,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		generation: number,
 		signal: AbortSignal | undefined,
 		origin: "direct" | "queued",
+		attachments?: MediaContent[],
 	): Promise<QueuedMessagePreparation & { toolCommandDelivery: ToolCommandPromptDelivery }> {
 		const sessionGeneration = this.#sessionGeneration;
 		const alreadyDisposing = this.#isDisposed && origin === "direct";
@@ -10617,7 +10643,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(prompt, isCurrent, signal);
 			laps.lap("systemPromptMs");
 			if (!isCurrent()) return cancelled;
-			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
+			const result = await this.#extensionRunner?.emitBeforeAgentStart(
+				prompt,
+				images,
+				basePreparation.systemPrompt,
+				"prompt",
+				attachments,
+			);
 			laps.lap("hooksMs");
 			if (!isCurrent()) return cancelled;
 			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
@@ -10700,7 +10732,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" | "attachments"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -10857,7 +10889,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			const preparation = await logger.time("prompt:prepareAgentStart", () =>
-				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
+				this.#prepareAgentStart(
+					message,
+					expandedText,
+					options?.images,
+					generation,
+					setupAbort.signal,
+					"direct",
+					options?.attachments,
+				),
 			);
 			const preparedMessages = preparation.commit();
 			if (!preparedMessages) return false;
@@ -11337,7 +11377,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// enqueues as a user-role message) and place the developer message
 		// directly on the follow-up queue.
 		const normalizedImages = await this.#normalizeImagesForModel(images);
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
+		const content: (TextContent | MediaContent)[] = [{ type: "text", text: expandedText }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
 		}
@@ -11507,6 +11547,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			attachments?: MediaContent[];
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -11543,7 +11584,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			input.imageRefs,
 		);
 		const normalizedImages = preprocessed ? preprocessed.images : await this.#normalizeImagesForModel(images);
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text: input.display }];
+		const content: (TextContent | MediaContent)[] = [{ type: "text", text: input.display }];
+		if (options?.attachments?.length) {
+			content.push(...options.attachments);
+		}
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
 		}
@@ -11620,7 +11664,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pushQueuedUserMessage(
 		mode: "steer" | "followUp",
 		companions: readonly AgentMessage[],
-		content: (TextContent | ImageContent)[],
+		content: (TextContent | MediaContent)[],
 		attribution: MessageAttribution,
 		timestamp: number,
 		rawText: string,
@@ -12472,27 +12516,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * idle. Idle `aside` starts a turn directly, since there is no live run to inject into.
 	 */
 	async sendUserMessage(
-		content: string | (TextContent | ImageContent)[],
+		content: string | (TextContent | MediaContent)[],
 		options?: SendUserMessageOptions,
 	): Promise<void> {
-		// Normalize content to text string + optional images
+		// Normalize content to text string + optional images and media attachments
 		let text: string;
 		let images: ImageContent[] | undefined;
+		let attachments: (AudioContent | VideoContent)[] | undefined;
 
 		if (typeof content === "string") {
 			text = content;
 		} else {
 			const textParts: string[] = [];
 			images = [];
+			attachments = [];
 			for (const part of content) {
 				if (part.type === "text") {
 					textParts.push(part.text);
-				} else {
+				} else if (part.type === "image") {
 					images.push(part);
+				} else {
+					attachments.push(part);
 				}
 			}
 			text = textParts.join("\n");
 			if (images.length === 0) images = undefined;
+			if (attachments.length === 0) attachments = undefined;
 		}
 
 		const queueMode = options?.deliverAs;
@@ -12500,6 +12549,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
+					attachments,
 					rawText: text,
 				}))
 			) {
@@ -12522,12 +12572,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: options?.attribution,
 			expandPromptTemplates: false,
 			images,
+			attachments,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",
 			throwOnDrop: true,
 		});
 	}
 
-	/** Clear queued messages and return the user-restorable ones (text plus any attached images).
+	/** Clear queued messages and return the user-restorable ones (structured text plus media).
 	 *  Only user-authored messages (plain user turns, `attribution:"user"` custom like `/skill`) are
 	 *  returned for editor restore; their hidden companions leave with them (submitting the restored
 	 *  text builds them again). Plain Alt+Up dequeue leaves every other message queued so a
@@ -12695,7 +12746,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * {@link removeQueuedMessage}, returning the removed message as editor-restorable
-	 * content (its chip text and images); undefined when nothing matched.
+	 * content (structured text and media); undefined when nothing matched.
 	 */
 	takeQueuedMessage(text: string, queue: "steering" | "followUp"): RestoredQueuedMessage | undefined {
 		const selected = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();

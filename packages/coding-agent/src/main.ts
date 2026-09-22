@@ -2,7 +2,7 @@ import * as fsSync from "node:fs";
 import * as os from "node:os";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { ImageContent, MediaContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
@@ -695,7 +695,7 @@ async function runInteractiveMode(
 	eventBus?: EventBus,
 	subagentEventBus?: EventBus,
 	initialMessage?: string,
-	initialImages?: ImageContent[],
+	initialImages?: MediaContent[],
 	initialCommandStart?: number,
 	joinLink?: string,
 	startDeferredStartupWork?: (mode: InteractiveMode) => void,
@@ -893,9 +893,12 @@ async function runInteractiveMode(
 	// `steer` queues a CLI message into a turn the user may have already started instead of AgentBusyError.
 	const cliPromptHost = { skillCommands: mode.skillCommands, session };
 	if (initialMessage !== undefined) {
+		const images = initialImages?.filter((attachment): attachment is ImageContent => attachment.type === "image");
+		const attachments = initialImages?.filter(attachment => attachment.type !== "image");
 		await reportErrors(() =>
 			submitCliPrompt(cliPromptHost, initialMessage, {
-				images: initialImages,
+				images,
+				attachments,
 				streamingBehavior: "steer",
 				commandStart: initialCommandStart,
 			}),

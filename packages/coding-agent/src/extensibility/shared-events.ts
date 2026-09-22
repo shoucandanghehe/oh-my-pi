@@ -14,7 +14,7 @@
  */
 import { type AgentMessage, isNonBlankContext, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantRetryRecovery, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantRetryRecovery, MediaContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { Rule } from "../capability/rule";
 import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
@@ -381,8 +381,8 @@ interface ToolResultEventBase extends ToolEventIdentity {
 	type: "tool_result";
 	/** Tool input parameters */
 	input: Record<string, unknown>;
-	/** Full content array (text and images) */
-	content: (TextContent | ImageContent)[];
+	/** Full content array (text and media). */
+	content: (TextContent | MediaContent)[];
 	/** Whether the tool execution was an error */
 	isError: boolean;
 }
@@ -525,7 +525,7 @@ export function buildAggregatedToolCallResult(
  */
 export interface ToolResultEventResult {
 	/** Replacement content array (text and images) */
-	content?: (TextContent | ImageContent)[];
+	content?: (TextContent | MediaContent)[];
 	/** Replacement details */
 	details?: unknown;
 	/** Override isError flag */

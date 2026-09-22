@@ -823,9 +823,9 @@ describe("AgentSession message pipeline", () => {
 		await session.sendUserMessage([{ type: "text", text: "inspect this" }, corrupt]);
 
 		expect(contexts).toHaveLength(1);
-		const outboundImages = contexts[0]!.messages
-			.flatMap(message => (typeof message.content === "string" ? [] : message.content))
-			.filter((part): part is ImageContent => part.type === "image");
+		const outboundImages = contexts[0]!.messages.flatMap(message =>
+			typeof message.content === "string" ? [] : message.content.filter(part => part.type === "image"),
+		);
 		expect(outboundImages).toHaveLength(1);
 		expect(outboundImages[0]!.mimeType).not.toBe("image/webp");
 		expect(fourcc(outboundImages[0]!)).not.toBe("WEBP");

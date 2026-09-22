@@ -3,7 +3,7 @@ import type {
 	AnthropicCompactionPayload,
 	AssistantMessage,
 	Context,
-	ImageContent,
+	MediaContent,
 	Message,
 	ProviderPayload,
 	TextContent,
@@ -458,11 +458,12 @@ export function obfuscateToolResult(
 	});
 }
 
-function mapToolResultBlock(block: TextContent | ImageContent, transform: (text: string) => string): typeof block {
+function mapToolResultBlock(block: TextContent | MediaContent, transform: (text: string) => string): typeof block {
 	if (block.type === "text") {
 		const text = transform(block.text);
 		return text === block.text ? block : { ...block, text };
 	}
+	if (block.type !== "image") return block;
 	const { providerFile } = block;
 	const url = typeof block.url === "string" ? transform(block.url) : block.url;
 	let mappedFile = providerFile;
@@ -496,7 +497,10 @@ function mapToolResultDetails(value: unknown, transform: (text: string) => strin
 		const mappedKey = transform(key);
 		const child = value[key];
 		const binaryField =
-			(key === "data" && (value.type === "image" || value.type === "audio")) ||
+			(key === "data" &&
+				(value.type === "image" ||
+					value.type === "audio" ||
+					(value.type === "video" && typeof value.mimeType === "string" && typeof child === "string"))) ||
 			(key === "blob" && typeof value.mimeType === "string");
 		const next = binaryField ? child : mapToolResultDetails(child, transform);
 		if (mappedKey === key && next === child) continue;
@@ -540,16 +544,16 @@ function mapToolResultMetadata(
 }
 
 /**
- * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
+ * Obfuscate `text` blocks of a content array; media blocks pass through. Returns `content`
  * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
  */
-export function obfuscateTextBlocks<C extends readonly (TextContent | ImageContent)[]>(
+export function obfuscateTextBlocks<C extends readonly (TextContent | MediaContent)[]>(
 	obfuscator: SecretObfuscator,
 	content: C,
 	sharedRegexSecretValues?: ReadonlySet<string>,
-): C | (TextContent | ImageContent)[] {
+): C | (TextContent | MediaContent)[] {
 	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
+	const result = content.map((block): TextContent | MediaContent => {
 		if (block.type !== "text") return block;
 		const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
 		if (text === block.text) return block;
@@ -697,7 +701,7 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
  * notices (background job results, hook and extension messages) carry command
  * text and output just like tool results do.
  * Assistant replay is also scanned for plaintext (including in legacy history).
- * Inline image bytes are never walked.
+ * Inline media bytes are never walked.
  */
 export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
 	if (!obfuscator.obfuscates()) return messages;

@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, MediaContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { ModelMention } from "../session/model-mention-syntax";
@@ -29,7 +29,7 @@ export interface WireReferenceResolver extends ProviderWireResolver {
 	resolve(kind: BoundWireKind, n: number): ResolvedWireAtom | undefined;
 }
 
-function readMessageImages(content: string | readonly (TextContent | ImageContent)[]): ImageContent[] {
+function readMessageImages(content: string | readonly (TextContent | MediaContent)[]): ImageContent[] {
 	if (typeof content === "string") return [];
 	return content.filter(
 		(block): block is ImageContent =>
@@ -37,7 +37,7 @@ function readMessageImages(content: string | readonly (TextContent | ImageConten
 	);
 }
 
-function readMessageText(content: string | readonly (TextContent | ImageContent)[]): string {
+function readMessageText(content: string | readonly (TextContent | MediaContent)[]): string {
 	if (typeof content === "string") return content;
 	let out = "";
 	for (const block of content) {

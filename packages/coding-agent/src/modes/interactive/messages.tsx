@@ -30,7 +30,7 @@ import {
 	type AsyncNotifyDetails,
 	type CustomMessage,
 } from "../../session/transcript/messages";
-import { imageContent, textContent } from "../../session/transcript/transcript-entry";
+import { imageContent, userMessageDisplayText } from "../../session/transcript/transcript-entry";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
 import { CollabPrompt } from "../../ui/transcript/figures/collab";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
@@ -303,7 +303,7 @@ function promptFace(
 	}
 	const images = imageContent(message.content);
 	const richText =
-		message.richText ?? legacyTextToRichText(textContent(message.content), { skillPath: env.skillPath });
+		message.richText ?? legacyTextToRichText(userMessageDisplayText(message.content), { skillPath: env.skillPath });
 	if (richText.length === 0 && images.length === 0) return undefined;
 	const imageLinks = options?.imageLinks ?? env.imageLinks(message, images);
 	const reaction = signal<string | undefined>(undefined);

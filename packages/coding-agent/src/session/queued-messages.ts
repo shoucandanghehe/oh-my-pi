@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, VideoContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
@@ -16,15 +16,18 @@ function queuedTextContent(message: AgentMessage): string | undefined {
 	return undefined;
 }
 
-function queuedImageContent(message: AgentMessage): ImageContent[] | undefined {
+function queuedBlocksOfType<T extends ImageContent | AudioContent | VideoContent>(
+	message: AgentMessage,
+	type: T["type"],
+): T[] | undefined {
 	if (!("content" in message) || typeof message.content === "string") return undefined;
-	const images: ImageContent[] = [];
+	const blocks: T[] = [];
 	for (const part of message.content) {
-		if (part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string") {
-			images.push(part);
+		if (part.type === type && typeof part.data === "string" && typeof part.mimeType === "string") {
+			blocks.push(part as T);
 		}
 	}
-	return images.length > 0 ? images : undefined;
+	return blocks.length > 0 ? blocks : undefined;
 }
 
 /** Whether a queued message should render in the queue UI. */
@@ -148,7 +151,7 @@ export function queueChipRichText(message: AgentMessage): readonly RichTextPart[
 			);
 		}
 	}
-	const images = queuedImageContent(message);
+	const images = queuedBlocksOfType<ImageContent>(message, "image");
 	if (!images) return [];
 	const richText: RichTextPart[] = [];
 	for (let i = 0; i < images.length; i++) {
@@ -163,12 +166,24 @@ export function queueChipText(message: AgentMessage): string {
 	const rich = readMessageRichText(message);
 	if (rich) return richTextToPlainCopy(rich).trim();
 	const customText = message.role === "custom" ? readQueueChipText(message.details) : undefined;
-	return customText ?? queuedTextContent(message) ?? (queuedImageContent(message) ? "[Image]" : "");
+	if (customText !== undefined) return customText;
+	const text = queuedTextContent(message);
+	if (text) return text;
+	if (queuedBlocksOfType<ImageContent>(message, "image")) return "[Image]";
+	if (queuedBlocksOfType<AudioContent>(message, "audio")) return "[Audio]";
+	if (queuedBlocksOfType<VideoContent>(message, "video")) return "[Video]";
+	return "";
 }
 
 /** Converts a queued user message to editor-restorable content. */
 export function toRestoredQueuedMessage(message: AgentMessage): RestoredQueuedMessage {
 	const richText = queueChipRichText(message);
 	const text = readMessageRichText(message) ? richTextToPlainCopy(richText) : queueChipText(message);
-	return { text, richText, images: queuedImageContent(message) };
+	return {
+		text,
+		richText,
+		images: queuedBlocksOfType<ImageContent>(message, "image"),
+		audio: queuedBlocksOfType<AudioContent>(message, "audio"),
+		video: queuedBlocksOfType<VideoContent>(message, "video"),
+	};
 }

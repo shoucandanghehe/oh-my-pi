@@ -6,7 +6,7 @@
  * - `omp --mode json "prompt"` - JSON event stream
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, MediaContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { $flag, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
@@ -46,8 +46,8 @@ export interface PrintModeOptions {
 	messages?: string[];
 	/** First message to send (may contain @file content) */
 	initialMessage?: string;
-	/** Images to attach to the initial message */
-	initialImages?: ImageContent[];
+	/** Media attachments to include with the initial message. */
+	initialImages?: MediaContent[];
 	/** Offset in `initialMessage` where the positional prompt starts, after stdin and `@file` text. */
 	initialCommandStart?: number;
 	/** If true, include thinking blocks in text output */
@@ -500,13 +500,17 @@ async function runPrintModeCore(
 	 */
 	const promptTurn = async (
 		text: string,
-		images?: PrintModeOptions["initialImages"],
+		content?: PrintModeOptions["initialImages"],
 		commandStart?: number,
 	): Promise<void> => {
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
 		costCapRefusalBeforeTurn = session.costCapRefusal;
-		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
+		const images = content?.filter((attachment): attachment is ImageContent => attachment.type === "image");
+		const attachments = content?.filter(attachment => attachment.type !== "image");
+		await logger.time("print:prompt", () =>
+			submitCliPrompt(cliPromptHost, text, { images, attachments, commandStart }),
+		);
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched

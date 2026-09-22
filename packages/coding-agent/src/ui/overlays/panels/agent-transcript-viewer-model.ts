@@ -24,7 +24,11 @@ import type {
 	AgentTranscriptSource,
 } from "../../../modes/view-model/overlays/agent-transcript-viewer";
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
-import { imageContent, type SessionMessageEntryLike, textContent } from "../../../session/transcript/transcript-entry";
+import {
+	imageContent,
+	type SessionMessageEntryLike,
+	userMessageDisplayText,
+} from "../../../session/transcript/transcript-entry";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
 import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
@@ -532,7 +536,7 @@ export class AgentTranscriptViewerModel {
 						});
 						break;
 					}
-					const richText = message.richText ?? legacyTextToRichText(textContent(message.content));
+					const richText = message.richText ?? legacyTextToRichText(userMessageDisplayText(message.content));
 					const images = imageContent(message.content);
 					if (richText.length === 0 && images.length === 0) break;
 					added.push({
