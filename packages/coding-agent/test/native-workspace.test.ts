@@ -26,10 +26,11 @@ function relayArgv(endpoint: string): string[] {
 	return [process.execPath, cli, NATIVE_PANE_WORKER_ARG, endpoint];
 }
 
-test("closing during a split closes the late native block without mounting or focusing it", async () => {
+test("closing during a split closes the late native block before reporting balance", async () => {
 	const splitting = Promise.withResolvers<void>();
 	const split = Promise.withResolvers<{ block: number }>();
-	const closed = Promise.withResolvers<number>();
+	const balanced = Promise.withResolvers<number | undefined>();
+	let closed: number | undefined;
 	const client: TernPaneControls = {
 		open() {
 			splitting.resolve();
@@ -45,12 +46,11 @@ test("closing during a split closes the late native block without mounting or fo
 			throw new Error("The caller had already closed the pane");
 		},
 		async close(block) {
-			closed.resolve(block);
+			closed = block;
 		},
 		async move() {},
-		async balance() {},
 	};
-	const workspace = new NativeWorkspace(client, 1);
+	const workspace = new NativeWorkspace(client, 1, undefined, () => balanced.resolve(closed));
 	const opening = workspace.open(
 		"late",
 		"Late",
@@ -63,7 +63,7 @@ test("closing during a split closes the late native block without mounting or fo
 	workspace.close("late");
 	split.resolve({ block: 17 });
 	await expect(opening).rejects.toThrow("Native workspace view closed");
-	expect(await closed.promise).toBe(17);
+	expect(await balanced.promise).toBe(17);
 });
 
 test("Tern lays out lanes by the main pane's physical aspect and combines the last two panes", () => {
@@ -120,7 +120,6 @@ function realRelayWorkspace(features: readonly string[] = []) {
 		},
 		async close() {},
 		async move() {},
-		async balance() {},
 	};
 	const workspace = new NativeWorkspace(client, 1);
 	return {
@@ -293,7 +292,6 @@ async function observeHeadlessWorkspace(tern: string): Promise<void> {
 			async close(block) {
 				if ((await focusId()) === block) await ctl("close");
 			},
-			async balance() {},
 		};
 		workspace = new NativeWorkspace(client, main);
 		const closed = Promise.withResolvers<void>();
