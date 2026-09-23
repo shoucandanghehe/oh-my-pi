@@ -1,6 +1,5 @@
 import * as path from "node:path";
 import { $which, isWsl, windowsPathToWslMount } from "@oh-my-pi/pi-utils";
-import { compareVersions } from "@oh-my-pi/pi-utils/version";
 import { $ } from "bun";
 import { NATIVE_PANE_WORKER_ARG } from "../../cli/worker-selectors";
 import { resolveCliEntryCmd } from "../../subprocess/worker-client";
@@ -31,7 +30,6 @@ export interface TernPaneControls {
 	focused(): Promise<number | undefined>;
 	splitPanes(): Promise<TernSplitPane[]>;
 	close(block: number): Promise<void>;
-	balance(): Promise<void>;
 }
 
 interface TernPaneListing {
@@ -43,10 +41,6 @@ interface TernPaneListing {
 		}[];
 	}[];
 	detached: { id: number }[];
-}
-
-interface TernPluginCatalog {
-	plugins: { id: string; version: string; status: "ready" | "disabled" | { failed: string } }[];
 }
 
 /** Tern runs a launch through the configured shell, not directly as an argv vector. */
@@ -133,19 +127,6 @@ export class TernPaneClient implements TernPaneControls {
 			listing.sessions.some(session => session.tabs.some(tab => tab.blocks.some(pane => pane.id === block))) ||
 			listing.detached.some(pane => pane.id === block);
 		if (present) throw new Error(result.stderr.toString().trim() || "Tern could not close the workspace pane");
-	}
-
-	async balance(): Promise<void> {
-		const executable = await this.#executable();
-		const catalog = await this.#run(executable, ["plugin", "list", "--json"]);
-		if (catalog.exitCode !== 0) throw new Error(catalog.stderr.toString().trim() || "Tern could not list plugins");
-		const plugin = (catalog.json() as TernPluginCatalog).plugins.find(plugin => plugin.id === "omp-workspace");
-		if (plugin?.status !== "ready" || compareVersions(plugin.version, "0.2.0") < 0) return;
-		const result = await this.#run(executable, ["ctl", "open-url", `omp-workspace://balance/${this.pane.pane}`]);
-		if (result.exitCode !== 0)
-			throw new Error(
-				result.stderr.toString().trim() || result.text().trim() || "Tern could not balance workspace panes",
-			);
 	}
 
 	async #listing(): Promise<TernPaneListing> {
