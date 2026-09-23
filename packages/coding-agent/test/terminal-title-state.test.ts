@@ -6,16 +6,19 @@ import {
 	disposeTerminalTitleState,
 	initTerminalTitleState,
 	popTerminalTitle,
+	reportTernWorkspaceBalance,
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
 	setTerminalTitlePrefix,
+	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
 	type TerminalTitleSpinnerStyle,
 	type TerminalTitleState,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
+import { nativeRendering, setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { mockWindowsConsoleTitle, type WindowsConsoleTitleMock } from "./terminal-title-test-utils";
 
@@ -92,7 +95,7 @@ describe("buildTerminalTitleWithState", () => {
 // an OSC-0 write on every tick; left running past teardown, a tick lands in the parent shell's
 // tab after its title was restored. Pinned at the observable sink (`process.stdout.write` plus
 // the native Windows title), with headless mode off, a forced TTY, and fake timers.
-describe("disposeTerminalTitleState", () => {
+describe("terminal title lifecycle", () => {
 	let writes: string[] = [];
 	let prevHeadless = false;
 	let ttyDescriptor: PropertyDescriptor | undefined;
@@ -156,6 +159,35 @@ describe("disposeTerminalTitleState", () => {
 			if (value === undefined) delete Bun.env[key];
 			else Bun.env[key] = value;
 		}
+	});
+
+	it("signals a workspace resize and restores the current Main tab title in one write", () => {
+		const previous = nativeRendering();
+		setNativeRenderingForTest(true);
+		try {
+			setTerminalTitlePrefix("work");
+			setTerminalTitlePullRequest(42);
+			reset();
+			reportTernWorkspaceBalance();
+			expect(writes).toEqual(["\x1b]2;omp-workspace:balance\x1b\\\x1b]2;work my-project · #42\x1b\\"]);
+		} finally {
+			setTerminalTitlePrefix("");
+			setTerminalTitlePullRequest(undefined);
+			setNativeRenderingForTest(previous);
+		}
+	});
+
+	it("restores the extension title on balance and leaves the shell's title alone after teardown", () => {
+		setExtensionTerminalTitle("My live title");
+		reset();
+		reportTernWorkspaceBalance();
+		expect(writes).toEqual(["\x1b]2;omp-workspace:balance\x1b\\\x1b]2;My live title\x1b\\"]);
+
+		disposeTerminalTitleState();
+		popTerminalTitle();
+		reset();
+		reportTernWorkspaceBalance();
+		expect(writes).toEqual([]);
 	});
 
 	it("stops the spinner so no further OSC-title write fires on a tick after dispose", () => {
