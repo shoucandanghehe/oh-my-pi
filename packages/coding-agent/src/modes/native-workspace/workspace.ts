@@ -5,6 +5,7 @@ import { NativeSurfaces, TspConnection } from "@oh-my-pi/pi-tui/native/index";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Server, ServerWebSocket } from "bun";
 import { resolveTernPane } from "../../tools/browser/tern/kind";
+import { reportTernWorkspaceBalance } from "../../utils/title-generator";
 import type { NativePaneToHost } from "./protocol";
 import { RemoteTerminal } from "./remote-terminal";
 import { type CellSize, SplitLayout } from "./split-layout";
@@ -48,6 +49,7 @@ export class NativeWorkspace {
 		readonly client: TernPaneControls,
 		readonly main: number,
 		readonly mainCell: () => CellSize = () => DEFAULT_CELL,
+		readonly reportBalance?: () => void,
 	) {}
 
 	static fromEnvironment(cwd: string, mainHost?: Pick<Host, "driver">): NativeWorkspace | undefined {
@@ -57,6 +59,7 @@ export class NativeWorkspace {
 					new TernPaneClient(pane, cwd),
 					pane.pane,
 					() => mainHost?.driver.capabilities.cell ?? DEFAULT_CELL,
+					reportTernWorkspaceBalance,
 				)
 			: undefined;
 	}
@@ -286,7 +289,7 @@ export class NativeWorkspace {
 						if (focused !== undefined) await this.client.focus(focused);
 					}
 				}
-				await this.client.balance();
+				this.reportBalance?.();
 			}).catch(error => logger.warn("Could not balance native workspace panes", { error: String(error) }));
 		});
 	}
