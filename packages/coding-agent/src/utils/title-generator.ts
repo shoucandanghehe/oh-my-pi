@@ -698,6 +698,13 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 	lastTerminalTitle = next;
 }
 
+/** Notify the window displaying Main, including when its pane runs on a remote daemon. */
+export function reportTernWorkspaceBalance(): void {
+	if (terminalTitleRuntime.disposed || lastTerminalTitle === undefined) return;
+	// Send the marker and current title together to avoid showing the marker in the tab.
+	writeTerminalSequence(`\x1b]2;omp-workspace:balance\x1b\\\x1b]2;${lastTerminalTitle}\x1b\\`);
+}
+
 /**
  * Set the session's base terminal title: the session name, which a generated
  * title carries in the card form `<icon> <CODE>: <name>` that Tern indexes
