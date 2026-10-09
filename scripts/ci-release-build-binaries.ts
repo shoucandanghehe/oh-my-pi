@@ -126,6 +126,7 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 		outfile: path.join(repoRoot, target.outfile),
 		native: target,
 		target: target.target,
+		executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH || undefined,
 		minifyIdentifiers: true,
 		skipBuiltinCodesign: shouldAdhocSignDarwinBinary(target),
 	});

@@ -4,3 +4,4 @@
 self-hosted-runner:
    labels:
       - vmon-large/from=omp-ci
+      - omp-ci-preview
