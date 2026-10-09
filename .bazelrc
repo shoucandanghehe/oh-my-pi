@@ -93,11 +93,8 @@ build:ci --keep_going=false
 build:ci --reuse_sandbox_directories
 
 # --- Remote cache ------------------------------------------------------------
-# .github/actions/bazel-cache points vmon `omp-ci` runners at their node's
-# Bazel HTTP cache ($VMON_CACHE_URL/bazel) and picks one of these policies.
-# GitHub-hosted runners never use a remote cache and run no Bazel builds.
-# These configs carry only the policy bits; the endpoint comes from the
-# consumer.
+# Snapshot uses persistent local caches via .github/actions/bazel-cache.
+# The policies below are for consumers that supply a remote cache endpoint.
 #
 # cache-rw: branch and tag jobs on vmon runners.
 build:cache-rw --remote_upload_local_results=true
