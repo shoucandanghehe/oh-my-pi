@@ -156,50 +156,57 @@ build --disk_cache=~/.cache/bazel-disk
 
 ## CI
 
-### Split Rust validation and addon production
+### Snapshot builds
 
-`.github/workflows/ci.yml` separates `rust_validate` from the addon jobs: `native_addons` produces the linux-x64 pair and `native_addons_cross` (non-PR only) every other target, darwin included — every addon is built on Linux. TypeScript jobs depend only on `native_addons`.
+This fork runs `.github/workflows/app-viewport-backend-preview.yml` (`Snapshot`)
+on pushes to `main` or manual dispatch from `main`. Linux x64 and Windows x64
+build on the dedicated `omp-ci-preview` self-hosted runner, while metadata and
+publishing run on GitHub-hosted runners. Both binaries embed one x86-64-v2 native
+addon. Windows stays a Linux cross-build; the Linux job runs `--version` and
+`--smoke-test` before packaging. The rolling `app-viewport-backend` release
+publishes both binaries, the Bun package, and the Scoop manifest.
 
-**Pull requests never build or validate Rust.** Native-affecting PRs are rare enough that they don't warrant a PR-side bazel build: `rust_validate` is skipped entirely (`if: github.event_name != 'pull_request'`), and `native_addons` restores the linux-x64 addon main built for the same native sources from actions/cache (`natives-linux-x64-v1-<hash>`, hashed over every native build input: Cargo/Bazel/toolchain settings plus `crates/**` and root `BUILD.bazel`). Without an exact entry (the PR changes native inputs, or main has not built that state yet) it takes main's newest entry, and without any entry the latest `@oh-my-pi/pi-natives-linux-x64` npm release. It smoke-loads the pair, uploads it as the `natives-linux-x64` workflow artifact, and emits a notice whenever the addons are not source-matched. The loader skips its version sentinel for workspace loads, so any of these load fine under a newer checkout; a symbol added after that build is a throwing stub that names the addon and the rebuild command, rather than `undefined`. A PR whose TypeScript tests depend on its own native changes fails visibly; the Rust side is validated post-merge on main and again at release. Only main saves the cache entry (other refs' entries are unreadable elsewhere but still count against the 10 GB repo quota) and prunes all but the newest two.
+`.github/actions/bazel-cache` keeps disk actions, repository downloads, and xwin
+payloads under `$RUNNER_TOOL_CACHE/omp-bazel-cache`. The `native-build` action
+asks Bazel to validate the current inputs on every build. Bun retains its
+package store in the service account's home.
 
-On non-PR events all three jobs run on vmon sandboxes (`vmon-large/from=omp-ci`) against the shared remote cache. `rust_validate` runs:
+Raw addons land in `ci-natives/natives-<target>/`. Installation with
+`scripts/bazel-natives.ts --source` stamps the current package version into a
+copy, leaving cached Bazel output unchanged. Upstream's `native-artifacts`
+action still downloads `natives-linux-x64` and fetches `native-addons` only when
+another target is requested.
 
-```bash
-bazelisk --bazelrc="$rc" test //crates/...                 # full Rust suite
-# clippy scope mirrors `cargo clippy --workspace` (libraries, plus omp-shell's
-# `obash` binary in the strict set), split by
-# lint policy via a query kind filter:
-bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...)" \
-  | xargs bazelisk --bazelrc="$rc" build --config=clippy-strict --
-bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (…strict set…) - //crates/builtins/...)" \
-  | xargs bazelisk --bazelrc="$rc" build --config=clippy --
-bazelisk query "kind('rust_library|rust_shared_library', //crates/builtins/...)" \
-  | xargs bazelisk --bazelrc="$rc" build --config=clippy-ported --
-bazelisk --bazelrc="$rc" build --config=rustfmt //crates/...
-```
+LLVM 20's Windows cross-linker requires `libxml2.so.2`, absent from Ubuntu 26.
+The Snapshot host co-installs Ubuntu 24's `libxml2` and `libicu74` compatibility
+packages from verified archives. These packages need explicit security updates
+during host maintenance.
 
-- `--config=clippy` = rules_rust clippy aspect + `-Dwarnings`; `--config=clippy-strict` layers the generated `bazel/clippy.bazelrc` for crates with `[lints] workspace = true`.
-- Opted-in crates also set `lint_config = "//bazel/lints:workspace_lints"`. The clippy aspect applies that policy before `-Dwarnings`, so `--config=clippy` enforces workspace lints on any scheduled target even when the strict query omits a crate. `bun scripts/gen-clippy-bazelrc.ts --check` fails if a `crates/*/Cargo.toml` with `[lints] workspace = true` is missing `lint_config` or defines a target (such as a `rust_binary` outside the strict list) that `.github/workflows/ci.yml` does not schedule for Clippy.
-- `--config=clippy-ported` retains zero rustc warnings while allowing the clippy groups permitted by the ported `omp-builtins` manifest.
-- `--config=rustfmt` = rustfmt aspect against the workspace `rustfmt.toml`.
+- `--config=clippy` uses the rules_rust Clippy aspect with `-Dwarnings`; `--config=clippy-strict` adds the generated `bazel/clippy.bazelrc` for crates with `[lints] workspace = true`.
+- Opted-in crates also set `lint_config = "//bazel/lints:workspace_lints"`. `bun scripts/gen-clippy-bazelrc.ts --check` checks that configuration and checks query coverage in checkouts with the upstream CI workflow.
+- `--config=clippy-ported` retains zero rustc warnings while allowing the Clippy groups permitted by the ported `omp-builtins` manifest.
+- `--config=rustfmt` runs the rustfmt aspect against the workspace `rustfmt.toml`.
 
-On main, `native_addons` builds `NATIVES_X64_TARGETS` and `native_addons_cross` builds `NATIVES_CROSS_TARGETS` in parallel, each one target per invocation to avoid concurrent-link OOMs; the cross job then checks that the two lists together equal the `//:natives-all` srcs, and that the darwin-arm64 addon embeds the Apple Foundation Models bridge dylib while linking neither the Swift runtime nor FoundationModels (the addon dlopens the bridge only on macOS 27+). The TS fan-out waits only for the pair. `native_addons` uploads the pair as `natives-linux-x64`; `native_addons_cross` uploads everything else as `native-addons`. Downstream jobs use `.github/actions/native-artifacts`: it downloads `natives-linux-x64`, adds `native-addons` only when a requested target is outside that pair, and installs the requested target set without invoking Bazel.
+### Runner admission
 
-Bazel native jobs need no toolchain setup: bazelisk, Bazel and a warm repository cache are baked into the vmon `omp-ci` template (`infra/vmon/omp_ci_template.py`), while Bazel fetches Rust/zig/LLVM/xwin/Swift and the macOS SDK hermetically (the SDK unpack needs the template's python3). `macos-15` and `windows-11-arm` only run the release smoke tests; they build nothing.
+The host installs `.github/runner/job-started.sh` as the root-owned
+`/opt/omp-ci/job-started.sh` and sets `ACTIONS_RUNNER_HOOK_JOB_STARTED` in the
+runner service environment. Only this fork's `main` push and `main` manual
+Snapshot runs are admitted. The hook terminates a rejected job's Worker before
+workflow steps can run, including steps with `if: always()`. The Listener stays
+online, and the hook logs admission metadata and Worker PIDs to `omp-ci-admission`.
 
-### Bun store warmer
+The runner is pinned to 2.338.2 with automatic updates disabled because this
+gate depends on the Worker directly launching the hook. Before updating it,
+repeat the non-main rejection probe with `always()` and `failure()` steps,
+then run an allowed Snapshot. GitHub requires disabled-update runners to be
+updated within 30 days of a new runner release.
 
-`.github/workflows/bun-cache-warm.yml` seeds the shared bun store entry PR jobs restore but never save. It triggers only on pushes that can change it (`bun.lock`, the `bun-install` action).
+### Upstream standalone releases
 
-### `bazel-cache` action (`.github/actions/bazel-cache`)
-
-Single source of truth for cache wiring, emitted as a bazelrc fragment (its `rc` output) that consumers pass via `bazelisk --bazelrc=...` or `OMP_BAZEL_RC`. Every Bazel job runs on a vmon runner (`VMON_CI=1`), which selects `--config=ci` plus the template-baked repository/xwin caches (`/opt/bazel-repo-cache`); when the node serves a Bazel cache (`VMON_CACHE_URL` set) it adds `--remote_cache=$VMON_CACHE_URL/bazel` with `--config=cache-rw` on branch/tag events or `--config=cache-ro` on pull requests. Off vmon the fragment carries only `--config=ci` and the build runs uncached.
-
-### Native artifact actions
-
-`.github/actions/native-artifacts` installs addons without building: `natives-linux-x64` download (plus `native-addons` for any other target) → `scripts/bazel-natives.ts --source`, which stamps the version into each addon on whatever host runs it (a signed darwin addon gets its ad-hoc signature's page hashes refreshed in place, so Linux jobs stamp darwin addons too).
-
-### Release binary builds and publishing
+The [upstream CI workflow](https://github.com/can1357/oh-my-pi/blob/main/.github/workflows/ci.yml)
+runs the standalone release pipeline described below. The fork's Snapshot
+does not run upstream release signing or publish npm releases.
 
 When `release_metadata.is-release` is true (including a main push with its release tag), CI signs on Linux with `scripts/codesign.ts` as Stencil Labs, Inc.: the certificate chain is `scripts/codesign-chain.pem`, its private key stays in Cloud KMS (HSM, project `stencil-base`), and the job reaches that key as the `codesign-ci` service account by exchanging its GitHub OIDC token (workload identity federation, limited to this repository and `stencil-hq/monorepo`), so no signing secret is stored in Actions. It checks every signature before it writes a file: the certificate's validity, KMS's signature against it, and the timestamp's signature and chain. Each Windows `release_binary` leg Authenticode-signs its stamped `pi_natives.win32-*.node` before embedding it, then the final `omp-windows-x64.exe` or `omp-windows-arm64.exe`; `release_native_leaves` publishes those signed addons in the win32 npm leaves; `release_github` writes `SHA256SUMS.txt.p7s`, a detached, timestamped CMS signature over the checksum manifest. That is five KMS signatures per release: two executables, two addons, one manifest. At renewal, replace `codesign-chain.pem` (a reissue onto a new key also changes `keyVersion` in `codesign.ts`). The release's signing mode decides what a failed signature does: `best-effort` (the default) ships that file unsigned (or the release without `SHA256SUMS.txt.p7s`) when Cloud KMS or the timestamp authority fails it, the step showing as failed in the run; `required` fails the release, and smoke then also fails an unsigned Windows file; `skip` signs nothing. `bun scripts/release.ts patch --signing required` writes it into the release commit (a `Signing:` line in its message, which `release_metadata` reads); a manual dispatch takes its `signing` input instead. A file is replaced atomically only after those checks pass, so it is either verifiably signed or left as built. Tagged canary releases use the same signing flow; PRs and non-release pushes do not sign. Native Windows smoke checks the publisher and timestamp of a signed executable before launch and of the addon it extracts; an unsigned one only warns. The GitHub release also attests `SHA256SUMS.txt` using Actions OIDC. See [Install](../README.md#install) for verification.
 
@@ -244,8 +251,8 @@ bazelisk build --nobuild //:natives-win32-x64
 
 ### Cache behavior
 
-- **vmon:** the node's per-repository Bazel HTTP cache (`$VMON_CACHE_URL/bazel`; branch and tag jobs write, pull requests read). `--remote_local_fallback` plus retries make an outage degrade to local execution rather than fail the build.
-- **GitHub-hosted:** no remote cache and no Bazel builds; PR runs restore main's linux-x64 pair from actions/cache.
+- **Snapshot:** persistent local disk actions, repository downloads and xwin caches on the self-hosted runner.
+- **Upstream vmon:** the node's per-repository Bazel HTTP cache (`$VMON_CACHE_URL/bazel`; branch and tag jobs write, pull requests read). `--remote_local_fallback` plus retries make an outage degrade to local execution.
 - **darwin repos:** `@llvm_darwin_tools` (~2 GiB LLVM 23.1.3), `@swift_linux` (~1.1 GiB Swift 6.4.0) and `@macos_sdk` (~70 MiB Command Line Tools package) are sha256-pinned, repository-cache backed and opt into the repo contents cache. The SDK input set is ~50k files, staged into every darwin compile/link sandbox.
 - **msvc repos:** the ~2 GiB LLVM download is sha256-pinned and repository-cache backed; the ~1 GiB xwin CRT/SDK splat is fetched from the Microsoft CDN inside the repo rule and is **not** repo-cache backed — a cold output base re-downloads it unless `OMP_XWIN_CACHE_DIR` and the repo contents cache hold it (CI: both baked into the `omp-ci` template). Microsoft advances the VS channel payload over time, so remote-cache hit rates for win32 actions degrade gracefully after an MS bump (same property the previous cross toolchain had). Win32 link actions also don't share cache entries across host OSes (linux vs mac clang binaries).
 - Cache layout, policies and poisoning boundary: `infra/docs/03-caching.md`.
