@@ -2,5 +2,6 @@
 self-hosted-runner:
    labels:
       - vmon-large/from=omp-ci
+      - omp-ci-preview
       # GitHub-hosted Apple silicon image with the macOS 27 SDK.
       - xcode-27

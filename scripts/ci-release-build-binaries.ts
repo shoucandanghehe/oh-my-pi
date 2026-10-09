@@ -9,6 +9,7 @@ const repoRoot = path.join(import.meta.dir, "..");
 const binariesDir = path.join(repoRoot, "packages", "coding-agent", "binaries");
 const entrypoint = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
 const isDryRun = process.argv.includes("--dry-run");
+const embedNative = Bun.env.OMP_COMPILED_NATIVES === "embedded";
 
 function parseRequestedTargets(): Set<string> | null {
 	const flagIndex = process.argv.indexOf("--targets");
@@ -51,7 +52,7 @@ async function buildBinary(target: LinkedRuntimeTarget): Promise<void> {
 	console.log(`Building ${outfile}...`);
 	if (isDryRun) {
 		console.log(
-			`DRY RUN Bun.build target=${target.target} outfile=${outfile} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")}`,
+			`DRY RUN Bun.build target=${target.target} outfile=${outfile} natives=${embedNative ? "embedded" : "linked"} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")}`,
 		);
 		return;
 	}
@@ -60,7 +61,9 @@ async function buildBinary(target: LinkedRuntimeTarget): Promise<void> {
 		repoRoot,
 		entrypoint,
 		outfile,
-		executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH ?? (await buildLinkedRuntime(target.id)),
+		...(embedNative
+			? { executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH, embeddedNative: target }
+			: { executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH ?? (await buildLinkedRuntime(target.id)) }),
 		target: target.target,
 		minifyIdentifiers: true,
 		skipBuiltinCodesign: shouldAdhocSignDarwinBinary(target),
