@@ -154,6 +154,7 @@ describe("EventController read-group accretion", () => {
 		const picture = "/tmp/grouped picture.png";
 		const pdf = "/tmp/grouped document.pdf";
 		const reads: readonly Pick<ToolResultMessage, "toolCallId" | "content" | "details">[] = [
+			{ toolCallId: "source", content: [{ type: "text", text: "Image source" }], details: { mediaPath: picture } },
 			{ toolCallId: "first", content: [image], details: { mediaPath: picture } },
 			{ toolCallId: "second", content: [image], details: { mediaPath: picture } },
 			{ toolCallId: "pdf", content: [{ type: "text", text: "Extracted page" }], details: { mediaPath: pdf } },
@@ -176,7 +177,7 @@ describe("EventController read-group accretion", () => {
 				.map(child => describeTree(child, env));
 		const blob = expect.any(String);
 		// One tile per file, however often it was read; a nameless image is "Image" and opens nothing.
-		const tile = (key: string, alt: string, file?: string) => ({
+		const tile = (key: string, alt: string, file?: string, href?: string) => ({
 			k: "image",
 			key,
 			p: {
@@ -185,7 +186,7 @@ describe("EventController read-group accretion", () => {
 				w: 1,
 				h: 1,
 				alt,
-				...(file ? { href: Bun.pathToFileURL(file).href, actions: { menu: ["open"] } } : {}),
+				...(file ? { href: href ?? Bun.pathToFileURL(file).href, actions: { menu: ["open"] } } : {}),
 				hovercard: {
 					k: "col",
 					p: { role: "omp.reads.peek" },
@@ -197,7 +198,7 @@ describe("EventController read-group accretion", () => {
 			},
 			c: [{ k: "text", key: "name", p: { text: alt, truncate: "middle" } }],
 		});
-		const galleryTree = (files?: object) => ({
+		const galleryTree = (files?: object, pictureHref?: string) => ({
 			k: "col",
 			key: "reads",
 			p: { role: "omp.reads", gap: "sm" },
@@ -206,31 +207,51 @@ describe("EventController read-group accretion", () => {
 					k: "row",
 					key: "images",
 					p: { role: "omp.reads.images", wrap: true },
-					c: [tile("first:0", "grouped picture.png", picture), tile("blob:0", "Image")],
+					c: [tile("first:0", "grouped picture.png", picture, pictureHref), tile("blob:0", "Image")],
 				},
 				...(files
 					? [{ k: "row", key: "files", p: { role: "omp.reads.files", gap: "sm", wrap: true }, c: [files] }]
 					: []),
 			],
 		});
+		const attachment = { k: "attachment", key: "pdf", p: { name: "grouped document.pdf", path: pdf } };
 		const hosts = [
 			{
 				kinds: TSP_KINDS,
-				shown: galleryTree({ k: "attachment", key: "pdf", p: { name: "grouped document.pdf", path: pdf } }),
+				shown: galleryTree(attachment),
 			},
 			{
 				kinds: TSP_KINDS.filter(kind => kind !== "attachment"),
 				shown: galleryTree({ k: "media", key: "pdf", p: { path: pdf, max: { h: "10lines" } } }),
 			},
 			{ kinds: TSP_KINDS.filter(kind => kind !== "attachment" && kind !== "media"), shown: galleryTree() },
+			...(process.platform === "linux"
+				? [
+						{
+							kinds: TSP_KINDS,
+							shown: galleryTree(attachment, "file://wsl.localhost/Ubuntu-24.04/tmp/grouped%20picture.png"),
+							wsl: true,
+						},
+					]
+				: []),
 		];
 
 		cfgTuiMaxInlineImageRows.override(settings, 10);
 		const stopSizing = followInlineImageLimits(() => 50);
+		const oldSocket = Bun.env.TERN_PANE_SOCKET;
+		const oldDistro = Bun.env.WSL_DISTRO_NAME;
 		try {
-			for (const { kinds, shown } of hosts) {
+			for (const config of hosts) {
+				const { kinds, shown } = config;
+				const wsl = "wsl" in config;
+				if (wsl) {
+					Bun.env.TERN_PANE_SOCKET = "\\\\.\\pipe\\omp-test-tern";
+					Bun.env.WSL_DISTRO_NAME = "Ubuntu-24.04";
+				} else {
+					delete Bun.env.TERN_PANE_SOCKET;
+				}
 				const live = setup();
-				await using _host = await nativeShell(live.ctx.shell, { kinds });
+				await using host = await nativeShell(live.ctx.shell, { kinds });
 				await live.stream(content);
 				for (const result of results) {
 					await feed(live.controller, {
@@ -255,12 +276,21 @@ describe("EventController read-group accretion", () => {
 					const liveTree = gallery(live);
 					expect(gallery(rebuilt)).toEqual(liveTree);
 					expect(liveTree).toEqual([shown]);
+					if (wsl) {
+						const bytes = Buffer.from(image.data, "base64");
+						const id = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+						expect(host.blob(id)).toEqual(new Uint8Array(bytes));
+					}
 				} finally {
 					rebuilt.ctx.shell.transcript.clear();
 					rebuilt.ctx.shell.surface.dispose();
 				}
 			}
 		} finally {
+			if (oldSocket === undefined) delete Bun.env.TERN_PANE_SOCKET;
+			else Bun.env.TERN_PANE_SOCKET = oldSocket;
+			if (oldDistro === undefined) delete Bun.env.WSL_DISTRO_NAME;
+			else Bun.env.WSL_DISTRO_NAME = oldDistro;
 			stopSizing();
 		}
 	});

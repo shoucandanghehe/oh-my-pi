@@ -16,6 +16,7 @@ import { createStatusLine, StatusLine } from "../../../src/ui/status/status-line
 import "../../../src/ui/styles/status";
 import { ensureTheme } from "../../../src/ui/theme/service";
 import type { StatusLineSettings } from "../../../src/modes/view-model/status-line/types";
+import { applyFileLinkSetting } from "../../../src/utils/file-links";
 import { stagedSuite } from "./corpus-suite";
 import { corpusStatusFacts } from "./fixture";
 
@@ -63,6 +64,44 @@ describe("status segment gallery", () => {
 		const { symbols } = loadThemeSync("dark", { symbolPreset: "nerd" });
 		expect(await rows("status", 0, "nerd")).toEqual([`Indexer ready${symbols.symbol("sep.dot")}Tests passing`]);
 	});
+});
+
+test.skipIf(process.platform !== "linux")("the ANSI cwd link points to the Windows Tern WSL share", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }), { hyperlinks: true });
+	const cwd = "/workspace/repo #?";
+	const settings: StatusLineSettings = { preset: "custom", leftSegments: ["path"], rightSegments: [] };
+	const socket = Bun.env.TERN_PANE_SOCKET;
+	const distro = Bun.env.WSL_DISTRO_NAME;
+	try {
+		Bun.env.WSL_DISTRO_NAME = "Ubuntu-24.04";
+		applyFileLinkSetting({ scheme: "omp-open", host: "linux.example" });
+		for (const [paneSocket, target] of [
+			["\\\\.\\pipe\\omp-test-tern", "file://wsl.localhost/Ubuntu-24.04/workspace/repo%20%23%3F"],
+			["/run/user/1000/omp-test-tern.sock", "file:///workspace/repo%20%23%3F"],
+		] as const) {
+			Bun.env.TERN_PANE_SOCKET = paneSocket;
+			createRoot(dispose => {
+				try {
+					const { preview } = createStatusLine({
+						settings: () => settings,
+						facts: () => ({ ...corpusStatusFacts(), cwd }),
+						placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+					});
+					const row = paintNode(env, preview(undefined), 80).rows[0];
+					expect(row).toContain(`\x1b]8;;${target}\x07`);
+					expect(Bun.stripANSI(row ?? "")).toContain(cwd);
+				} finally {
+					dispose();
+				}
+			});
+		}
+	} finally {
+		if (socket === undefined) delete Bun.env.TERN_PANE_SOCKET;
+		else Bun.env.TERN_PANE_SOCKET = socket;
+		if (distro === undefined) delete Bun.env.WSL_DISTRO_NAME;
+		else Bun.env.WSL_DISTRO_NAME = distro;
+		applyFileLinkSetting();
+	}
 });
 
 test("compact automatic thinking distinguishes pending, low and high in the model prefix", () => {

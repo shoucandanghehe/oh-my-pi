@@ -3,7 +3,6 @@
  * native spans, icon and tone, plus its terminal look ({@link SegLook}) —
  * or nothing while it has nothing to show.
  */
-import { pathToFileURL } from "node:url";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
@@ -13,6 +12,7 @@ import type { StatusLineSegmentId } from "../../config/status-line-schema";
 import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets";
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
+import { tryFileUri } from "../../utils/file-links";
 import { truncateToWidth } from "../../utils/text-width";
 import type { SessionSpend } from "../../session/session-entries";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
@@ -367,7 +367,7 @@ function pathSeg(input: SegInput): SegView {
 	const truncate = opts.truncate === "end" ? "end" : "start";
 	// The head is cut in terminal cells, like every other width-bound label here.
 	const clamp = truncate === "end" ? (text: string, max: number) => truncateToWidth(text, max) : clampStart;
-	const href = pathToFileURL(facts.cwd).href;
+	const href = tryFileUri(facts.cwd, { local: true });
 	const s = "statusLinePath";
 	if (strip && facts.worktree) {
 		const { projectName, worktreeName } = facts.worktree;

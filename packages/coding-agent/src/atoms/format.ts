@@ -12,6 +12,7 @@ import {
 import { mentionStyle } from "../autocomplete/mentions/style";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { PLACEHOLDER_RE } from "../secrets/placeholder";
+import { tryFileUri } from "../utils/file-links";
 import { splitCardTitle } from "../utils/title-card";
 import { formatWireXmlTag, modelAgentRefNumber, type WireReferenceKind } from "./wire-reference";
 
@@ -180,7 +181,9 @@ function chipSpan(chip: AtomChip, atom: RichTextAtom, options: RichTextViewOptio
 		...(chip.fg ? { fg: chip.fg } : {}),
 	};
 	if (typeof chip.link === "string") span.href = chip.link;
-	else if (chip.link) span.href = Bun.pathToFileURL(chip.link.path).href;
+	else if (chip.link) {
+		span.href = tryFileUri(chip.link.path, atom.type === "skill" ? { line: chip.link.line } : { local: true });
+	}
 	if (atom.type === "mention" && atom.agent) span.status = options.fleetStatus?.(atom.agent);
 	const hovercard = options.hovercard?.(atom);
 	if (hovercard) span.hovercard = hovercard;
