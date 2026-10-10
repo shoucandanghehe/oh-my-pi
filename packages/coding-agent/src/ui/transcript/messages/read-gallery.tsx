@@ -40,12 +40,18 @@ export function ReadGallery(props: {
 				const files: { key: string; path: string }[] = [];
 				const seen = new Set<string>();
 				const showsFiles = nativeSupports("attachment") || nativeSupports("media");
-				for (const [id, { images, mediaPath }] of props.media()) {
+				const media = props.media();
+				const pathsWithPixels = new Set<string>();
+				for (const { images, mediaPath } of media.values()) {
+					if (mediaPath && images.some(image => image.data && image.mimeType)) pathsWithPixels.add(mediaPath);
+				}
+				for (const [id, { images, mediaPath }] of media) {
+					const kept = images.filter(image => image.data && image.mimeType);
 					if (mediaPath) {
 						if (seen.has(mediaPath)) continue;
+						if (kept.length === 0 && pathsWithPixels.has(mediaPath)) continue;
 						seen.add(mediaPath);
 					}
-					const kept = images.filter(image => image.data && image.mimeType);
 					const fromFile = kept.length === 0 && mediaPath ? fileImage(mediaPath) : undefined;
 					const drawn = fromFile ? [fromFile] : kept;
 					drawn.forEach((image, n) => pictures.push({ key: `${id}:${n}`, path: mediaPath, image }));
