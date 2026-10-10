@@ -41,17 +41,22 @@ export function ReadGallery(props: {
 				const files: { key: string; path: string }[] = [];
 				const seen = new Set<string>();
 				const showsFiles = nativeSupports("attachment") || nativeSupports("media");
-				for (const [id, { images, mediaPath }] of props.media()) {
-					if (mediaPath) {
-						if (seen.has(mediaPath)) continue;
-						seen.add(mediaPath);
-					}
+				const media = props.media();
+				const pathsWithPixels = new Set<string>();
+				for (const { images, mediaPath } of media.values()) {
+					if (mediaPath && images.some(image => image.data && image.mimeType)) pathsWithPixels.add(mediaPath);
+				}
+				for (const [id, { images, mediaPath }] of media) {
+					if (mediaPath && seen.has(mediaPath)) continue;
 					let n = 0;
 					for (const image of images) {
 						if (!image.data || !image.mimeType) continue;
 						pictures.push({ key: `${id}:${n++}`, path: mediaPath, look: lookOf(image, mediaPath) });
 					}
-					if (n > 0 || !mediaPath) continue;
+					// A later read with pixels takes precedence over a file-only fallback.
+					if (!mediaPath || (n === 0 && pathsWithPixels.has(mediaPath))) continue;
+					seen.add(mediaPath);
+					if (n > 0) continue;
 					const look = fileLook(mediaPath);
 					if (look) pictures.push({ key: `${id}:0`, path: mediaPath, look });
 					else if (showsFiles) files.push({ key: id, path: mediaPath });
