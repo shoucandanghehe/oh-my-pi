@@ -1557,6 +1557,12 @@ export class TermBackend {
 			if (window.searchInput(searchEvent)) return;
 			if (split && !origin && event.type === "key" && workspace.key(event.key)) return;
 			if (intercept && mount.intercept?.(event, () => this.#onInput(event, true, { id, pane }))) return;
+			// ANSI panes share the host terminal. A reply to a host clipboard read
+			// can arrive after focus moved to a pane that has no OSC reader.
+			if (intercept && id !== "main" && event.type === "osc" && event.raw.startsWith("\x1b]5522;")) {
+				this.#onInput(event, true, { id: "main" });
+				return;
+			}
 			switch (event.type) {
 				case "key": {
 					const focused = surface.focused();

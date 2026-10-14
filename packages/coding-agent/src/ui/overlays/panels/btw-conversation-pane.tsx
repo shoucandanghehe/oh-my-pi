@@ -15,6 +15,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { formatNumber } from "@oh-my-pi/pi-utils";
+import { richTextToSpans } from "../../../atoms";
 import { CombinedAutocompleteProvider } from "../../../autocomplete/autocomplete";
 import type { KeybindingsManager } from "../../../config/keybindings/keybindings";
 import {
@@ -28,7 +29,10 @@ import { canonicalKeyId } from "../../../config/keybindings/key-id";
 import type { SpaceHoldHandler } from "../../../config/keybindings/space-hold";
 import { firstOfKind } from "../../../modes/controllers/selector-views";
 import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
+import { materializeImageChipLinks } from "../../../modes/utils/ui-helpers";
 import { compactImageMarkers, formatVisionMarker } from "../../../modes/view-model/prompt/composer-attachments";
+import { extractImagePastePathsFromText } from "../../../modes/view-model/prompt/custom-editor";
+import { PanePaste, pastePaneImagePaths } from "../../../modes/view-model/prompt/pane-paste";
 import type { NativeWorkspaceSurface } from "../../../modes/native-workspace/workspace";
 import type { AgentSession } from "../../../session/agent-session";
 import type { BtwThread } from "../../../session/btw-manager";
@@ -40,9 +44,12 @@ import {
 	type YieldCompaction,
 } from "../../../session/session-command-queue";
 import { BUILTIN_SLASH_COMMANDS } from "../../../slash-commands/builtin-registry";
-import { isClipboardTerminalLocal, readClipboardContent, readImageFromClipboard } from "../../../utils/clipboard";
+import { isClipboardTerminalLocal, readClipboardContent, readTextFromClipboard } from "../../../utils/clipboard";
+import { EnhancedPasteController, type EnhancedPasteDelivery } from "../../../utils/enhanced-paste";
+import { htmlToPaste } from "../../../utils/html-paste";
+import { ensureSupportedImageInput } from "../../../utils/image-input";
+import { tagImageAttachmentSource } from "../../../utils/image-source";
 import { Composer, type ComposerSlots } from "../../composer/composer";
-import { queuedLine } from "../../dock/queue";
 import { PaneExtensionWidgets } from "../../dock/widgets";
 import { Overlays } from "../../shell/overlays";
 import { SideToolCalls } from "../../transcript/side-tool-calls";
@@ -78,6 +85,7 @@ interface BtwPaneOptions {
 	readonly columns: () => number;
 	/** Presence distinguishes a Tern workspace surface from an ANSI pane. */
 	readonly nativeSupports?: (kind: string) => boolean;
+	readonly writeRaw?: (data: string) => void;
 	readonly keybindings: KeybindingsManager;
 	readonly revision: () => number;
 	threads(): readonly BtwThread[];
@@ -106,6 +114,14 @@ interface SummaryApproval {
 	readonly title: string;
 	readonly summary: string;
 	finish(approved: boolean): void;
+}
+
+interface BtwPasteTarget {
+	readonly cwd: string;
+	isCurrent(): boolean;
+	attach(image: ImageContent, sourcePath?: string): Promise<void>;
+	pasteText(text: string): void;
+	showError(error: unknown): void;
 }
 
 const COMMANDS = [
@@ -139,6 +155,8 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 	readonly #heldQueueIds = new WeakMap<object, number>();
 	#heldQueueSeq = 0;
 	readonly #lifetime = new AbortController();
+	readonly #pasteOrder = new PanePaste();
+	readonly #enhancedPaste?: EnhancedPasteController;
 	#approvalTail = Promise.resolve();
 	#mode: "steer" | "followUp" = "steer";
 	#draftKey: string | undefined;
@@ -163,6 +181,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 					[...COMMANDS, ...BUILTIN_SLASH_COMMANDS.filter(cmd => cmd.name === "queue" || cmd.name === "compact")],
 					options.cwd,
 				),
+				deferSubmit: replay => this.#pasteOrder.hold(replay),
 			});
 			if (options.nativeSupports) composer.setSlots(this.#nativeStatus());
 			else {
@@ -222,16 +241,27 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		this.surface.focus(composer.field);
 		composer.onSubmit = text => this.#submit(text);
 		composer.addPasteHandler(paste => {
-			if (paste.text) return false;
-			void this.#pasteClipboard(true);
-			return true;
+			if (!paste.text) return this.#pasteClipboard("image");
+			const paths = extractImagePastePathsFromText(paste.text, { allowRelativeFile: true });
+			return !!paths && this.#startPaste(target => pastePaneImagePaths(paths, target.cwd, target));
 		});
 		composer.addActionHandler(action => {
 			if (action !== "interrupt") return false;
+			this.#cancelPaste();
 			const thread = this.#thread();
 			if (thread?.phase === "running" || thread?.conversation.session?.isCompacting) options.cancel(thread.key);
 			return true;
 		});
+		if (options.writeRaw) {
+			this.#enhancedPaste = new EnhancedPasteController({
+				write: options.writeRaw,
+				beginPaste: () => this.#beginEnhancedPaste(),
+				showStatus: options.showError,
+			});
+			queueMicrotask(() => {
+				if (!this.#disposed) this.#enhancedPaste?.enable();
+			});
+		}
 		composer.setSpaceHold(
 			options.keybindings.keysFor("app.stt.pushToTalk").map(canonicalKeyId),
 			options.dictation?.(composer),
@@ -394,6 +424,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			const previous = this.#draftKey;
 			const draft = this.#draft();
 			this.#menu.set(undefined);
+			this.#cancelPaste();
 			this.#loadDraft();
 			this.ansiRail?.selectionChanged(thread?.key);
 			if (previous !== undefined) {
@@ -484,37 +515,119 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 	}
 
 	readonly onPasteRequest = (): void => {
-		void this.#pasteClipboard(false);
+		this.#pasteClipboard("smart");
 	};
 
-	async #pasteClipboard(imageOnly: boolean): Promise<void> {
-		if (!isClipboardTerminalLocal() || this.surface.focused() !== this.#composer.field) return;
-		const key = this.#draftKey;
-		try {
-			const { image, text } = imageOnly
-				? { image: await readImageFromClipboard(), text: "" }
-				: await readClipboardContent();
-			if (
-				this.#disposed ||
-				key !== this.#draftKey ||
-				this.surface.focused() !== this.#composer.field ||
-				this.#approval.peek() ||
-				this.#overlays.open()
-			)
-				return;
-			if (image) {
+	#acceptsPaste(): boolean {
+		return (
+			!this.#disposed &&
+			this.surface.focused() === this.#composer.field &&
+			!this.#approval.peek() &&
+			!this.#overlays.open()
+		);
+	}
+
+	#capturePasteTarget(isPending: () => boolean): BtwPasteTarget {
+		const thread = this.#thread();
+		const manager = thread?.conversation.sessionManager;
+		const isCurrent = () =>
+			isPending() && !this.#disposed && this.#thread() === thread && thread?.conversation.sessionManager === manager;
+		return {
+			cwd: manager?.getCwd() ?? this.options.cwd,
+			isCurrent,
+			attach: async (image, sourcePath) => {
+				if (!isCurrent()) return;
+				const normalized = await ensureSupportedImageInput(image);
+				if (!isCurrent()) return;
+				if (!normalized) throw new Error(`Unsupported pasted image format: ${image.mimeType}`);
+				const attachment = sourcePath ? tagImageAttachmentSource(normalized, sourcePath, "image") : normalized;
+				const link = sourcePath ?? (manager && (await materializeImageChipLinks([attachment], manager))[0]);
+				if (!isCurrent()) return;
 				const number = this.#composer.pendingImages.length + 1;
 				this.#composer.insertAtom(this.#composer.chipLabel("image", number), formatVisionMarker("image", number), {
 					kind: "image",
-					image: { type: "image", data: image.data.toBase64(), mimeType: image.mimeType },
+					image: attachment,
+					link,
 				});
-			} else if (text) {
+				this.saveDraft();
+			},
+			pasteText: text => {
+				if (!isCurrent()) return;
 				this.#composer.insertText(text);
-			} else return;
-			this.saveDraft();
-		} catch (error) {
-			this.options.showError(error);
+				this.saveDraft();
+			},
+			showError: error => {
+				if (isCurrent()) this.options.showError(error);
+			},
+		};
+	}
+
+	async #pasteText(text: string, target: BtwPasteTarget): Promise<void> {
+		const paths = extractImagePastePathsFromText(text, { allowRelativeFile: true });
+		if (paths) await pastePaneImagePaths(paths, target.cwd, target);
+		else target.pasteText(text);
+	}
+
+	async #readClipboard(mode: "image" | "smart" | "raw", target: BtwPasteTarget): Promise<void> {
+		if (mode === "raw") {
+			const text = await readTextFromClipboard();
+			if (text) target.pasteText(text);
+			return;
 		}
+		const { fileUrls, image, text } = await readClipboardContent();
+		if (fileUrls.length && (await pastePaneImagePaths(fileUrls, target.cwd, target, "finder"))) return;
+		if (image) await target.attach({ type: "image", data: image.data.toBase64(), mimeType: image.mimeType });
+		else if (mode === "smart" && text) await this.#pasteText(text, target);
+	}
+
+	#startPaste(work: (target: BtwPasteTarget) => Promise<unknown>): boolean {
+		if (!this.#acceptsPaste()) return false;
+		const { ready, isPending, finish } = this.#pasteOrder.begin();
+		const target = this.#capturePasteTarget(isPending);
+		void (async () => {
+			if (ready) await ready;
+			if (target.isCurrent()) await work(target);
+		})()
+			.catch(target.showError)
+			.finally(finish);
+		return true;
+	}
+
+	#pasteClipboard(mode: "image" | "smart" | "raw"): boolean {
+		return isClipboardTerminalLocal() && this.#startPaste(target => this.#readClipboard(mode, target));
+	}
+
+	#beginEnhancedPaste(): EnhancedPasteDelivery | undefined {
+		if (!this.#acceptsPaste()) return undefined;
+		const reservation = this.#pasteOrder.begin();
+		const target = this.#capturePasteTarget(reservation.isPending);
+		return {
+			...reservation,
+			acceptsHtml: true,
+			isCurrent: target.isCurrent,
+			pasteText: text => this.#pasteText(text, target),
+			async pasteImage(pending) {
+				const image = await pending;
+				if (image) await target.attach(image);
+			},
+			async pasteHtml(html) {
+				for (const part of htmlToPaste(html) ?? []) {
+					if (!target.isCurrent()) break;
+					if (typeof part === "string") target.pasteText(part);
+					else await target.attach(part);
+				}
+			},
+			pasteNative: async () => {
+				if (!isClipboardTerminalLocal()) return false;
+				await this.#readClipboard("smart", target);
+				return true;
+			},
+		};
+	}
+
+	#cancelPaste(): void {
+		this.#pasteOrder.reset();
+		this.#enhancedPaste?.cancel();
 	}
 
 	async approve(title: string, summary: string, signal?: AbortSignal): Promise<boolean> {
@@ -540,6 +653,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			this.#overlays.closeAll();
 			this.surface.focus(null);
 			this.#approval.set({ title, summary, finish });
+			this.#cancelPaste();
 			return await answer.promise;
 		} finally {
 			finished.resolve();
@@ -630,14 +744,28 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 				return true;
 			}
 		}
-		if (keybindings.matches(key, "app.clipboard.pasteImage")) {
-			void this.#pasteClipboard(true);
-			return true;
-		}
+		if (keybindings.matches(key, "app.clipboard.pasteImage")) return this.#pasteClipboard("smart");
+		if (keybindings.matches(key, "app.clipboard.pasteTextRaw")) return this.#pasteClipboard("raw");
 		return false;
 	};
 
-	readonly intercept: NonNullable<NativeWorkspaceSurface["intercept"]> = event => {
+	readonly intercept: NonNullable<NativeWorkspaceSurface["intercept"]> = (event, replay) => {
+		if (event.type === "osc") return this.#enhancedPaste?.handleInput(event.raw) ?? false;
+		if (event.type === "key" && event.key.kind !== "release") {
+			const { key } = event;
+			const { keybindings } = this.options;
+			if (
+				key.id === "escape" ||
+				key.id === "ctrl+c" ||
+				keybindings.matches(key, "app.clear") ||
+				matchesAppInterrupt(key, keybindings)
+			) {
+				this.#cancelPaste();
+				return this.onKey(key);
+			}
+		}
+		if ((event.type === "key" || event.type === "paste") && this.#acceptsPaste() && this.#pasteOrder.hold(replay))
+			return true;
 		if (event.type === "key") return this.onKey(event.key);
 		return event.type === "paste" && (this.#approval.peek() !== undefined || this.#menu.peek() !== undefined);
 	};
@@ -702,7 +830,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 					>
 						{queued.map(({ id, label, text, action }, index) => (
 							<row key={id ?? String(index)} gap="sm">
-								<text grow={1} truncate="end" text={`${label} · ${queuedLine(text)}`} />
+								<text grow={1} truncate="end" spans={richTextToSpans(`${label} · ${text}`, { singleLine: true })} />
 								{action && id && <PaneButton id={id} label="Edit" />}
 							</row>
 						))}
@@ -873,6 +1001,8 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		if (this.#disposed) return;
 		this.saveDraft();
 		this.#disposed = true;
+		this.#pasteOrder.reset();
+		this.#enhancedPaste?.disable();
 		this.#lifetime.abort();
 		this.ansiRail?.dispose();
 		this.#overlays.closeAll();

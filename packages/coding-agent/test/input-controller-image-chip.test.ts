@@ -27,10 +27,15 @@ it("labels a pasted image with the composer's chip glyph, and its card with the 
 	using dir = TempDir.createSync("omp-image-chip-");
 	const nerd = presetSymbols("nerd");
 	const composer = new Composer({ symbol: key => nerd[key] ?? "" });
+	const session = { sessionId: "session" };
 	const ctx = {
 		composer,
+		session,
+		viewSession: session,
 		shell: { focused: () => composer.field },
 		sessionManager: {
+			getSessionId: () => session.sessionId,
+			getLeafId: () => null,
 			getCwd: () => dir.path(),
 			putBlob: async () => ({ hash: "h", path: "/tmp/h.png", displayPath: "/tmp/h.png" }),
 		},

@@ -15,6 +15,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { Composer } from "../src/ui/composer/composer";
 import * as uiHelpers from "../src/modes/utils/ui-helpers";
 import { initTheme } from "../src/ui/theme/service";
 import * as video from "../src/utils/video";
@@ -63,7 +64,7 @@ function setup(
 			type: "key",
 			key: { id: "enter", kind: "press", raw: "\r", ...(afterPaste ? { afterPaste } : {}) },
 		});
-	return { ctx, term: attachTerminal(ctx), submitted, enter };
+	return { ctx, term: attachTerminal(ctx), submitted, enter, controller };
 }
 
 describe("paste then Enter", () => {
@@ -113,7 +114,53 @@ describe("keys typed during an image paste", () => {
 	});
 });
 
+it("does not insert a pending large paste into a replacement session when its menu closes", async () => {
+	const { ctx, term, controller } = setup();
+	const choice = Promise.withResolvers<string | undefined>();
+	vi.spyOn(ctx, "showHookSelector").mockReturnValue(choice.promise);
+	const menu = vi.spyOn(controller, "presentLargePasteMenu");
+	try {
+		term.paste(LARGE);
+		await Promise.resolve();
+		expect(menu).toHaveBeenCalledTimes(1);
+		await ctx.sessionManager.newSession();
+		ctx.composer.setText("replacement");
+		choice.resolve(undefined);
+		await menu.mock.results[0]!.value;
+		expect(ctx.composer.text()).toBe("replacement");
+		expect(ctx.showWarning).toHaveBeenCalledTimes(1);
+	} finally {
+		choice.resolve(undefined);
+		term.dispose();
+	}
+});
+
 describe("Enter while a file attachment is loading", () => {
+	it("drops the loading chip if its session changes during link resolution", async () => {
+		using dir = TempDir.createSync("omp-paste-switch-");
+		const file = join(dir.path(), "shot.png");
+		await Bun.write(file, PNG_1X1);
+		const { ctx, term, controller } = setup();
+		const g = gate();
+		vi.spyOn(uiHelpers, "materializeImageChipLinks").mockImplementationOnce(async () => {
+			await g.hold();
+			return [file];
+		});
+		try {
+			const pending = controller.handleImagePathPaste(file);
+			await g.entered;
+			await ctx.sessionManager.newSession();
+			g.release();
+			await pending;
+			expect(ctx.composer.pendingImages).toEqual([]);
+			expect(ctx.composer.text()).toBe("");
+			expect(ctx.showWarning).toHaveBeenCalledTimes(1);
+		} finally {
+			g.release();
+			term.dispose();
+		}
+	});
+
 	it.each(["bracketed paths", "Finder file URLs"])(
 		"submits the full batch from %s before replaying later input",
 		async mode => {
@@ -237,13 +284,17 @@ describe("an image the terminal pastes (OSC 5522)", () => {
 		term.type("x");
 		expect(submitted).toEqual([]);
 		const attached = ctx.composer.whenAttached();
+		const other = new Composer({ text: "dialog" });
+		ctx.shell.dock.slot("ask").set(() => other.node);
+		ctx.shell.focus(other.field);
 
-		osc(`status=DATA:mime=${png}`, PNG_1X1.toString("base64"));
-		osc("status=DONE");
+		osc(`status=DATA:id=paste-1:mime=${png}`, PNG_1X1.toString("base64"));
+		osc("status=DONE:id=paste-1");
 		await attached;
 		expect(submitted).toHaveLength(1);
 		expect(submitted[0]).toMatch(/^<IMG id="1" size="\d+x\d+"[^>]*\/> hi$/);
 		// The key typed after Enter starts the next draft.
 		expect(ctx.composer.text()).toBe("x");
+		expect(other.text()).toBe("dialog");
 	});
 });

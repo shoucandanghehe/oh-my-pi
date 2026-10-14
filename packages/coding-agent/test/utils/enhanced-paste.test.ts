@@ -17,27 +17,31 @@ function harness(options: { acceptsHtml?: boolean; nativeAvailable?: boolean } =
 	const images: Promise<ImageContent | null>[] = [];
 	const controller = new EnhancedPasteController({
 		write: data => writes.push(data),
-		pasteText: text => pasted.push(`text:${text}`),
-		pasteImage: (image, mimeType) => {
-			pasted.push(`image:${mimeType}`);
-			images.push(image);
-		},
-		acceptsHtml: () => options.acceptsHtml ?? false,
-		pasteHtml: html => {
-			pasted.push(`html:${html}`);
-		},
+		beginPaste: () => ({
+			acceptsHtml: options.acceptsHtml ?? false,
+			ready: undefined,
+			isCurrent: () => true,
+			pasteText: text => void pasted.push(`text:${text}`),
+			pasteImage: (image, mimeType) => {
+				pasted.push(`image:${mimeType}`);
+				images.push(image);
+			},
+			pasteHtml: html => void pasted.push(`html:${html}`),
+			pasteNative: () => {
+				pasted.push("native");
+				return options.nativeAvailable ?? false;
+			},
+			finish: () => {},
+		}),
 		showStatus: message => pasted.push(`status:${message}`),
-		pasteNative: () => {
-			pasted.push("native");
-			return options.nativeAvailable ?? false;
-		},
 	});
 	/** Feeds one OK → DATA… → DONE exchange; `head` extends the OK packet's metadata. */
-	const exchange = (head: string, data: Array<[mime: string, payload?: string]>) => {
-		const handled = [controller.handleInput(packet(`type=read:status=OK${head}`))];
+	const exchange = (head: string, data: Array<[mime: string, payload?: string]>, read?: number) => {
+		const id = read === undefined ? "" : `:id=paste-${read}`;
+		const handled = [controller.handleInput(packet(`type=read:status=OK${id}${head}`))];
 		for (const [mime, payload] of data)
-			handled.push(controller.handleInput(packet(`type=read:status=DATA:mime=${mime}`, payload)));
-		handled.push(controller.handleInput(packet("type=read:status=DONE")));
+			handled.push(controller.handleInput(packet(`type=read:status=DATA${id}:mime=${mime}`, payload)));
+		handled.push(controller.handleInput(packet(`type=read:status=DONE${id}`)));
 		return handled;
 	};
 	return { controller, writes, pasted, images, exchange };
@@ -52,23 +56,40 @@ describe("EnhancedPasteController", () => {
 		const imageMime = b64("image/png");
 		const password = b64("secret123");
 		exchange(`:pw=${password}`, [[b64("text/plain")], [imageMime]]);
-		expect(writes.at(-1)).toBe(`${OSC}type=read:pw=${password}:name=${PASTE_EVENT}:mime=${imageMime}${BEL}`);
+		expect(writes.at(-1)).toBe(
+			`${OSC}type=read:id=paste-1:pw=${password}:name=${PASTE_EVENT}:mime=${imageMime}${BEL}`,
+		);
 		// Its chip can show while the data arrives.
 		expect(pasted).toEqual(["image:image/png"]);
 
-		exchange("", [
-			[imageMime, b64("image-")],
-			[imageMime, b64("bytes")],
-		]);
+		exchange(
+			"",
+			[
+				[imageMime, b64("image-")],
+				[imageMime, b64("bytes")],
+			],
+			1,
+		);
 		expect(await images[0]).toEqual({ type: "image", data: b64("image-bytes"), mimeType: "image/png" });
 	});
 
 	it("settles a handed-over image with none when its read fails", async () => {
 		const { controller, pasted, images, exchange } = harness();
 		exchange("", [[b64("image/png")]]);
-		controller.handleInput(packet("type=read:status=EIO"));
+		controller.handleInput(packet("type=read:id=paste-1:status=EIO"));
 		expect(await images[0]).toBeNull();
 		expect(pasted).toEqual(["image:image/png", "status:Enhanced paste failed: EIO"]);
+	});
+
+	it("discards an active image and pending reads when closing the pane", async () => {
+		const { controller, images, writes, exchange, pasted } = harness();
+		exchange("", [[b64("image/png")]]);
+		exchange("", [[b64("text/plain")]]);
+		controller.disable();
+		expect(await images[0]).toBeNull();
+		exchange("", [[b64("image/png"), b64("late")]], 1);
+		expect(writes.at(-1)).toBe("\x1b[?5522l");
+		expect(pasted).toEqual(["image:image/png"]);
 	});
 
 	it("falls back to text/plain and carries primary-selection location into the read request", () => {
@@ -77,16 +98,22 @@ describe("EnhancedPasteController", () => {
 		const password = b64("secret456");
 		expect(controller.handleInput("plain text")).toBe(false);
 		exchange(`:loc=primary:pw=${password}`, [[textMime]]);
-		expect(writes).toEqual([`${OSC}type=read:loc=primary:pw=${password}:name=${PASTE_EVENT}:mime=${textMime}${BEL}`]);
-
-		exchange("", [
-			[textMime, b64("hello ")],
-			[textMime, b64("world")],
+		expect(writes).toEqual([
+			`${OSC}type=read:id=paste-1:loc=primary:pw=${password}:name=${PASTE_EVENT}:mime=${textMime}${BEL}`,
 		]);
+
+		exchange(
+			"",
+			[
+				[textMime, b64("hello ")],
+				[textMime, b64("world")],
+			],
+			1,
+		);
 		expect(pasted).toEqual(["text:hello world"]);
 	});
 
-	it("falls back to the native clipboard reader when the listing has no supported MIME type", () => {
+	it("falls back to the native clipboard reader when the listing has no supported MIME type", async () => {
 		// macOS screenshots copied straight to the clipboard list only `image/tiff` (#17696).
 		const local = harness({ nativeAvailable: true });
 		expect(local.exchange("", [[b64("image/tiff")]])).toEqual([true, true, true]);
@@ -96,6 +123,7 @@ describe("EnhancedPasteController", () => {
 		// Remote session: the native clipboard is not the user's, so report the unsupported listing.
 		const remote = harness({ nativeAvailable: false });
 		remote.exchange("", [[b64("text/html")]]);
+		await Promise.resolve();
 		expect(remote.pasted).toEqual(["native", "status:Clipboard paste has no supported text or image data"]);
 		expect(remote.writes).toEqual([]);
 	});
@@ -115,12 +143,16 @@ describe("EnhancedPasteController", () => {
 		controller.handleInput(packet(`type=read:status=OK:pw=${password}`));
 		controller.handleInput(packet(`type=read:status=DATA:mime=${DOT}:pw=${password}`, b64("text/plain\n")));
 		controller.handleInput(packet(`type=read:status=DONE:pw=${password}`));
-		expect(writes.at(-1)).toBe(`${OSC}type=read:pw=${password}:name=${PASTE_EVENT};${textMime}${BEL}`);
+		expect(writes.at(-1)).toBe(`${OSC}type=read:id=paste-1:pw=${password}:name=${PASTE_EVENT};${textMime}${BEL}`);
 
-		exchange("", [
-			[textMime, b64("hello")],
-			[textMime, b64(" world")],
-		]);
+		exchange(
+			"",
+			[
+				[textMime, b64("hello")],
+				[textMime, b64(" world")],
+			],
+			1,
+		);
 		expect(pasted).toEqual(["text:hello world"]);
 	});
 
@@ -131,11 +163,11 @@ describe("EnhancedPasteController", () => {
 	])("reads %s from a dot listing", (_name, listing, acceptsHtml, mime) => {
 		const { writes, pasted, exchange } = harness({ acceptsHtml });
 		exchange("", [[DOT, b64(listing)]]);
-		expect(writes.at(-1)).toBe(`${OSC}type=read;${b64(mime)}${BEL}`);
+		expect(writes.at(-1)).toBe(`${OSC}type=read:id=paste-1;${b64(mime)}${BEL}`);
 		if (mime === "image/png") return;
 
 		const body = acceptsHtml ? "<b>hi</b>" : "hi";
-		exchange("", [[b64(mime), b64(body)]]);
+		exchange("", [[b64(mime), b64(body)]], 1);
 		expect(pasted).toEqual([acceptsHtml ? "html:<b>hi</b>" : "text:hi"]);
 	});
 });

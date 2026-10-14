@@ -451,9 +451,9 @@ Disabled or not-yet-wired composers also leave the draft untouched.
 Before a nonblank send replaces a draft, the old text, paste expansions and
 attachments are retained in local recall history (not persisted as a submitted
 prompt). The explicit payload is submitted by itself, without those old
-attachments or paste expansions. Sends wait in the input FIFO until any
-in-flight clipboard/attachment work settles, including failures, so the
-displaced draft is saved only after its pending attachments finish arriving.
+attachments or paste expansions. Sends wait in the input FIFO for pending
+clipboard and attachment work. Content pasted after the explicit send arrived
+stays in the editable draft, separate from the submitted payload.
 Native Send-button actions keep their existing behavior: they submit the
 current draft rather than an explicit payload.
 

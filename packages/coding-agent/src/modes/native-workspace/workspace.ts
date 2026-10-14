@@ -163,17 +163,7 @@ export class NativeWorkspace {
 			}
 			entry.mount = mount;
 			const renderer = createRoot(dispose => {
-				const intercept = mount.intercept;
-				const surfaces: NativeSurfaces = new NativeSurfaces({
-					...mount,
-					title,
-					intercept: intercept
-						? event =>
-								intercept(event, () => {
-									if (this.#panes.get(entry.key) === entry) surfaces.dispatch(event);
-								})
-						: undefined,
-				});
+				const surfaces = new NativeSurfaces({ ...mount, title });
 				entry.stopRenderer = () => {
 					try {
 						surfaces.stop(false);

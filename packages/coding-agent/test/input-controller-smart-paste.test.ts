@@ -494,9 +494,8 @@ describe("bracketed paste into the composer", () => {
 	function wired(clipboard: Clipboard = EMPTY_CLIPBOARD) {
 		const t = createContext(clipboard);
 		const handleImagePaste = vi.spyOn(t.controller, "handleImagePaste");
-		const handleImagePathPaste = vi.spyOn(t.controller, "handleImagePathPaste");
 		t.controller.setupKeyHandlers();
-		return { ...t, handleImagePaste, handleImagePathPaste };
+		return { ...t, handleImagePaste };
 	}
 
 	it("runs the smart reader for an empty bracketed paste and attaches an image-only clipboard's bytes", async () => {
@@ -519,12 +518,20 @@ describe("bracketed paste into the composer", () => {
 		}
 	});
 
-	it("routes an explicit image-file path to the image-path paste", () => {
-		const t = wired();
-		t.handleImagePathPaste.mockResolvedValue();
-		t.paste("/tmp/screenshot.png");
-		expect(t.handleImagePathPaste).toHaveBeenCalledWith("/tmp/screenshot.png");
-		expect(t.handleImagePaste).not.toHaveBeenCalled();
+	it("attaches a bracketed image path without consulting the clipboard", async () => {
+		await using temp = await TempDir.create("@omp-bracketed-path-");
+		const file = temp.join("screenshot.png");
+		await Bun.write(file, ONE_PX_PNG);
+		const clipboard = { readText: vi.fn(async () => ""), readImage: vi.fn(async () => null) };
+		const t = wired(clipboard);
+		const chip = nextCall(vi.spyOn(t.editor, "beginAttachment"));
+		t.paste(file);
+		await chip;
+		const attached = Promise.withResolvers<void>();
+		if (t.editor.afterAttachments(attached.resolve)) await attached.promise;
+		expect(t.editor.pendingImages.map(image => image.data)).toEqual([ONE_PX_PNG.toString("base64")]);
+		expect(clipboard.readText).not.toHaveBeenCalled();
+		expect(clipboard.readImage).not.toHaveBeenCalled();
 	});
 
 	it.each(["bracketed paste", "OSC 5522"])(
@@ -557,9 +564,9 @@ describe("bracketed paste into the composer", () => {
 					"\x1b]5522;type=read:status=OK\x07",
 					`\x1b]5522;type=read:status=DATA:mime=${textMime}\x07`,
 					"\x1b]5522;type=read:status=DONE\x07",
-					"\x1b]5522;type=read:status=OK\x07",
-					`\x1b]5522;type=read:status=DATA:mime=${textMime};${Buffer.from(pastedPath).toString("base64")}\x07`,
-					"\x1b]5522;type=read:status=DONE\x07",
+					"\x1b]5522;type=read:status=OK:id=paste-1\x07",
+					`\x1b]5522;type=read:status=DATA:id=paste-1:mime=${textMime};${Buffer.from(pastedPath).toString("base64")}\x07`,
+					"\x1b]5522;type=read:status=DONE:id=paste-1\x07",
 				])
 					t.input.dispatch(t.ctx, { type: "osc", raw });
 			}

@@ -164,6 +164,25 @@ describe("structured composer drafts", () => {
 			dispose();
 		}));
 
+	test("an image landing during an addressed send stays in the editor with its link", () =>
+		createRoot(dispose => {
+			const composer = new Composer();
+			const submitted: string[] = [];
+			composer.onSubmit = text => {
+				expect(composer.pendingImages).toEqual([]);
+				submitted.push(text);
+			};
+			const load = composer.beginAttachment("image");
+			composer.field.handlers.onSend?.("separate", { type: "send", key: "input", text: "separate" });
+			expect(submitted).toEqual([]);
+			load.land(image, { w: 32, h: 24 }, "local://late.png");
+			expect(submitted).toEqual(["separate"]);
+			expect(composer.pendingImages).toMatchObject([image]);
+			expect(composer.pendingImageLinks).toEqual(["local://late.png"]);
+			expect(composer.expandedText()).toContain("local://late.png");
+			dispose();
+		}));
+
 	test("a failed earlier load leaves the remaining video attached and numbered at submission", () =>
 		createRoot(dispose => {
 			const composer = new Composer();

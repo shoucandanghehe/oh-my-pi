@@ -4,8 +4,10 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { ClipboardImage } from "@oh-my-pi/pi-natives/clipboard";
 import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { bubbleKey, bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
+import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isEnoent, isWsl, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
@@ -74,7 +76,7 @@ import {
 	readTextFromClipboard,
 } from "../../utils/clipboard";
 import { queueEntriesForDraft, sessionCommandQueue } from "../../session/session-command-queue";
-import { EnhancedPasteController } from "../../utils/enhanced-paste";
+import { EnhancedPasteController, type EnhancedPasteDelivery } from "../../utils/enhanced-paste";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { htmlToPaste } from "../../utils/html-paste";
 import { blobExtensionForImageMimeType } from "../../utils/image-format";
@@ -118,6 +120,7 @@ import {
 	extractImagePathFromText,
 	extractPastePathsFromText,
 } from "../view-model/prompt/custom-editor";
+import { PanePaste } from "../view-model/prompt/pane-paste";
 import {
 	formatQueuedRichText,
 	parseQueueShorthand,
@@ -185,6 +188,17 @@ interface SubmissionTarget {
 /** An image-accepting prompt in the composer's place (see `InteractiveModeContext.promptPasteTarget`). */
 type PromptPasteTarget = NonNullable<InteractiveModeContext["promptPasteTarget"]>;
 
+interface DraftDestination {
+	readonly focused: UiNode | null;
+	readonly inComposer: boolean;
+	readonly prompt?: PromptPasteTarget;
+}
+
+interface PasteReservation extends DraftDestination {
+	isCurrent(): boolean;
+	release(): void;
+}
+
 /** Where a pasted image lands: the main editor's attachments, or a prompt that opted into images. */
 interface ImagePasteSink {
 	/**
@@ -196,9 +210,7 @@ interface ImagePasteSink {
 		unsupportedMessage: string,
 		sourcePath?: string,
 	): Promise<boolean>;
-	pasteText(text: string): void;
-	/** Aborted when the user cancels the paste (Esc or Ctrl+C while it holds input). */
-	readonly signal?: AbortSignal;
+	pasteText(text: string): void | Promise<void>;
 	/** Main editor only; without it a video path lands as text. */
 	attachVideo?(path: string, signal?: AbortSignal): Promise<void>;
 	/** Main editor only; without it an audio path lands as text. */
@@ -363,41 +375,20 @@ export class InputController {
 	// submission disarms it; a session switch invalidates it, so a word armed in
 	// one session can never run on a single Enter in another.
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
-	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
-	#imagePastes = 0;
-	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
-	readonly #imagePasteAborts = new Set<AbortController>();
-	#secretPastes = 0;
+	readonly #pasteOrder = new PanePaste();
+	/** A replayed Ctrl+V or bracketed path may synchronously reserve another paste. */
+	#replayDestination?: DraftDestination;
+	#pathBatch: AbortController | undefined;
+	#pasteDialogs = 0;
 	#copiedRichText:
 		| { text: string; richText: readonly RichTextPart[]; images?: readonly (ImageContent | undefined)[] }
 		| undefined;
 	#invalidateSecretsAutocomplete: (() => void) | undefined;
 	/**
-	 * Keys and pastes that arrived while an image paste was not yet in the draft, or while a
-	 * submission waits for the draft's attachments, replayed in order once they are.
-	 */
-	readonly #heldInput: InputEvent[] = [];
-	/**
 	 * A large paste whose menu waits for the rest of its stdin read: a submit key sent with the
 	 * paste stages it instead (nobody could answer the menu before that submit).
 	 */
 	#pendingLargePaste: { readonly text: string; readonly lineCount: number } | undefined;
-	/**
-	 * Main-editor destination of one paste: a loading chip can release the hold on later input
-	 * unless more parts of the same paste still need to take their places in the draft.
-	 */
-	#editorImageSink(hold?: PasteHold): ImagePasteSink {
-		return {
-			attach: (image, unsupportedMessage, sourcePath) => {
-				const load = this.#beginComposerAttachment("image");
-				hold?.release();
-				return this.#loadPastedImage(load, image, unsupportedMessage, sourcePath);
-			},
-			pasteText: text => this.#pasteIntoComposer(text),
-			signal: hold?.signal,
-			attachVideo: path => this.#attachPastedVideo(path, hold),
-		};
-	}
 
 	/**
 	 * Whether typed input becomes the loop prompt: only while an enabled loop has none (fresh, or
@@ -441,66 +432,75 @@ export class InputController {
 			.finally(unsubscribe);
 	}
 
-	/** Paste `text` read from the clipboard into the composer: one big enough to collapse goes through the large-paste flow. */
-	#pasteIntoComposer(text: string): void {
-		if (!this.#handleComposerTextPaste(text)) this.ctx.composer.insertText(text.replace(/\r\n?/g, "\n"));
+	/** Apply clipboard text within its existing reservation. */
+	#pasteIntoComposer(raw: string, isCurrent: () => boolean): void | Promise<void> {
+		if (!isCurrent()) return;
+		const text = raw.replace(/\r\n?/g, "\n");
+		const protectedPaste = this.#protectComposerTextPaste(text, isCurrent);
+		if (protectedPaste) return protectedPaste;
+		if (!collapsesPaste(text)) {
+			this.ctx.composer.insertText(text);
+			return;
+		}
+		const lineCount = text.split("\n").length;
+		if (this.#largePasteOpensMenu(lineCount)) {
+			return this.#withPasteDialog(() => this.presentLargePasteMenu(text, lineCount, isCurrent));
+		}
+		this.ctx.composer.insertTextAttachment(text);
 	}
 
-	#handleComposerTextPaste(raw: string, inBand = false): boolean {
-		const text = raw.replace(/\r\n?/g, "\n");
+	/** Start a reservation for a bracketed paste, or protect text already inside one. */
+	#protectComposerTextPaste(text: string, isCurrent?: () => boolean): Promise<void> | undefined {
 		const cached = this.#clipboardDocument(text);
-		if (cached) {
-			void this.#pasteClipboardDocument(cached.richText, cached.images);
-			return true;
-		}
-		const spans = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings)) ? detectPastedSecrets(text) : [];
-		if (spans.length > 0) {
-			void this.#duringProtectedPaste(async () => {
-				const sessionId = this.ctx.session.sessionId;
-				const rich = await this.#namePastedSecrets(text, spans);
-				if (this.ctx.session.sessionId !== sessionId) return;
+		const spans =
+			!cached && isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings)) ? detectPastedSecrets(text) : [];
+		if (!cached && spans.length === 0) return undefined;
+		const paste = async (current: () => boolean): Promise<void> => {
+			if (!current()) return;
+			if (cached) {
+				await this.#pasteClipboardDocument(cached.richText, current, cached.images);
+				return;
+			}
+			await this.#duringProtectedPaste(async () => {
+				const rich = await this.#namePastedSecrets(text, spans, current);
+				if (!current()) return;
 				if (collapsesPaste(text)) {
 					const lineCount = text.split("\n").length;
-					if (this.#largePasteOpensMenu(lineCount)) await this.presentLargePasteMenu(rich, lineCount);
+					if (this.#largePasteOpensMenu(lineCount)) await this.presentLargePasteMenu(rich, lineCount, current);
 					else this.ctx.composer.insertTextAttachment(rich);
 				} else {
 					this.ctx.composer.insertRichText(rich);
 				}
 			});
-			return true;
+		};
+		return isCurrent ? paste(isCurrent) : this.#trackPaste(target => paste(target.isCurrent));
+	}
+
+	/** Let a paste's own dialogs take input without unblocking its draft. */
+	async #withPasteDialog<T>(operation: () => Promise<T>): Promise<T> {
+		this.#pasteDialogs++;
+		try {
+			return await operation();
+		} finally {
+			this.#pasteDialogs--;
 		}
-		if (!collapsesPaste(text)) return false;
-		const lineCount = text.split("\n").length;
-		if (!inBand) {
-			this.handleLargePaste(text, lineCount);
-			return true;
-		}
-		if (!this.#largePasteOpensMenu(lineCount)) return false;
-		const pending = { text, lineCount };
-		this.#pendingLargePaste = pending;
-		queueMicrotask(() => {
-			if (this.#pendingLargePaste !== pending) return;
-			this.#pendingLargePaste = undefined;
-			void this.presentLargePasteMenu(text, lineCount);
-		});
-		return true;
 	}
 
 	async #duringProtectedPaste<T>(operation: () => Promise<T>): Promise<T | undefined> {
-		this.#secretPastes++;
 		try {
-			return await operation();
+			return await this.#withPasteDialog(operation);
 		} catch {
 			this.ctx.showWarning("The paste could not be protected and was not inserted");
 			return undefined;
-		} finally {
-			if (--this.#secretPastes === 0) this.#replayHeldInput();
 		}
 	}
 
-	async #namePastedSecrets(text: string, spans: readonly DetectedSecretSpan[]): Promise<readonly RichTextPart[]> {
+	async #namePastedSecrets(
+		text: string,
+		spans: readonly DetectedSecretSpan[],
+		isCurrent: () => boolean,
+	): Promise<readonly RichTextPart[]> {
 		const session = this.ctx.session;
-		const sessionId = session.sessionId;
 		const store = await session.userSecretStore.catch(() => undefined);
 		const lock = currentTheme().symbols.symbol("chip.secret");
 		// Each distinct value's atom, or `undefined` once the user said it is not a secret.
@@ -510,7 +510,7 @@ export class InputController {
 		const parts: RichTextPart[] = [];
 		let end = 0;
 		for (const span of spans) {
-			if (session.sessionId !== sessionId) return [];
+			if (!isCurrent()) return [];
 			let atom = decided.get(span.value);
 			if (!decided.has(span.value)) {
 				const activeId = session.obfuscator?.findNamedSecretIdByValue(span.value);
@@ -536,7 +536,7 @@ export class InputController {
 						},
 						{ kind: "user" },
 					);
-					if (session.sessionId !== sessionId) return [];
+					if (!isCurrent()) return [];
 					if (choice === PASTED_SECRET_PLAIN) {
 						decided.set(span.value, undefined);
 						continue;
@@ -550,7 +550,7 @@ export class InputController {
 									{ kind: "user" },
 								)
 							: undefined;
-					if (session.sessionId !== sessionId) return [];
+					if (!isCurrent()) return [];
 					let id = name?.trim() ? normalizeSecretId(name) : undefined;
 					if (name?.trim() && (!id || isUnsafeSecretName(name, span.value))) {
 						this.ctx.showWarning("Invalid or unsafe secret name — using a session-only secret");
@@ -565,7 +565,7 @@ export class InputController {
 							"Overwrite secret?",
 							`Secret "@s:${id}" already exists. Replace its stored value?`,
 						);
-						if (session.sessionId !== sessionId) return [];
+						if (!isCurrent()) return [];
 						if (!overwrite) id = undefined;
 					}
 					if (id && store) {
@@ -683,7 +683,12 @@ export class InputController {
 		for (const remove of this.#keyHooks.splice(0)) remove();
 		const composer = this.ctx.composer;
 		this.#draftText ??= composer.text();
+		composer.setSubmitDeferral(
+			replay => this.#deferDraftInput(replay),
+			run => this.#guardDraftInput(run),
+		);
 		this.#keyHooks.push(
+			() => composer.setSubmitDeferral(undefined),
 			composer.addKeyHandler(key => this.#onComposerKey(key)),
 			composer.addPasteHandler(paste => this.#onComposerPaste(paste)),
 			this.ctx.addGlobalKeyHandler(key => this.#onGlobalKey(key)),
@@ -995,6 +1000,18 @@ export class InputController {
 		return false;
 	}
 
+	#stagedRtfdPath(content: string): string | undefined {
+		if (process.platform !== "darwin" || !this.#clipboardIsTerminalLocal() || !/\.rtfd["']?\s*$/i.test(content)) {
+			return undefined;
+		}
+		const paths = extractPastePathsFromText(content);
+		if (paths?.length !== 1) return undefined;
+		const [pastedPath] = paths;
+		return /\.rtfd$/i.test(pastedPath) && pastedPath.startsWith(APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT)
+			? pastedPath
+			: undefined;
+	}
+
 	async #recoverStagedRtfdText(pastedPath: string): Promise<string | undefined> {
 		try {
 			const fileUrls = (await this.clipboard.readMacFileUrls?.()) ?? [];
@@ -1017,104 +1034,189 @@ export class InputController {
 	 */
 	#onComposerPaste(paste: PasteEvent): boolean {
 		const content = paste.text;
-		if (this.#handleComposerTextPaste(content, true)) return true;
+		const text = content.replace(/\r\n?/g, "\n");
+		if (this.#protectComposerTextPaste(text)) return true;
 		if (!content) {
 			void this.handleImagePaste();
 			return true;
 		}
-		const pastedPaths =
-			process.platform === "darwin" && this.#clipboardIsTerminalLocal() && /\.rtfd["']?\s*$/i.test(content)
-				? extractPastePathsFromText(content)
-				: undefined;
-		if (
-			pastedPaths?.length === 1 &&
-			/\.rtfd$/i.test(pastedPaths[0]) &&
-			pastedPaths[0].startsWith(APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT)
-		) {
-			const pastedPath = pastedPaths[0];
-			void this.#trackImagePaste(async () => {
-				const text = await this.#recoverStagedRtfdText(pastedPath);
-				this.#pasteIntoComposer(text ?? content);
+		const stagedRtfd = this.#stagedRtfdPath(content);
+		if (stagedRtfd) {
+			void this.#trackPaste(async ({ isCurrent }) => {
+				if (!isCurrent()) return;
+				const recovered = await this.#recoverStagedRtfdText(stagedRtfd);
+				await this.#pasteIntoComposer(recovered ?? content, isCurrent);
 			});
 			return true;
 		}
 		const paths = extractImagePastePathsFromText(content);
-		if (!paths) return false;
-		if (paths.length === 1) void this.handleImagePathPaste(paths[0]!);
-		else void this.#pasteImageIntoFocus(sink => this.#pasteImagePaths(paths, sink), { holdUntilSettled: true });
+		if (paths) {
+			void this.#trackPaste(target => this.#pastePaths(paths, target));
+			return true;
+		}
+		const lineCount = text.split("\n").length;
+		if (!collapsesPaste(text) || !this.#largePasteOpensMenu(lineCount)) return false;
+		// The menu opens once the rest of this read is in: a submit key sent with the paste takes it.
+		const pending = { text, lineCount };
+		this.#pendingLargePaste = pending;
+		queueMicrotask(() => {
+			if (this.#pendingLargePaste !== pending) return;
+			this.#pendingLargePaste = undefined;
+			void this.presentLargePasteMenu(text, lineCount);
+		});
 		return true;
 	}
 
-	/**
-	 * Holds key and paste input while an image paste is not yet in the draft (see
-	 * {@link #trackImagePaste}), and while a submission waits for the draft's attachments.
-	 */
+	/** OSC completes the reserved paste; only later draft input queues behind it. */
 	readonly #holdInput = (event: InputEvent): boolean => {
 		if (event.type !== "key" && event.type !== "paste") return false;
-		if (this.#imagePasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
-			const id = event.key.id;
-			if (id === "escape" || id === "ctrl+c") {
-				// Cancels the pastes that hold input: unloaded paths land as text, and held input resumes.
-				for (const abort of this.#imagePasteAborts) abort.abort();
+		if (this.#pasteDialogs > 0 && this.#hookDialogFocused()) return false;
+		if (
+			event.type === "key" &&
+			event.key.kind !== "release" &&
+			(event.key.id === "escape" || event.key.id === "ctrl+c")
+		) {
+			if (this.#pathBatch && !this.#pathBatch.signal.aborted) {
+				this.#pathBatch.abort();
 				return true;
 			}
-		}
-		const composer = this.ctx.composer;
-		if (this.#secretPastes > 0 && this.#hookDialogFocused()) return false;
-		if (
-			this.#secretPastes === 0 &&
-			this.#imagePastes === 0 &&
-			!composer.waitingForAttachments() &&
-			this.#heldInput.length === 0
-		)
+			this.#pasteOrder.reset();
+			this.#enhancedPaste?.cancel();
 			return false;
-		this.#heldInput.push(event);
-		if (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length === 1) {
-			void composer.whenAttached().then(() => this.#replayHeldInput());
 		}
-		return true;
+		if (!this.#pasteOrder.pending && !this.ctx.composer.waitingForAttachments()) return false;
+		const destination = this.#draftDestination();
+		const replay = (): void => {
+			if (this.#deferDraftInput(replay)) return;
+			if (destination.prompt && destination.prompt !== this.ctx.promptPasteTarget) return;
+			if (this.#stillFocused(destination)) this.ctx.shell.input(event, { after: this.#holdInput });
+			else this.#deliverToField(destination, event);
+		};
+		return this.#deferDraftInput(replay);
 	};
 
-	/**
-	 * Track an image paste: keys and pastes arriving before it settles, or before it releases its
-	 * hold (its chip is in the draft), are held and replayed in order afterwards, so an Enter typed
-	 * right after the paste submits with the image attached. Esc or Ctrl+C while it holds input
-	 * cancels it through `hold.signal` and releases the hold.
-	 */
-	#trackImagePaste<T>(paste: (hold: PasteHold) => Promise<T>): Promise<T> {
-		this.#imagePastes++;
-		let holding = true;
-		const abort = new AbortController();
-		this.#imagePasteAborts.add(abort);
-		const hold: PasteHold = {
-			release: () => {
-				if (!holding) return;
-				holding = false;
-				this.#imagePasteAborts.delete(abort);
-				// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
-				if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
-			},
-			signal: abort.signal,
+	#draftDestination(): DraftDestination {
+		const inComposer = this.#composerTakesPaste();
+		return {
+			inComposer,
+			focused: this.ctx.shell.focused(),
+			prompt: inComposer ? undefined : this.#focusedPromptPasteTarget(),
 		};
-		abort.signal.addEventListener("abort", hold.release, { once: true });
-		const pasted = paste(hold);
-		pasted.then(hold.release, hold.release);
-		return pasted;
 	}
 
-	/**
-	 * Replay held input through the hooks after the hold, then the focus path; a new image paste
-	 * holds the rest again, as does a submission that waits for the draft's attachments.
-	 */
-	#replayHeldInput(): void {
-		const composer = this.ctx.composer;
-		while (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length > 0) {
-			if (composer.waitingForAttachments()) {
-				void composer.whenAttached().then(() => this.#replayHeldInput());
-				return;
+	#mainActive(): boolean {
+		return (this.ctx.shell.host?.ansiWorkspace?.active() ?? "main") === "main";
+	}
+
+	#stillFocused(destination: DraftDestination): boolean {
+		return (
+			this.#mainActive() &&
+			this.ctx.shell.focused() === destination.focused &&
+			this.#composerTakesPaste() === destination.inComposer
+		);
+	}
+
+	/** Replay on the original field, without redirecting global shortcuts or stealing focus. */
+	#deliverToField(destination: DraftDestination, event: Extract<InputEvent, { type: "key" | "paste" }>): boolean {
+		const { composer, shell } = this.ctx;
+		const field = destination.inComposer ? composer.field : destination.focused;
+		if (!field) return false;
+		const roots = destination.inComposer
+			? [composer.node]
+			: [...shell.surface.layer(), ...shell.surface.dock(), ...shell.surface.main()];
+		const path = pathTo(roots, field);
+		if (!path.length) return false;
+		const context = widgetContext(path, { focus: () => {}, pageRows: shell.mainSize().rows });
+		const previous = this.#replayDestination;
+		this.#replayDestination = destination;
+		try {
+			if (event.type === "key") {
+				return bubbleKey(path, event.key) || !!widgetFor(field)?.key?.(field, event.key, context);
 			}
-			this.ctx.shell.input(this.#heldInput.shift()!, { after: this.#holdInput });
+			return bubblePaste(path, event.paste) || !!widgetFor(field)?.paste?.(field, event.paste, context);
+		} finally {
+			this.#replayDestination = previous;
 		}
+	}
+
+	#pasteTextAt(destination: DraftDestination, text: string): boolean {
+		if (this.#stillFocused(destination)) return this.ctx.shell.paste(text);
+		const delivered = this.#deliverToField(destination, { type: "paste", paste: { text } });
+		if (!delivered && !destination.inComposer)
+			this.ctx.showWarning("Paste cancelled; the original editor is no longer available");
+		return delivered;
+	}
+
+	#guardDraftInput(run: () => void): () => void {
+		const target = this.#submissionTarget();
+		const { composer } = this.ctx;
+		return () => {
+			if (this.ctx.composer === composer && this.#isCurrentSubmission(target)) run();
+		};
+	}
+
+	/** Keep addressed sends and keys behind the same reservations and prior submissions. */
+	#deferDraftInput(replay: () => void): boolean {
+		if (this.#pasteOrder.pending && this.#pasteOrder.hold(this.#guardDraftInput(replay))) return true;
+		const composer = this.ctx.composer;
+		if (!composer.waitingForAttachments()) return false;
+		const { finish } = this.#pasteOrder.begin();
+		void composer.whenAttached().then(finish);
+		return this.#pasteOrder.hold(this.#guardDraftInput(replay));
+	}
+
+	/** A menu can outlive its conversation too, even without an outstanding terminal read. */
+	#pasteGuard(prompt?: PromptPasteTarget): () => boolean {
+		const { composer } = this.ctx;
+		const target = this.#submissionTarget();
+		let stale = false;
+		return () => {
+			if (stale) return false;
+			if (
+				this.ctx.composer === composer &&
+				this.#isCurrentSubmission(target) &&
+				(!prompt || this.ctx.promptPasteTarget === prompt)
+			)
+				return true;
+			stale = true;
+			this.ctx.showWarning(
+				"Paste cancelled because the conversation or prompt changed; paste again in the intended editor",
+			);
+			return false;
+		};
+	}
+
+	#reservePaste() {
+		const { composer } = this.ctx;
+		const destination = this.#replayDestination ?? this.#draftDestination();
+		const isCurrent = this.#pasteGuard(destination.prompt);
+		const reservation = this.#pasteOrder.begin();
+		const attachments = composer.waitingForAttachments() ? composer.whenAttached() : undefined;
+		return {
+			...destination,
+			...reservation,
+			ready: attachments ? (reservation.ready?.then(() => attachments) ?? attachments) : reservation.ready,
+			isCurrent: () => reservation.isPending() && isCurrent(),
+		};
+	}
+
+	async #trackPaste<T>(work: (target: PasteReservation) => Promise<T>): Promise<T> {
+		const target = this.#reservePaste();
+		try {
+			if (target.ready) await target.ready;
+			return await work(target);
+		} finally {
+			target.finish();
+		}
+	}
+
+	#pastePaths(paths: readonly string[], target: PasteReservation): Promise<void> {
+		const { isCurrent, release } = target;
+		return this.#routeImagePaste(
+			sink => this.#pasteImagePaths(paths, sink, isCurrent, undefined, release),
+			target,
+			paths.length === 1 ? release : undefined,
+		);
 	}
 
 	/** The interrupt (Esc in the composer, the working row's stop control): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
@@ -1433,24 +1535,31 @@ export class InputController {
 		if (!this.#enhancedPaste) {
 			this.#enhancedPaste = new EnhancedPasteController({
 				write: data => this.ctx.shell.host?.driver.writeRaw(data),
-				pasteText: text => this.#pasteTextIntoFocus(text),
-				pasteImage: (image, mimeType) =>
-					this.#pasteImageIntoFocus(sink => sink.attach(image, `Unsupported pasted image format: ${mimeType}`)),
-				// Styled text goes where images do: the composer, or a prompt that takes them.
-				acceptsHtml: () => this.#composerTakesPaste() || this.#focusedPromptPasteTarget() !== undefined,
-				pasteHtml: html => this.#pasteHtml(html),
-				acceptsRichText: () => this.#composerTakesPaste(),
-				pasteRichText: json => {
-					if (!this.#composerTakesPaste()) return;
-					const rich = decodeRichTextJson(json);
-					if (rich !== undefined) return this.#pasteClipboardDocument(rich);
+				beginPaste: (): EnhancedPasteDelivery | undefined => {
+					if (!this.#mainActive()) return undefined;
+					const reservation = this.#reservePaste();
+					const { isCurrent, release, inComposer, prompt } = reservation;
+					return {
+						...reservation,
+						acceptsHtml: inComposer || prompt !== undefined,
+						pasteRichText: inComposer
+							? json => {
+									const rich = decodeRichTextJson(json);
+									if (rich !== undefined) return this.#pasteClipboardDocument(rich, isCurrent);
+								}
+							: undefined,
+						pasteText: text => this.#pasteTextIntoFocus(text, reservation),
+						pasteImage: (image, mimeType) =>
+							this.#routeImagePaste(
+								sink => sink.attach(image, `Unsupported pasted image format: ${mimeType}`),
+								reservation,
+								release,
+							),
+						pasteHtml: html => this.#pasteHtml(html, reservation),
+						pasteNative: () => this.#clipboardIsTerminalLocal() && this.#pasteClipboard(reservation),
+					};
 				},
 				showStatus: message => this.ctx.showStatus(message),
-				pasteNative: () => {
-					if (!this.#clipboardIsTerminalLocal()) return false;
-					void this.handleImagePaste();
-					return true;
-				},
 			});
 		}
 		const enhancedPaste = this.#enhancedPaste;
@@ -1467,11 +1576,9 @@ export class InputController {
 	 * starts, and back from a suspend or an external program, whose handoff turned the mode off.
 	 */
 	enableEnhancedPaste(): void {
-		const active = this.ctx.shell.host?.ansiWorkspace?.active();
-		if (active !== undefined && active !== "main") {
-			// Enhanced notifications have no pane address. Side panes use bracketed paste.
-			this.#heldInput.length = 0;
-			this.#enhancedPaste?.disable();
+		if (!this.#mainActive()) {
+			// Side panes use bracketed paste. Replies to existing reads still belong to Main.
+			this.#enhancedPaste?.disable({ keepPending: true });
 			return;
 		}
 		this.#enhancedPaste?.enable();
@@ -3275,6 +3382,7 @@ export class InputController {
 		load: AttachmentLoad,
 		pending: ImageContent | Promise<ImageContent | null>,
 		unsupportedMessage: string,
+		isCurrent: () => boolean,
 		sourcePath?: string,
 	): Promise<boolean> {
 		try {
@@ -3284,15 +3392,14 @@ export class InputController {
 				return false;
 			}
 			load.progress(0.1);
-			const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath, fraction =>
+			const prepared = await this.#preparePastedImage(image, unsupportedMessage, isCurrent, sourcePath, fraction =>
 				load.progress(fraction),
 			);
 			if (!prepared) {
 				load.fail();
 				return false;
 			}
-			await this.#landAttachment(load, prepared.image, prepared.source);
-			return true;
+			return await this.#landAttachment(load, prepared.image, isCurrent, prepared.source);
 		} catch (error) {
 			load.fail();
 			throw error;
@@ -3300,7 +3407,16 @@ export class InputController {
 	}
 
 	/** Land `imageData` in chip `load`, tagged with its `source` file, with its chip link and pixel size. */
-	async #landAttachment(load: AttachmentLoad, imageData: ImageContent, source?: ImageAttachmentSource): Promise<void> {
+	async #landAttachment(
+		load: AttachmentLoad,
+		imageData: ImageContent,
+		isCurrent: () => boolean,
+		source?: ImageAttachmentSource,
+	): Promise<boolean> {
+		if (!isCurrent()) {
+			load.fail();
+			return false;
+		}
 		const image: ImageContent = source
 			? tagImageAttachmentSource(imageData, source.path, source.kind, {
 					keptPath: source.keptPath,
@@ -3312,7 +3428,12 @@ export class InputController {
 		const [imageLink] = await materializeImageChipLinks([image], this.ctx.sessionManager);
 		load.progress(0.95);
 		const dims = await this.#imageDimensions(imageData);
+		if (!isCurrent()) {
+			load.fail();
+			return false;
+		}
 		load.land(image, dims && { w: dims.width, h: dims.height }, imageLink);
+		return true;
 	}
 
 	/** Probe pixel dimensions for the marker label (`[Image #N, WxH]`). Returns undefined when the
@@ -3329,18 +3450,19 @@ export class InputController {
 
 	/**
 	 * Attach a pasted image to an image-accepting prompt, prepared like a main-editor attachment.
-	 * False when the image is unsupported or focus moved meanwhile.
+	 * False when the image is unsupported or the initiating prompt is gone.
 	 */
 	async #attachPromptImage(
 		target: PromptPasteTarget,
 		image: ImageContent,
 		unsupportedMessage: string,
-		sourcePath?: string,
+		sourcePath: string | undefined,
+		isCurrent: () => boolean,
 	): Promise<boolean> {
-		const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath);
+		const prepared = await this.#preparePastedImage(image, unsupportedMessage, isCurrent, sourcePath);
 		if (!prepared) return false;
 		const dims = await this.#imageDimensions(prepared.image);
-		if (this.#focusedPromptPasteTarget() !== target) return false;
+		if (!isCurrent()) return false;
 		target.attachImage(
 			prepared.source
 				? tagImageAttachmentSource(prepared.image, prepared.source.path, prepared.source.kind)
@@ -3383,6 +3505,7 @@ export class InputController {
 	async #preparePastedImage(
 		image: ImageContent,
 		unsupportedMessage: string,
+		isCurrent: () => boolean,
 		sourcePath?: string,
 		progress?: (fraction: number) => void,
 	): Promise<{
@@ -3390,7 +3513,7 @@ export class InputController {
 		source: ImageAttachmentSource | undefined;
 	} | null> {
 		const normalized = await this.#normalizePastedImage(image, unsupportedMessage, progress);
-		if (!normalized) return null;
+		if (!normalized || !isCurrent()) return null;
 		const path = sourcePath ?? (await this.#persistPastedImage(image));
 		progress?.(0.85);
 		return {
@@ -3430,31 +3553,24 @@ export class InputController {
 	}
 
 	/**
-	 * Win+Shift+S on Windows 11 leaves the screenshot bitmap on the clipboard
-	 * while the terminal pastes a transient packaged-app TempState path
-	 * (…\MicrosoftWindows.Client.Core_*\TempState\…) that is already gone — or
-	 * never materialized — by the time we read it. Whenever a pasted image path
-	 * can't be turned into an image locally, those clipboard bytes are the real
-	 * payload, so prefer them before degrading to a text paste.
-	 *
-	 * Skipped over SSH: the clipboard read would hit the remote host, not the
-	 * terminal that holds the screenshot. Returns true when the clipboard owned
-	 * the outcome (image attached, or an unsupported-format status surfaced), so
-	 * the caller stops without emitting its own degraded diagnostic.
-	 */
-	/**
 	 * Attach a pasted video path as a contact-sheet preview grid through the
 	 * image pipeline: its chip shows (ending the paste's `hold`) once the path
 	 * resolves, loading while the sheet is built. A missing ffmpeg (or probe
 	 * failure) degrades to a text paste with an actionable status; ENOENT
 	 * propagates to the caller's clipboard-fallback handling.
 	 */
-	async #attachPastedVideo(pastedPath: string, hold?: PasteHold): Promise<void> {
+	async #attachPastedVideo(
+		pastedPath: string,
+		isCurrent: () => boolean,
+		release?: () => void,
+		batchSignal?: AbortSignal,
+	): Promise<void> {
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
+		if (!isCurrent()) return;
 		const load = this.#beginComposerAttachment("video");
-		hold?.release();
+		release?.();
 		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
-		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
+		const signal = batchSignal ? AbortSignal.any([batchSignal, timeout]) : timeout;
 		try {
 			const meta = await probeVideo(absolutePath, signal);
 			if (!isCurrent()) {
@@ -3486,6 +3602,10 @@ export class InputController {
 				keptPath: kept?.url,
 			});
 		} catch (error) {
+			if (!isCurrent()) {
+				load.fail();
+				return;
+			}
 			if (error instanceof VideoError) {
 				this.ctx.composer.insertText(pastedPath);
 				// Failing the last load can synchronously submit this draft.
@@ -3543,24 +3663,48 @@ export class InputController {
 	}
 
 	/**
-	 * Route enhanced-paste text to whatever has focus, as the bracketed paste a terminal without
+	 * Route enhanced-paste text to the field that initiated the paste, as the bracketed paste a terminal without
 	 * enhanced paste sends: modal prompts (OAuth API-key entry, Perplexity OTP, GitHub Enterprise
 	 * URL, manual redirect URL) and dialogs that keep their field inside take it there, never the
 	 * hidden composer (#2127). The composer takes it as a paste too, so a pasted or dropped image
 	 * path attaches (#3506) instead of landing as text.
 	 */
-	#pasteTextIntoFocus(text: string): void {
-		if (!this.ctx.shell.paste(text)) this.#pasteIntoComposer(text);
+	#pasteTextIntoFocus(raw: string, target: PasteReservation): void | Promise<void> {
+		const { isCurrent } = target;
+		if (!isCurrent()) return;
+		if (!target.inComposer) {
+			this.#pasteTextAt(target, raw);
+			return;
+		}
+		const text = raw.replace(/\r\n?/g, "\n");
+		const protectedPaste = this.#protectComposerTextPaste(text, isCurrent);
+		if (protectedPaste) return protectedPaste;
+		const stagedRtfd = this.#stagedRtfdPath(text);
+		if (stagedRtfd) {
+			return this.#recoverStagedRtfdText(stagedRtfd).then(recovered =>
+				this.#pasteIntoComposer(recovered ?? text, isCurrent),
+			);
+		}
+		const paths = extractImagePastePathsFromText(text);
+		if (paths) return this.#pastePaths(paths, target);
+		if (collapsesPaste(text)) {
+			const lineCount = text.split("\n").length;
+			if (this.#largePasteOpensMenu(lineCount)) {
+				return this.#withPasteDialog(() => this.presentLargePasteMenu(text, lineCount, isCurrent));
+			}
+		}
+		if (!this.#pasteTextAt(target, text)) return this.#pasteIntoComposer(text, isCurrent);
 	}
 
 	/**
 	 * Paste clipboard HTML as Markdown: text alone as a text paste, else its text and images
 	 * in order through the focused image destination, each image attached where it stood.
 	 */
-	async #pasteHtml(html: string): Promise<void> {
+	async #pasteHtml(html: string, target: PasteReservation): Promise<void> {
+		const { isCurrent } = target;
 		const parts = htmlToPaste(html);
-		if (parts?.richText !== undefined && this.#composerTakesPaste()) {
-			await this.#pasteClipboardDocument(parts.richText, parts.images);
+		if (parts?.richText !== undefined && target.inComposer) {
+			await this.#pasteClipboardDocument(parts.richText, isCurrent, parts.images);
 			return;
 		}
 		if (!parts) {
@@ -3568,18 +3712,26 @@ export class InputController {
 			return;
 		}
 		if (parts.every(part => typeof part === "string")) {
-			this.#pasteTextIntoFocus(parts.join(""));
+			await this.#pasteTextIntoFocus(parts.join(""), target);
 			return;
 		}
-		await this.#pasteImageIntoFocus(sink => {
-			// Every part takes its place at once (an image as its loading chip), in order.
+		await this.#routeImagePaste(async sink => {
+			// Each image takes its place as a loading chip before its bytes are decoded.
 			const attached: Promise<boolean>[] = [];
 			for (const part of parts) {
-				if (typeof part === "string") sink.pasteText(part);
-				else attached.push(sink.attach(part, `Unsupported pasted image format: ${part.mimeType}`));
+				if (!isCurrent()) break;
+				if (typeof part === "string") {
+					const work = sink.pasteText(part);
+					if (work) await work;
+				} else {
+					const loading = sink.attach(part, `Unsupported pasted image format: ${part.mimeType}`);
+					// A protected text fragment can await a dialog before we join the images.
+					loading.catch(() => {});
+					attached.push(loading);
+				}
 			}
-			return Promise.all(attached);
-		});
+			await Promise.all(attached);
+		}, target);
 	}
 
 	/** Whether a paste goes to the main composer: nothing or the composer is focused, or the focused dialog is the composer owner and currently owns input. */
@@ -3611,17 +3763,22 @@ export class InputController {
 		};
 	}
 
-	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>, hold?: PasteHold): Promise<void> {
-		if (this.#composerTakesPaste()) {
-			await paste(this.#editorImageSink(hold));
+	/** Route an image paste to the focused destination; dialogs that cannot take images refuse it. */
+	async #routeImagePaste(
+		paste: (sink: ImagePasteSink) => Promise<unknown>,
+		{ isCurrent, inComposer, prompt }: PasteReservation,
+		release?: () => void,
+	): Promise<void> {
+		if (!isCurrent()) return;
+		if (inComposer) {
+			await paste(this.#editorImageSink(isCurrent, release));
 			return;
 		}
-		const target = this.#focusedPromptPasteTarget();
-		if (!target) {
+		if (!prompt) {
 			this.ctx.showStatus("Image paste is not supported in this prompt");
 			return;
 		}
-		const promptPaste = this.#beginPromptImagePaste(target);
+		const promptPaste = this.#beginPromptImagePaste(prompt, isCurrent);
 		try {
 			await paste(promptPaste.sink);
 		} finally {
@@ -3630,7 +3787,7 @@ export class InputController {
 	}
 
 	/** Start one paste into an image-accepting prompt; `finish` delivers the collected text once. */
-	#beginPromptImagePaste(target: PromptPasteTarget): PromptImagePaste {
+	#beginPromptImagePaste(target: PromptPasteTarget, isCurrent: () => boolean): PromptImagePaste {
 		const pasted: string[] = [];
 		// Images attach one after another, in the order the paste hands them over.
 		let attaching: Promise<unknown> = Promise.resolve();
@@ -3639,7 +3796,9 @@ export class InputController {
 				attach: (pending, unsupportedMessage, sourcePath) => {
 					const attached = attaching.then(async () => {
 						const image = await pending;
-						return image ? this.#attachPromptImage(target, image, unsupportedMessage, sourcePath) : false;
+						return image
+							? this.#attachPromptImage(target, image, unsupportedMessage, sourcePath, isCurrent)
+							: false;
 					});
 					attaching = attached.catch(() => {});
 					return attached;
@@ -3651,7 +3810,7 @@ export class InputController {
 			finish: () => {
 				const text = pasted.join(" ");
 				// Typed, not pasted again: the prompt would take a refused path for a path paste, forever.
-				if (text && this.#focusedPromptPasteTarget() === target) target.insertText(text);
+				if (text && isCurrent()) target.insertText(text);
 			},
 		};
 	}
@@ -3680,22 +3839,43 @@ export class InputController {
 	}
 
 	handleImagePathPaste(path: string): Promise<void> {
-		return this.#pasteImageIntoFocus(sink => this.#pasteImagePath(path, sink));
+		return this.#trackPaste(target => this.#pastePaths([path], target));
 	}
 
-	async #pasteImagePaths(paths: readonly string[], sink: ImagePasteSink, snapshot?: ClipboardImage | null): Promise<void> {
-		// The fallback for one path (a clipboard image or literal text) must land before the next path.
-		for (const [index, path] of paths.entries()) {
-			if (sink.signal?.aborted) {
-				// A cancelled paste keeps the paths it has not loaded, as text.
-				sink.pasteText(paths.slice(index).join(" "));
-				return;
+	async #pasteImagePaths(
+		paths: readonly string[],
+		sink: ImagePasteSink,
+		isCurrent: () => boolean,
+		snapshot?: ClipboardImage | null,
+		release?: () => void,
+	): Promise<void> {
+		const batch = paths.length > 1 ? new AbortController() : undefined;
+		if (batch) this.#pathBatch = batch;
+		try {
+			for (const [index, path] of paths.entries()) {
+				if (!isCurrent()) return;
+				if (batch?.signal.aborted) {
+					// Keep unloaded paths in the initiating draft before replaying held input.
+					const pasted = sink.pasteText(paths.slice(index).join(" "));
+					if (pasted) await pasted;
+					return;
+				}
+				await this.#pasteImagePath(path, sink, snapshot, batch?.signal);
 			}
-			await this.#pasteImagePath(path, sink, snapshot);
+		} finally {
+			if (batch && this.#pathBatch === batch) {
+				this.#pathBatch = undefined;
+				if (batch.signal.aborted) release?.();
+			}
 		}
 	}
 
-	async #pasteImagePath(path: string, sink: ImagePasteSink, snapshot?: ClipboardImage | null): Promise<void> {
+	async #pasteImagePath(
+		path: string,
+		sink: ImagePasteSink,
+		snapshot?: ClipboardImage | null,
+		signal?: AbortSignal,
+	): Promise<void> {
 		try {
 			if (isAudioPath(path)) {
 				if (sink.attachAudio) {
@@ -3708,11 +3888,11 @@ export class InputController {
 			}
 			if (isVideoPath(path)) {
 				if (sink.attachVideo) {
-					await sink.attachVideo(path);
+					await sink.attachVideo(path, signal);
 					return;
 				}
 				// Image-only prompts keep the path as text, like other unattachable pastes.
-				sink.pasteText(path);
+				await sink.pasteText(path);
 				this.ctx.showStatus("Video paste is not supported in this prompt");
 				return;
 			}
@@ -3721,7 +3901,7 @@ export class InputController {
 				// Path resolved but is not a readable image (e.g. a zero-byte or
 				// locked transient screenshot file). Prefer the clipboard bytes.
 				if (await this.#tryPasteClipboardImage(sink, snapshot)) return;
-				sink.pasteText(path);
+				await sink.pasteText(path);
 				this.ctx.showStatus("Pasted path is not a supported image");
 				return;
 			}
@@ -3732,7 +3912,7 @@ export class InputController {
 			);
 		} catch (error) {
 			if (error instanceof ImageInputTooLargeError) {
-				sink.pasteText(path);
+				await sink.pasteText(path);
 				this.ctx.showStatus(error.message);
 				return;
 			}
@@ -3765,7 +3945,7 @@ export class InputController {
 				return;
 			}
 			if (await this.#tryPasteClipboardImage(sink, snapshot)) return;
-			sink.pasteText(path);
+			await sink.pasteText(path);
 			this.ctx.showStatus("Failed to read pasted image path");
 		}
 	}
@@ -3775,10 +3955,12 @@ export class InputController {
 	 * for it to be in the draft (an image's chip, loading). Settles once it is attached.
 	 */
 	handleImagePaste(): Promise<boolean> {
-		return this.#trackImagePaste(hold => this.#pasteClipboard(hold));
+		return this.#trackPaste(target => this.#pasteClipboard(target));
 	}
 
-	async #pasteClipboard(hold: PasteHold): Promise<boolean> {
+	async #pasteClipboard(target: PasteReservation): Promise<boolean> {
+		const { isCurrent, inComposer, release, prompt } = target;
+		if (!isCurrent()) return false;
 		if (!this.#clipboardIsTerminalLocal()) {
 			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
 			return false;
@@ -3790,10 +3972,8 @@ export class InputController {
 			// editor — mirror the enhanced-paste `pasteImage` behavior and surface the
 			// unsupported-status instead (#6057). A prompt that opted into images gets the main
 			// editor's full image flow instead.
-			const modalFocus = this.#composerTakesPaste() ? null : this.ctx.shell.focused();
-			const promptTarget = modalFocus ? this.#focusedPromptPasteTarget() : undefined;
-			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget);
-			const textOnlyFocus = modalFocus !== null && promptPaste === undefined;
+			if (prompt) promptPaste = this.#beginPromptImagePaste(prompt, isCurrent);
+			const textOnlyFocus = !inComposer && !prompt;
 			const content = await this.clipboard.readContent?.();
 			// Finder selections can offer just file URLs (#3506), or both URLs and a generated
 			// document icon (#8769). Prefer the original files in selection order.
@@ -3804,24 +3984,26 @@ export class InputController {
 					if (candidate) paths.push(candidate);
 				}
 			}
-			const sink = promptPaste?.sink ?? this.#editorImageSink(paths.length > 1 ? holdUntilSettled(hold) : hold);
+			if (!isCurrent()) return false;
+			const sink = promptPaste?.sink ?? this.#editorImageSink(isCurrent, paths.length > 1 ? undefined : release);
 			if (paths.length > 0) {
-				await this.#pasteImagePaths(paths, sink, content?.image);
+				await this.#pasteImagePaths(paths, sink, isCurrent, content?.image, release);
 				return true;
 			}
 			// The WSL snapshot already includes text. With separate readers, start the
 			// text bridge before the bitmap read, without letting a discarded rejection escape.
 			const textPromise = content ? Promise.resolve(content.text) : this.clipboard.readText();
 			textPromise.catch(() => {});
-			if (!modalFocus && this.#copiedRichText) {
+			if (inComposer && this.#copiedRichText) {
 				const copied = this.#clipboardDocument((await textPromise).replace(/\r\n?/g, "\n"));
+				if (!isCurrent()) return false;
 				if (copied) {
-					hold.release();
-					await this.#pasteClipboardDocument(copied.richText, copied.images);
+					await this.#pasteClipboardDocument(copied.richText, isCurrent, copied.images);
 					return true;
 				}
 			}
 			const image = content ? content.image : await this.clipboard.readImage();
+			if (!isCurrent()) return false;
 			if (image) {
 				if (textOnlyFocus) {
 					this.ctx.showStatus("Image paste is not supported in this prompt");
@@ -3838,6 +4020,7 @@ export class InputController {
 			// integrated terminal, Win+V clipboard history) deliver only
 			// this keypress, so a miss here must not dead-end.
 			const text = await textPromise;
+			if (!isCurrent()) return false;
 			if (!text) {
 				this.ctx.showStatus("Clipboard is empty");
 				return false;
@@ -3853,34 +4036,33 @@ export class InputController {
 				await this.#pasteImagePath(imagePath, sink, content?.image);
 				return true;
 			}
-			// Keep the initiating prompt as the only possible modal destination.
-			if (modalFocus && this.ctx.shell.focused() !== modalFocus) return false;
-			if (textOnlyFocus) return this.ctx.shell.paste(text);
-			sink.pasteText(text);
+			if (textOnlyFocus) return this.#pasteTextAt(target, text);
+			await sink.pasteText(text);
 			return true;
 		} catch {
-			this.ctx.showStatus("Failed to read clipboard");
+			if (isCurrent()) this.ctx.showStatus("Failed to read clipboard");
 			return false;
 		} finally {
 			promptPaste?.finish();
 		}
 	}
 
-	async handleClipboardTextRawPaste(): Promise<void> {
-		if (!this.#clipboardIsTerminalLocal()) {
-			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
-			return;
-		}
-		try {
-			const text = await this.clipboard.readText();
-			if (text) {
-				this.ctx.composer.insertText(text);
-			} else {
-				this.ctx.showStatus("No text in clipboard to paste raw");
+	handleClipboardTextRawPaste(): Promise<void> {
+		return this.#trackPaste(async ({ isCurrent }) => {
+			if (!isCurrent()) return;
+			if (!this.#clipboardIsTerminalLocal()) {
+				this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
+				return;
 			}
-		} catch {
-			this.ctx.showStatus("Failed to paste raw text from clipboard");
-		}
+			try {
+				const text = await this.clipboard.readText();
+				if (!isCurrent()) return;
+				if (text) this.ctx.composer.insertText(text);
+				else this.ctx.showStatus("No text in clipboard to paste raw");
+			} catch {
+				if (isCurrent()) this.ctx.showStatus("Failed to paste raw text from clipboard");
+			}
+		});
 	}
 
 	/**
@@ -3907,7 +4089,7 @@ export class InputController {
 	 * and the host-clipboard raw-paste shortcut cannot reach it). Cancelling (Esc) falls back to the
 	 * inline chip, so the pasted content is never lost.
 	 */
-	async presentLargePasteMenu(content: RichText, lineCount: number): Promise<void> {
+	async presentLargePasteMenu(content: RichText, lineCount: number, isCurrent = this.#pasteGuard()): Promise<void> {
 		const WRAPPED_BLOCK = "Attach as a wrapped block";
 		const LOCAL_FILE = "Attach as local file";
 		const INLINE = "Paste inline";
@@ -3935,12 +4117,13 @@ export class InputController {
 			choice = undefined;
 		}
 
+		if (!isCurrent()) return;
 		switch (choice) {
 			case WRAPPED_BLOCK:
 				this.ctx.composer.insertTextAttachment(content, { wrapped: true });
 				break;
 			case LOCAL_FILE:
-				if (typeof content === "string") await this.#attachPasteAsFile(content, lineCount);
+				if (typeof content === "string") await this.#attachPasteAsFile(content, lineCount, isCurrent);
 				break;
 			case EDITABLE_TEXT:
 				this.ctx.composer.insertRichText(content);
@@ -3958,7 +4141,7 @@ export class InputController {
 	 * leaking a raw temp path. Falls back to an inline text chip when the write fails, so the
 	 * content is never lost.
 	 */
-	async #attachPasteAsFile(text: string, lineCount: number): Promise<void> {
+	async #attachPasteAsFile(text: string, lineCount: number, isCurrent: () => boolean): Promise<void> {
 		try {
 			// Mirror the exact mapping the read tool's local:// resolver uses so a later
 			// `read local://paste-N.md` lands on the file written here.
@@ -3973,13 +4156,16 @@ export class InputController {
 				name = `paste-${this.#pasteCounter}.md`;
 				filePath = path.join(localRoot, name);
 			} while (await Bun.file(filePath).exists());
+			if (!isCurrent()) return;
 			await Bun.write(filePath, text);
+			if (!isCurrent()) return;
 			this.ctx.composer.insertText(`local://${name} `);
 			this.ctx.showStatus(`Saved ${lineCount} pasted lines to local://${name}`);
 		} catch (error) {
 			logger.warn("failed to save large paste to file", {
 				error: error instanceof Error ? error.message : String(error),
 			});
+			if (!isCurrent()) return;
 			this.ctx.composer.insertTextAttachment(text);
 			this.ctx.showError("Failed to save paste to a file — attached as a text chip instead");
 		}
@@ -4060,15 +4246,16 @@ export class InputController {
 		return copied?.text === text ? copied : undefined;
 	}
 
-	async #protectClipboardParts(rich: RichText): Promise<readonly RichTextPart[]> {
+	async #protectClipboardParts(rich: RichText, isCurrent: () => boolean): Promise<readonly RichTextPart[]> {
 		const parts: RichTextPart[] = [];
 		const session = this.ctx.session;
 		const enabled = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings));
 		for (const part of flattenRichText(rich)) {
+			if (!isCurrent()) return [];
 			if (typeof part === "string" || part.type === "md") {
 				const text = typeof part === "string" ? part : part.data;
 				const spans = enabled ? detectPastedSecrets(text) : [];
-				if (spans.length > 0) parts.push(...(await this.#namePastedSecrets(text, spans)));
+				if (spans.length > 0) parts.push(...(await this.#namePastedSecrets(text, spans, isCurrent)));
 				else parts.push(part);
 			} else if (part.type === "secret" && part.ephemeral) {
 				const active =
@@ -4086,7 +4273,7 @@ export class InputController {
 			} else if (part.type === "secret" && !part.id) {
 				if (part.ref && session.obfuscator?.describePlaceholder(`$$${part.ref}$$`)) parts.push(part);
 			} else if (part.type === "paste") {
-				parts.push({ ...part, content: await this.#protectClipboardParts(part.content) });
+				parts.push({ ...part, content: await this.#protectClipboardParts(part.content, isCurrent) });
 			} else {
 				parts.push(part);
 			}
@@ -4094,11 +4281,14 @@ export class InputController {
 		return session.obfuscator?.obfuscates() ? obfuscateRichText(parts, session.obfuscator) : parts;
 	}
 
-	async #pasteClipboardDocument(rich: RichText, images?: readonly (ImageContent | undefined)[]): Promise<void> {
+	async #pasteClipboardDocument(
+		rich: RichText,
+		isCurrent: () => boolean,
+		images?: readonly (ImageContent | undefined)[],
+	): Promise<void> {
 		await this.#duringProtectedPaste(async () => {
-			const sessionId = this.ctx.session.sessionId;
-			const parts = await this.#protectClipboardParts(rich);
-			if (sessionId === this.ctx.session.sessionId) this.ctx.composer.insertRichText(parts, images ?? []);
+			const parts = await this.#protectClipboardParts(rich, isCurrent);
+			if (isCurrent()) this.ctx.composer.insertRichText(parts, images ?? []);
 		});
 	}
 
@@ -4107,12 +4297,15 @@ export class InputController {
 		{ richText: readonly RichTextPart[]; images?: readonly (ImageContent | undefined)[] } | undefined
 	> {
 		if (!this.#clipboardIsTerminalLocal()) return undefined;
-		return this.#duringProtectedPaste(async () => {
-			const text = (await this.clipboard.readText()).replace(/\r\n?/g, "\n");
-			const cached = this.#clipboardDocument(text);
-			const richText = await this.#protectClipboardParts(cached?.richText ?? text);
-			return { richText, images: cached?.images };
-		});
+		return this.#trackPaste(({ isCurrent }) =>
+			this.#duringProtectedPaste(async () => {
+				if (!isCurrent()) return undefined;
+				const text = (await this.clipboard.readText()).replace(/\r\n?/g, "\n");
+				const cached = this.#clipboardDocument(text);
+				const richText = await this.#protectClipboardParts(cached?.richText ?? text, isCurrent);
+				return isCurrent() ? { richText, images: cached?.images } : undefined;
+			}),
+		);
 	}
 
 	/** Write a safe external projection and retain the same document for terminal-only round trips. */
