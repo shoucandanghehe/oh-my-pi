@@ -196,11 +196,9 @@ describe("UiHelpers.updatePendingMessagesDisplay", () => {
 		ctx.updatePendingMessagesDisplay();
 		using band = await mountBand(queue);
 		const editHeld = band.edit(1)!;
-		ctx.composer.pendingImages.push(draftImage);
-		ctx.composer.pendingImageLinks.push("/draft.png");
-		ctx.composer.setCollapsedText("newer [Image #1]");
+		ctx.composer.setRichText(["newer ", { type: "image", n: 1 }], [draftImage], ["/draft.png"]);
 		editHeld();
-		expect(ctx.composer.expandedText()).toBe("selected [Image #2]\n\nnewer [Image #1]");
+		expect(ctx.composer.expandedText()).toMatch(/selected <IMG id="2"[^>]*\/>\n\nnewer <IMG id="1"[^>]*\/>/);
 		expect(ctx.composer.pendingImages).toEqual([draftImage, image]);
 		expect(ctx.composer.pendingImageLinks).toEqual(["/draft.png", "/held.png"]);
 		expect(band.rows()).toEqual(["keep for later", "Compaction queued · /compact preserve notes", "after compact"]);
@@ -210,8 +208,8 @@ describe("UiHelpers.updatePendingMessagesDisplay", () => {
 		expect(ctx.compactionQueuedMessages.map(m => m.text)).toEqual(["keep for later", "after compact"]);
 		ctx.updatePendingMessagesDisplay();
 		band.edit(1)!();
-		expect(ctx.composer.expandedText()).toBe(
-			"/compact replacement\n\nkeep for later\n\nafter compact\n\nselected [Image #2]\n\nnewer [Image #1]",
+		expect(ctx.composer.expandedText()).toMatch(
+			/^\/compact replacement\n\nkeep for later\n\nafter compact\n\nselected <IMG id="2"[^>]*\/>\n\nnewer <IMG id="1"[^>]*\/>$/,
 		);
 		expect(ctx.yieldCompaction).toBeUndefined();
 		expect(ctx.compactionQueuedMessages).toEqual([]);

@@ -251,20 +251,7 @@ describe("InputController rich paste over the large-paste threshold", () => {
 				"\n",
 				"<br>",
 			);
-		const base64 = (value: string) => Buffer.from(value).toString("base64");
-		const packets: [string, string?][] = [
-			["type=read:status=OK"],
-			[`type=read:status=DATA:mime=${base64(".")}`, base64("text/plain text/html")],
-			["type=read:status=DONE"],
-			["type=read:status=OK"],
-			[`type=read:status=DATA:mime=${base64("text/html")}`, base64(html)],
-			["type=read:status=DONE"],
-		];
-		for (const [metadata, payload] of packets)
-			t.input.dispatch(t.ctx, {
-				type: "osc",
-				raw: `\x1b]5522;${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
-			});
+		enhancedPaste(t, "text/html", html);
 	}
 
 	it("asks once for all of its text and holds an Enter until the saved file and the image are in the draft", async () => {
@@ -394,22 +381,6 @@ describe("InputController rich paste over the large-paste threshold", () => {
 			pasted.push(text);
 			return true;
 		});
-		const b64 = (value: string) => Buffer.from(value).toString("base64");
-		const osc = (...packets: [string, string?][]) => {
-			for (const [metadata, payload] of packets)
-				t.input.dispatch(t.ctx, {
-					type: "osc",
-					raw: `\x1b]5522;${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
-				});
-		};
-		const read = (mime: string, body: string) => {
-			osc(["type=read:status=OK"], [`type=read:status=DATA:mime=${b64(".")}`, b64(mime)], ["type=read:status=DONE"]);
-			osc(
-				["type=read:status=OK"],
-				[`type=read:status=DATA:mime=${b64(mime)}`, b64(body)],
-				["type=read:status=DONE"],
-			);
-		};
 		const named = Promise.withResolvers<void>();
 		Object.assign(t.ctx, {
 			showSecretPastePrompt: async () => {
@@ -421,7 +392,7 @@ describe("InputController rich paste over the large-paste threshold", () => {
 					named.resolve();
 					return true;
 				});
-				read("text/plain", "deploy-key");
+				enhancedPaste(t, "text/plain", "deploy-key", 2);
 				await named.promise;
 				Object.assign(t.ctx, { hookInput: undefined });
 				t.setFocused(null);
@@ -434,27 +405,36 @@ describe("InputController rich paste over the large-paste threshold", () => {
 				"<br>",
 			);
 		const attached = nextCall(vi.spyOn(t.editor, "attachImage"));
-		read("text/html", html);
+		enhancedPaste(t, "text/html", html);
 		await attached;
 		expect(pasted).toEqual(["dialog:deploy-key"]);
 	});
 
 	/** An enhanced (OSC 5522) paste of `mime`, read as `body`. */
-	function enhancedPaste(t: { ctx: InteractiveModeContext; input: InputHarness }, mime: string, body: string): void {
+	function enhancedPaste(
+		t: { ctx: InteractiveModeContext; input: InputHarness },
+		mime: string,
+		body: string,
+		sequence = 1,
+		requested?: Promise<unknown>,
+	): void {
 		const base64 = (value: string) => Buffer.from(value).toString("base64");
-		const packets: [string, string?][] = [
-			["type=read:status=OK"],
-			[`type=read:status=DATA:mime=${base64(".")}`, base64(mime === "text/html" ? "text/plain text/html" : mime)],
-			["type=read:status=DONE"],
-			["type=read:status=OK"],
-			[`type=read:status=DATA:mime=${base64(mime)}`, base64(body)],
-			["type=read:status=DONE"],
-		];
-		for (const [metadata, payload] of packets)
+		const packet = (metadata: string, payload?: string) =>
 			t.input.dispatch(t.ctx, {
 				type: "osc",
-				raw: `\x1b]5522;${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
+				raw: `\x1b]5522;type=read:status=${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
 			});
+		packet("OK");
+		packet(`DATA:mime=${base64(".")}`, base64(mime === "text/html" ? "text/plain text/html" : mime));
+		packet("DONE");
+		const reply = () => {
+			const id = `:id=paste-${sequence}`;
+			packet(`OK${id}`);
+			packet(`DATA${id}:mime=${base64(mime)}`, base64(body));
+			packet(`DONE${id}`);
+		};
+		if (requested) void requested.then(reply);
+		else reply();
 	}
 
 	it("opens a queued large paste's menu before replaying the key typed after it", async () => {
@@ -477,7 +457,7 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		});
 		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
 		// A second paste over the threshold completes while the first checks its image, then Enter in a later read.
-		enhancedPaste(t, "text/plain", lines(60));
+		enhancedPaste(t, "text/plain", lines(60), 2, nextCall(t.fn.shell.host.driver.writeRaw));
 		t.press("enter");
 		await Promise.all([menu.promise, replayed.promise]);
 		expect(order).toEqual(["menu", "key:enter"]);
@@ -510,7 +490,7 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		t.editor.setText("draft ");
 		const submitted = nextCall(onInputCallback);
 		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
-		enhancedPaste(t, "text/plain", " second");
+		enhancedPaste(t, "text/plain", " second", 2, nextCall(t.fn.shell.host.driver.writeRaw));
 		t.editor.submit();
 		await submitted;
 		const [input] = onInputCallback.mock.calls[0]!;
@@ -567,7 +547,7 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
 		// A key held during the image check, then another paste completing behind it, then Send.
 		t.press("x");
-		enhancedPaste(t, "text/plain", " second");
+		enhancedPaste(t, "text/plain", " second", 2, nextCall(t.fn.shell.host.driver.writeRaw));
 		t.editor.submit();
 		// A key typed after Send waits for the submission and starts the next draft.
 		t.press("y");
