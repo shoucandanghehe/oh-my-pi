@@ -18,25 +18,37 @@ export interface Osc5522Packet {
 	payload: string;
 }
 
+/** One notification's captured destination, retained through the asynchronous read. */
+export interface EnhancedPasteDelivery {
+	isCurrent?(): boolean;
+	finish(text?: string): void;
+	pasteImage?(image: ImageContent): void | Promise<void>;
+	pasteHtml?(html: string): void | Promise<void>;
+	pasteNative?(): Promise<boolean>;
+}
+
 interface PasteListingState {
-	phase: "listing";
 	mimes: string[];
+	acceptsHtml: boolean;
 	kittyDotPayload?: true;
 	pw?: string;
 	loc?: string;
+	reservation?: EnhancedPasteDelivery;
 }
 
 interface PasteReadState {
-	phase: "reading";
+	id: string;
+	phase: "reading" | "applying" | "cancelled";
 	kind: PasteReadKind;
 	mimeType: string;
 	chunks: string[];
+	reservation?: EnhancedPasteDelivery;
 }
-
-type PasteState = PasteListingState | PasteReadState;
 
 export interface EnhancedPasteHandlers {
 	write(data: string): void;
+	/** Reserve ordered delivery from the paste notification through the clipboard read. */
+	beginPaste?(): EnhancedPasteDelivery | undefined;
 	pasteText(text: string): void;
 	pasteImage(image: ImageContent): void | Promise<void>;
 	/** Whether the paste lands where styled text goes (the composer): HTML on the clipboard is then read. */
@@ -97,7 +109,11 @@ function choosePasteMime(
 }
 
 export class EnhancedPasteController {
-	#state: PasteState | undefined;
+	#listing: PasteListingState | undefined;
+	#pending: PasteListingState[] = [];
+	#read: PasteReadState | undefined;
+	#nativePaste: PasteListingState | undefined;
+	#nextReadId = 0;
 	#handlers: EnhancedPasteHandlers;
 
 	constructor(handlers: EnhancedPasteHandlers) {
@@ -110,7 +126,29 @@ export class EnhancedPasteController {
 
 	disable(): void {
 		this.#handlers.write("\x1b[?5522l");
-		this.#state = undefined;
+		this.cancel();
+		const read = this.#read;
+		this.#read = undefined;
+		read?.reservation?.finish();
+	}
+
+	/** Cancel pending pastes, draining any outstanding read reply before starting another. */
+	cancel(): void {
+		const listing = this.#listing;
+		this.#listing = undefined;
+		const pending = this.#pending.splice(0);
+		const read = this.#read;
+		const nativePaste = this.#nativePaste;
+		this.#nativePaste = undefined;
+		if (read?.phase === "reading") {
+			read.phase = "cancelled";
+			read.chunks = [];
+			read.reservation?.finish();
+			read.reservation = undefined;
+		}
+		listing?.reservation?.finish();
+		for (const paste of pending) paste.reservation?.finish();
+		nativePaste?.reservation?.finish();
 	}
 
 	handleInput(data: string): boolean {
@@ -121,133 +159,170 @@ export class EnhancedPasteController {
 	}
 
 	async #handlePacket(packet: Osc5522Packet): Promise<void> {
-		const type = packet.metadata.get("type");
-		if (type !== "read") return;
-
+		if (packet.metadata.get("type") !== "read") return;
 		const status = packet.metadata.get("status");
+		const id = packet.metadata.get("id");
+		if (id !== undefined) {
+			const read = this.#read;
+			if (!read || read.id !== id || read.phase === "applying") return;
+			if (status === "DATA") {
+				const mime = packet.metadata.get("mime");
+				if (read.phase === "reading" && mime && decodeBase64Utf8(mime) === read.mimeType && packet.payload) {
+					read.chunks.push(packet.payload);
+				}
+			} else if (status === "DONE") {
+				await this.#finishRead(read);
+			} else if (status && status !== "OK") {
+				this.#handlers.showStatus(`Enhanced paste failed: ${status}`);
+				this.#endRead(read);
+			}
+			return;
+		}
+
+		// Unsolicited paste notifications have no id; explicit read replies echo their request's id.
 		if (status === "OK") {
-			this.#handleOk(packet);
+			const loc = packet.metadata.get("loc");
+			this.#listing?.reservation?.finish();
+			const reservation = this.#handlers.beginPaste?.();
+			this.#listing = {
+				mimes: [],
+				acceptsHtml: this.#handlers.acceptsHtml(),
+				pw: packet.metadata.get("pw"),
+				loc: loc === "primary" ? loc : undefined,
+				reservation,
+			};
 			return;
 		}
+		const listing = this.#listing;
+		if (!listing) return;
 		if (status === "DATA") {
-			this.#handleData(packet);
-			return;
-		}
-		if (status === "DONE") {
-			await this.#handleDone();
-			return;
-		}
-		if (status) {
-			this.#state = undefined;
+			this.#appendMime(listing, packet);
+		} else if (status === "DONE") {
+			this.#listing = undefined;
+			this.#pending.push(listing);
+			await this.#startRead();
+		} else if (status) {
+			this.#listing = undefined;
 			this.#handlers.showStatus(`Enhanced paste failed: ${status}`);
+			listing.reservation?.finish();
 		}
 	}
 
-	#handleOk(packet: Osc5522Packet): void {
-		if (this.#state?.phase === "reading") return;
-		const loc = packet.metadata.get("loc");
-		this.#state = {
-			phase: "listing",
-			mimes: [],
-			pw: packet.metadata.get("pw"),
-			loc: loc === "primary" ? loc : undefined,
-		};
-	}
-
-	#handleData(packet: Osc5522Packet): void {
-		const state = this.#state;
-		if (!state) return;
+	#appendMime(listing: PasteListingState, packet: Osc5522Packet): void {
 		const encodedMime = packet.metadata.get("mime");
 		if (!encodedMime) return;
 		const mimeType = decodeBase64Utf8(encodedMime);
 		if (!mimeType) return;
+		// Kitty lists MIME types in a "." payload; older terminals send one empty DATA packet per MIME.
+		if (mimeType === MIME_LISTING_TARGET) {
+			if (!packet.payload) return;
+			const mimes = decodeBase64Utf8(packet.payload);
+			if (!mimes) return;
+			listing.kittyDotPayload = true;
+			for (const candidate of mimes.split(/\s+/)) {
+				if (candidate && candidate !== MIME_LISTING_TARGET) listing.mimes.push(candidate);
+			}
+			return;
+		}
+		listing.mimes.push(mimeType);
+	}
 
-		if (state.phase === "listing") {
-			// Kitty (as of writing) implements the "list available MIME types"
-			// response shape by sending a single DATA packet with `mime="."` and
-			// the available types packed into the payload as a whitespace-
-			// separated list (see `fulfill_read_request` in
-			// kovidgoyal/kitty:kitty/clipboard.py). The 5522-mode ancillary
-			// spec instead encodes each type as its own DATA packet with an
-			// empty payload. Support both — fall through to the per-packet
-			// form when the dot sentinel has no payload, or when the packet
-			// already names a concrete MIME type.
-			if (mimeType === MIME_LISTING_TARGET) {
-				if (!packet.payload) return;
-				const listing = decodeBase64Utf8(packet.payload);
-				if (!listing) return;
-				state.kittyDotPayload = true;
-				for (const candidate of listing.split(/\s+/)) {
-					if (candidate && candidate !== MIME_LISTING_TARGET) state.mimes.push(candidate);
-				}
+	async #finishRead(read: PasteReadState): Promise<void> {
+		if (read.phase === "cancelled") {
+			this.#endRead(read);
+			return;
+		}
+		read.phase = "applying";
+		try {
+			if (read.reservation?.isCurrent?.() === false) return;
+			const bytes = Buffer.concat(read.chunks.map(chunk => Buffer.from(chunk, "base64")));
+			if (bytes.byteLength === 0) {
+				this.#handlers.showStatus("Clipboard paste was empty");
 				return;
 			}
-			state.mimes.push(mimeType);
-			return;
-		}
-
-		if (state.mimeType === mimeType && packet.payload) {
-			state.chunks.push(packet.payload);
+			if (read.kind === "text") {
+				const reservation = read.reservation;
+				read.reservation = undefined;
+				if (reservation) reservation.finish(bytes.toString("utf8"));
+				else this.#handlers.pasteText(bytes.toString("utf8"));
+			} else if (read.kind === "html") {
+				const html = bytes.toString("utf8");
+				if (read.reservation?.pasteHtml) await read.reservation.pasteHtml(html);
+				else await this.#handlers.pasteHtml(html);
+			} else {
+				const image: ImageContent = {
+					type: "image",
+					data: bytes.toString("base64"),
+					mimeType: read.mimeType,
+				};
+				if (read.reservation?.pasteImage) await read.reservation.pasteImage(image);
+				else await this.#handlers.pasteImage(image);
+			}
+		} finally {
+			this.#endRead(read);
 		}
 	}
 
-	async #handleDone(): Promise<void> {
-		const state = this.#state;
-		if (!state) return;
-		if (state.phase === "listing") {
-			this.#finishListing(state);
-			return;
-		}
-		this.#state = undefined;
-		const bytes = Buffer.concat(state.chunks.map(chunk => Buffer.from(chunk, "base64")));
-		if (bytes.byteLength === 0) {
-			this.#handlers.showStatus("Clipboard paste was empty");
-			return;
-		}
-		if (state.kind === "text") {
-			this.#handlers.pasteText(bytes.toString("utf8"));
-			return;
-		}
-		if (state.kind === "html") {
-			await this.#handlers.pasteHtml(bytes.toString("utf8"));
-			return;
-		}
-		await this.#handlers.pasteImage({
-			type: "image",
-			data: bytes.toString("base64"),
-			mimeType: state.mimeType,
-		});
+	#endRead(read: PasteReadState): void {
+		if (this.#read !== read) return;
+		this.#read = undefined;
+		read.reservation?.finish();
+		void this.#startRead();
 	}
 
-	#finishListing(state: PasteListingState): void {
-		const selected = choosePasteMime(state.mimes, this.#handlers.acceptsHtml());
-		if (!selected) {
-			this.#state = undefined;
-			// Native readers use the regular clipboard, not the terminal's primary selection.
-			if (state.loc === "primary" || !this.#handlers.pasteNative()) {
-				this.#handlers.showStatus("Clipboard paste has no supported text or image data");
+	async #startRead(): Promise<void> {
+		if (this.#read || this.#nativePaste) return;
+		let listing: PasteListingState | undefined;
+		while ((listing = this.#pending.shift())) {
+			const reservation = listing.reservation;
+			if (reservation?.isCurrent?.() === false) {
+				reservation.finish();
+				continue;
+			}
+			const selected = choosePasteMime(listing.mimes, listing.acceptsHtml);
+			if (!selected) {
+				// Native readers use the regular clipboard, not the terminal's primary selection.
+				if (listing.loc !== "primary" && reservation?.pasteNative) {
+					this.#nativePaste = listing;
+					try {
+						if (!(await reservation.pasteNative())) {
+							this.#handlers.showStatus("Clipboard paste has no supported text or image data");
+						}
+					} finally {
+						if (this.#nativePaste === listing) {
+							this.#nativePaste = undefined;
+							reservation.finish();
+							void this.#startRead();
+						}
+					}
+					return;
+				}
+				if (listing.loc === "primary" || !this.#handlers.pasteNative()) {
+					this.#handlers.showStatus("Clipboard paste has no supported text or image data");
+				}
+				listing.reservation?.finish();
+				continue;
+			}
+			const id = `paste-${++this.#nextReadId}`;
+			this.#read = {
+				id,
+				phase: "reading",
+				kind: selected.kind,
+				mimeType: selected.mimeType,
+				chunks: [],
+				reservation: listing.reservation,
+			};
+			const encodedMime = Buffer.from(selected.mimeType, "utf8").toString("base64");
+			const metadata = ["type=read", `id=${id}`];
+			if (listing.loc) metadata.push(`loc=${listing.loc}`);
+			if (listing.pw) metadata.push(`pw=${listing.pw}`, `name=${PASTE_EVENT_NAME_BASE64}`);
+			if (listing.kittyDotPayload) {
+				this.#handlers.write(`${OSC5522_PREFIX}${metadata.join(":")};${encodedMime}${OSC_TERMINATOR_BEL}`);
+			} else {
+				metadata.push(`mime=${encodedMime}`);
+				this.#handlers.write(`${OSC5522_PREFIX}${metadata.join(":")}${OSC_TERMINATOR_BEL}`);
 			}
 			return;
 		}
-
-		this.#state = {
-			phase: "reading",
-			kind: selected.kind,
-			mimeType: selected.mimeType,
-			chunks: [],
-		};
-
-		const encodedMime = Buffer.from(selected.mimeType, "utf8").toString("base64");
-		const metadata = ["type=read"];
-		if (state.loc) metadata.push(`loc=${state.loc}`);
-		if (state.pw) {
-			metadata.push(`pw=${state.pw}`, `name=${PASTE_EVENT_NAME_BASE64}`);
-		}
-		if (state.kittyDotPayload) {
-			this.#handlers.write(`${OSC5522_PREFIX}${metadata.join(":")};${encodedMime}${OSC_TERMINATOR_BEL}`);
-			return;
-		}
-		metadata.push(`mime=${encodedMime}`);
-		this.#handlers.write(`${OSC5522_PREFIX}${metadata.join(":")}${OSC_TERMINATOR_BEL}`);
 	}
 }
