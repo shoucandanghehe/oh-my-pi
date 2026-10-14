@@ -71,8 +71,8 @@ export interface NativeBackendOptions {
 	readonly role?: string;
 	/** Keys nothing on the focus path consumed (global shortcuts). Return true when handled. */
 	readonly onKey?: (key: KeyEvent) => boolean;
-	/** Sees every decoded input event before routing; true consumes it. */
-	readonly intercept?: (event: InputEvent) => boolean;
+	/** Sees decoded input before routing. Replay returns to this backend, including interception. */
+	readonly intercept?: (event: InputEvent, replay: () => void) => boolean;
 	/** Delay before a requested frame, ms. Default 0. */
 	readonly frameInterval?: number;
 	/** Timers; defaults to the connection's clock. */
@@ -237,8 +237,11 @@ export class NativeBackend {
 		this.#unsubscribe.push(
 			connection.onEvent(event => this.#onEvent(event)),
 			connection.driver.onInput(event => {
-				if (this.#options.active?.() === false) return;
-				if (!this.#options.intercept?.(event)) this.#onInput(event);
+				const replay = () => {
+					if (!this.#running || this.#options.active?.() === false) return;
+					if (!this.#options.intercept?.(event, replay)) this.#onInput(event);
+				};
+				replay();
 			}),
 		);
 		this.#open(adopt);

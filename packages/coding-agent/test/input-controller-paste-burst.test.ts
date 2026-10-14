@@ -238,8 +238,8 @@ describe("an image the terminal pastes (OSC 5522)", () => {
 		expect(submitted).toEqual([]);
 		const attached = ctx.composer.whenAttached();
 
-		osc(`status=DATA:mime=${png}`, PNG_1X1.toString("base64"));
-		osc("status=DONE");
+		osc(`status=DATA:id=paste-1:mime=${png}`, PNG_1X1.toString("base64"));
+		osc("status=DONE:id=paste-1");
 		await attached;
 		expect(submitted).toHaveLength(1);
 		expect(submitted[0]).toMatch(/^<IMG id="1" size="\d+x\d+"[^>]*\/> hi$/);

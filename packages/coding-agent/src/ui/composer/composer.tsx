@@ -307,6 +307,8 @@ export interface ComposerOptions {
 	readonly dictating?: Accessor<boolean>;
 	/** Ready to accept an atomic `send` (Tern). */
 	readonly sendable?: boolean;
+	/** Keep submission behind an unfinished paste on the addressed draft. */
+	readonly deferSubmit?: (replay: () => void) => boolean;
 	readonly autocomplete?: AutocompleteProvider;
 	/** Popup rows (default 10). */
 	readonly autocompleteMaxVisible?: number;
@@ -527,9 +529,11 @@ export class Composer {
 	#replacing: ReplacementPicker | undefined;
 	readonly #decorators = signal<readonly ComposerDecorator[]>([]);
 	#submitTransform: SubmitTransform | undefined;
+	#deferSubmit: ComposerOptions["deferSubmit"];
 
 	constructor(options: ComposerOptions = {}) {
 		this.#options = options;
+		this.#deferSubmit = options.deferSubmit;
 		const text = options.text ?? "";
 		this.#document = signal(new AtomDocument(text));
 		this.#text = computed(() => this.#document().text);
@@ -2471,8 +2475,14 @@ export class Composer {
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
 		if (this.#disableSubmit()) return;
+		if (this.#deferSubmit?.(() => this.submit())) return;
+		this.#submitWhenAttached();
+	}
+
+	#submitWhenAttached(): void {
+		if (this.#disableSubmit()) return;
 		// Sent with its attachments: one still loading holds the submission until it is in.
-		if (this.afterAttachments(() => this.submit())) return;
+		if (this.afterAttachments(() => this.#submitWhenAttached())) return;
 		const raw = this.#text();
 		if (raw.trim() === "" && !this.onSubmit) return;
 		this.#atomizeTyped(true);
@@ -2514,6 +2524,7 @@ export class Composer {
 	/** A Tern `send`: `text` goes through the submission path; the draft stays for local recall. */
 	#send(text: string): void {
 		if (!this.#nativeSendable() || text.trim() === "") return;
+		if (this.#deferSubmit?.(() => this.#send(text))) return;
 		if (text !== this.#text()) {
 			this.clearDraft();
 			this.setText(text);
@@ -2648,6 +2659,10 @@ export class Composer {
 	/** Rewrite (or cancel) what a submission sends. */
 	setSubmitTransform(transform: SubmitTransform | undefined): void {
 		this.#submitTransform = transform;
+	}
+
+	setSubmitDeferral(defer: ComposerOptions["deferSubmit"]): void {
+		this.#deferSubmit = defer;
 	}
 
 	// ─── View ───────────────────────────────────────────────────────────────

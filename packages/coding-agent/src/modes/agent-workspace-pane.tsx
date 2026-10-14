@@ -39,10 +39,11 @@ import {
 	readClipboardContent,
 	readTextFromClipboard,
 } from "../utils/clipboard";
-import { EnhancedPasteController } from "../utils/enhanced-paste";
+import { EnhancedPasteController, type EnhancedPasteDelivery } from "../utils/enhanced-paste";
 import { getEditorCommand, openInEditor } from "../utils/external-editor";
 import { htmlToPaste } from "../utils/html-paste";
 import { ensureSupportedImageInput } from "../utils/image-input";
+import { tagImageAttachmentSource } from "../utils/image-source";
 import { agentTranscriptSource } from "./agent-hub-runtime";
 import { firstOfKind } from "./controllers/selector-views";
 import { SessionStatusLine } from "./interactive/status-line";
@@ -50,6 +51,8 @@ import { cfgAutocompleteMaxVisible, cfgTuiVimMode, cfgTuiVimStartMode, cfgTuiVim
 import type { NativeWorkspaceSurface } from "./native-workspace/workspace";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 import { compactImageMarkers, shiftImageMarkers } from "./view-model/prompt/composer-attachments";
+import { extractImagePastePathsFromText } from "./view-model/prompt/custom-editor";
+import { PanePaste, pastePaneImagePaths } from "./view-model/prompt/pane-paste";
 import {
 	formatQueueShorthand,
 	mergeQueueEntries,
@@ -72,6 +75,14 @@ interface Draft {
 	images?: ImageContent[];
 	links?: (string | undefined)[];
 	cursor?: number;
+}
+
+interface AgentPanePasteTarget {
+	readonly cwd: string;
+	isCurrent(): boolean;
+	pasteText(text: string): void;
+	attach(image: ImageContent, sourcePath?: string): Promise<void>;
+	showError(error: unknown): void;
 }
 
 /** A draft outlives its renderer; asynchronous failures still go back to this agent's draft. */
@@ -622,8 +633,9 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			return true;
 		}
 		if (keybindings.matches(key, "app.clipboard.pasteImage")) {
-			return pasteNative();
+			return pasteNative("smart");
 		}
+		if (keybindings.matches(key, "app.clipboard.pasteTextRaw")) return pasteNative("raw");
 		if (overlays.open()) return false;
 		if (
 			options.showHub &&
@@ -684,7 +696,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 				void editInTerminal(() => openInEditor(command, original, { extension: ".omp.md" })).then(
 					text => {
 						if (!disposed && text !== null && composer.expandedText() === original)
-							composer.setCollapsedText(text);
+							composer.setText(text);
 					},
 					error => notice(`Failed to open external editor: ${String(error)}`),
 				);
@@ -724,12 +736,23 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		return false;
 	};
 
+	const pasteOrder = new PanePaste();
 	let paste: EnhancedPasteController | undefined;
 	const surface = createSurface(() => {
-		composer = new Composer({ sendable: false, placeholder: `Message ${agentId}` });
+		composer = new Composer({
+			sendable: false,
+			placeholder: `Message ${agentId}`,
+			deferSubmit: replay => pasteOrder.hold(replay),
+		});
 		composer.setNativePlaceholder(`Message ${agentId}`);
 		composer.onSubmit = text => submit(text, submitMode);
 		composer.addKeyHandler(onKey);
+		composer.addPasteHandler(({ text }) => {
+			if (!text) return pasteNative("image");
+			if (remote || !current()) return false;
+			const paths = extractImagePastePathsFromText(text, { allowRelativeFile: true });
+			return !!paths && startPaste(target => pastePaneImagePaths(paths, target.cwd, target));
+		});
 		if (sendable) draft.attach(composer);
 		composer.addEditListener(() => {
 			interacted = true;
@@ -841,52 +864,104 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 	else surface.focus(surface.dock()[0] ?? null);
 
 	const takesPaste = () => sendable && !disposed && surface.focused() === composer.field;
-	async function pasteImage(image: ImageContent): Promise<void> {
-		const target = current();
-		if (!takesPaste() || remote) return;
-		try {
-			const normalized = await ensureSupportedImageInput(image);
-			if (!normalized) throw new Error(`Unsupported pasted image format: ${image.mimeType}`);
-			const link = target ? (await materializeImageChipLinks([normalized], target.sessionManager))[0] : undefined;
-			if (!takesPaste() || current() !== target) return;
-			const n = composer.pendingImages.length + 1;
-			composer.insertAtom(composer.chipLabel("image", n), `[Image #${n}]`, {
-				kind: "image",
-				image: normalized,
-				link,
-			});
-		} catch (error) {
-			notice(String(error));
-		}
+	function capturePasteTarget(isPending: () => boolean): AgentPanePasteTarget {
+		const session = current();
+		const isCurrent = () => isPending() && !disposed && !!ref() && current() === session;
+		return {
+			cwd: session?.sessionManager.getCwd() ?? process.cwd(),
+			isCurrent,
+			pasteText(text: string) {
+				if (isCurrent()) composer.insertText(text);
+			},
+			async attach(image: ImageContent, sourcePath?: string) {
+				if (remote || !isCurrent()) return;
+				const normalized = await ensureSupportedImageInput(image);
+				if (!isCurrent()) return;
+				if (!normalized) throw new Error(`Unsupported pasted image format: ${image.mimeType}`);
+				const attachment = sourcePath ? tagImageAttachmentSource(normalized, sourcePath, "image") : normalized;
+				const link = session
+					? (await materializeImageChipLinks([attachment], session.sessionManager))[0]
+					: undefined;
+				if (!isCurrent()) return;
+				const n = composer.pendingImages.length + 1;
+				composer.insertAtom(composer.chipLabel("image", n), `[Image #${n}]`, {
+					kind: "image",
+					image: attachment,
+					link,
+				});
+			},
+			showError(error: unknown) {
+				if (isCurrent()) notice(`Paste failed: ${String(error)}`);
+			},
+		};
 	}
-	function pasteNative(): boolean {
-		if (!takesPaste() || !isClipboardTerminalLocal()) return false;
-		void readClipboardContent()
-			.then(({ image, text }) => {
-				if (image && !remote)
-					return pasteImage({ type: "image", data: image.data.toBase64(), mimeType: image.mimeType });
-				if (text && takesPaste()) composer.insertText(text);
-			})
-			.catch(error => notice(String(error)));
+	function pasteText(text: string, target: AgentPanePasteTarget): void | Promise<boolean> {
+		const paths =
+			remote || !current() ? undefined : extractImagePastePathsFromText(text, { allowRelativeFile: true });
+		if (paths) return pastePaneImagePaths(paths, target.cwd, target);
+		target.pasteText(text);
+	}
+	async function readClipboard(mode: "image" | "smart" | "raw", target: AgentPanePasteTarget): Promise<void> {
+		if (mode === "raw") {
+			const text = await readTextFromClipboard();
+			if (text) target.pasteText(text);
+			return;
+		}
+		const { fileUrls, image, text } = await readClipboardContent();
+		if (!remote && fileUrls.length && (await pastePaneImagePaths(fileUrls, target.cwd, target, "finder"))) return;
+		if (image && !remote)
+			await target.attach({ type: "image", data: image.data.toBase64(), mimeType: image.mimeType });
+		else if (mode === "smart" && text) await pasteText(text, target);
+	}
+	function startPaste(work: (target: AgentPanePasteTarget) => Promise<unknown>): boolean {
+		if (!takesPaste()) return false;
+		const { ready, isPending, finish } = pasteOrder.begin();
+		const target = capturePasteTarget(isPending);
+		void (async () => {
+			if (ready) await ready;
+			if (target.isCurrent()) await work(target);
+		})()
+			.catch(target.showError)
+			.finally(finish);
 		return true;
+	}
+	function pasteNative(mode: "image" | "smart" | "raw"): boolean {
+		return isClipboardTerminalLocal() && startPaste(target => readClipboard(mode, target));
 	}
 	if (sendable && options.writeRaw) {
 		paste = new EnhancedPasteController({
 			write: options.writeRaw,
-			pasteText: text => {
-				if (takesPaste()) composer.insertText(text);
-			},
-			pasteImage,
-			acceptsHtml: takesPaste,
-			async pasteHtml(html) {
-				for (const part of htmlToPaste(html) ?? []) {
-					if (!takesPaste()) break;
-					if (typeof part === "string") composer.insertText(part);
-					else await pasteImage(part);
-				}
+			beginPaste(): EnhancedPasteDelivery | undefined {
+				if (!takesPaste()) return undefined;
+				interacted = true;
+				const reservation = pasteOrder.begin();
+				const target = capturePasteTarget(reservation.isPending);
+				return {
+					...reservation,
+					acceptsHtml: true,
+					isCurrent: target.isCurrent,
+					async pasteText(text) {
+						await pasteText(text, target);
+					},
+					async pasteImage(pending) {
+						const image = await pending;
+						if (image) await target.attach(image);
+					},
+					async pasteHtml(html) {
+						for (const part of htmlToPaste(html) ?? []) {
+							if (!target.isCurrent()) break;
+							if (typeof part === "string") target.pasteText(part);
+							else await target.attach(part);
+						}
+					},
+					async pasteNative() {
+						if (!isClipboardTerminalLocal()) return false;
+						await readClipboard("smart", target);
+						return true;
+					},
+				};
 			},
 			showStatus: notice,
-			pasteNative,
 		});
 		queueMicrotask(() => {
 			if (!disposed) paste?.enable();
@@ -895,21 +970,28 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 	return {
 		surface,
 		onKey,
-		onPasteRequest: pasteNative,
-		intercept(event) {
-			if (
-				event.type === "key" ||
-				event.type === "paste" ||
-				(event.type === "mouse" && event.mouse.action !== "move")
-			) {
+		onPasteRequest: () => pasteNative("smart"),
+		intercept(event, replay) {
+			if (event.type === "osc") return paste?.handleInput(event.raw) ?? false;
+			if (event.type === "key" || event.type === "paste") {
 				interacted = true;
+				if (
+					event.type === "key" &&
+					event.key.kind !== "release" &&
+					(event.key.id === "escape" || event.key.id === "ctrl+c" || matchesAppInterrupt(event.key))
+				) {
+					pasteOrder.reset();
+					paste?.cancel();
+				} else if (takesPaste() && pasteOrder.hold(replay)) return true;
 			}
-			return event.type === "osc" && (paste?.handleInput(event.raw) ?? false);
+			if (event.type === "mouse" && event.mouse.action !== "move") interacted = true;
+			return false;
 		},
 		protectedFromAutoClose: () =>
 			interacted || overlays.open() || Boolean(composer.text() || composer.pendingImages.length),
 		dispose() {
 			disposed = true;
+			pasteOrder.reset();
 			paste?.disable();
 			overlays.closeAll();
 			if (sendable) draft.detach(composer);

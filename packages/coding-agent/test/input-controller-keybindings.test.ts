@@ -73,8 +73,8 @@ function osc(t: Target, ...packets: [string, string?][]): void {
 			raw: `\x1b]5522;${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
 		});
 }
-const DATA = (mime: string, payload?: string): [string, string?] => [
-	`type=read:status=DATA:mime=${base64(mime)}`,
+const DATA = (mime: string, payload?: string, replyId = ""): [string, string?] => [
+	`type=read:status=DATA${replyId}:mime=${base64(mime)}`,
 	payload,
 ];
 
@@ -82,7 +82,8 @@ const DATA = (mime: string, payload?: string): [string, string?] => [
 function enhancedPaste(t: Target, mimes: string[], body: string): void {
 	const last = mimes[mimes.length - 1]!;
 	osc(t, ["type=read:status=OK:pw=secret"], ...mimes.map(mime => DATA(mime)), ["type=read:status=DONE"]);
-	osc(t, ["type=read:status=OK"], DATA(last, body), ["type=read:status=DONE"]);
+	const id = ":id=paste-1";
+	osc(t, [`type=read:status=OK${id}`], DATA(last, body, id), [`type=read:status=DONE${id}`]);
 }
 const enhancedImagePaste = (t: Target) => enhancedPaste(t, ["text/plain", "image/png"], TINY_PNG);
 const enhancedTextPaste = (t: Target, text: string) => enhancedPaste(t, ["text/plain"], base64(text));
@@ -257,20 +258,6 @@ describe("InputController keybinding setup", () => {
 		enhancedTextPaste(t, "sk-test-key");
 		await pasted;
 		expect(t.fn.shell.paste).toHaveBeenCalledWith("sk-test-key");
-		expect(t.editor.text()).toBe("");
-	});
-
-	it("attaches an image path an enhanced text paste delivers to the composer", async () => {
-		const t = createContext();
-		deliverPastesToComposer(t);
-		const pasted = nextCall(t.fn.shell.paste);
-		const controller = new InputController(t.ctx);
-		const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
-		controller.setupKeyHandlers();
-
-		enhancedTextPaste(t, "/tmp/Screenshot\\ 2026-10-19\\ at\\ 14.25.32.png");
-		await pasted;
-		expect(attach).toHaveBeenCalledWith("/tmp/Screenshot 2026-10-19 at 14.25.32.png");
 		expect(t.editor.text()).toBe("");
 	});
 
@@ -627,6 +614,21 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		return file;
 	}
 
+	it("attaches an image path an enhanced text paste delivers to the composer", async () => {
+		await using temp = await TempDir.create("@omp-enhanced-path-");
+		const path = temp.join("Screenshot 2026-10-19.png");
+		await Bun.write(path, PNG_BYTES);
+		const t = createContext();
+		const chip = nextCall(vi.spyOn(t.editor, "beginAttachment"));
+		new InputController(t.ctx).setupKeyHandlers();
+
+		enhancedTextPaste(t, path.replaceAll(" ", "\\ "));
+		await chip;
+		const attached = Promise.withResolvers<void>();
+		expect(t.editor.afterAttachments(attached.resolve)).toBe(true);
+		await attached.promise;
+		expect(t.editor.pendingImages.map(image => imageAttachmentSource(image)?.path)).toEqual([path]);
+	});
 	it("attaches clipboard images, pasted paths and enhanced pastes to the prompt", async () => {
 		const clip = createPrompt({ acceptImages: true });
 		expect(await new InputController(clip.ctx, PNG_CLIPBOARD).handleImagePaste()).toBe(true);
@@ -774,12 +776,17 @@ describe("InputController image paste into an image-accepting prompt", () => {
 
 			osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
 			expect(
-				t.fn.shell.host.driver.writeRaw.mock.calls.some(([data]) => data.includes(`type=read;${base64(mime)}`)),
+				t.fn.shell.host.driver.writeRaw.mock.calls.some(([data]) =>
+					data.includes(`type=read:id=paste-1;${base64(mime)}`),
+				),
 				`requests ${mime}`,
 			).toBe(true);
 
 			const attached = owns ? nextCall(t.attachImage) : undefined;
-			osc(t, ["type=read:status=OK"], DATA(mime, base64(owns ? html : "see")), ["type=read:status=DONE"]);
+			const id = ":id=paste-1";
+			osc(t, [`type=read:status=OK${id}`], DATA(mime, base64(owns ? html : "see"), id), [
+				`type=read:status=DONE${id}`,
+			]);
 			await attached;
 			if (owns) expect(t.editor.richText()).toContainEqual(expect.objectContaining({ type: "image", n: 1 }));
 			else expect(t.fn.shell.paste).toHaveBeenCalledWith("see");
