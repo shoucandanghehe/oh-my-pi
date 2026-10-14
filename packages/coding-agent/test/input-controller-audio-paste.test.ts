@@ -34,10 +34,14 @@ function createHarness(dir: TempDir) {
 	const showStatus = vi.fn();
 	const ctx = {
 		composer,
+		session: currentSession,
+		viewSession: currentSession,
+		showWarning: vi.fn(),
 		shell: { focused: () => composer.field },
 		sessionManager: {
 			getCwd: () => dir.path(),
 			getSessionId: () => currentSession.id,
+			getLeafId: () => null,
 			getArtifactsDir: () => currentSession.artifactsDir,
 		},
 		showStatus,

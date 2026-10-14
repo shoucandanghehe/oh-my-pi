@@ -46,7 +46,7 @@ export interface NativeSurfacesOptions {
 	/** Keys nothing on the focus path consumed (global shortcuts). Return true when handled. */
 	readonly onKey?: (key: KeyEvent) => boolean;
 	/** Sees every decoded input event before routing; true consumes it. */
-	readonly intercept?: (event: InputEvent) => boolean;
+	readonly intercept?: NativeBackendOptions["intercept"];
 	/** Sees every frame after it is sent. */
 	readonly onFrame?: (frame: TspFrame) => void;
 	/** Every surface sends no frame until {@link NativeSurfaces.release} ({@link NativeBackendOptions.held}). */

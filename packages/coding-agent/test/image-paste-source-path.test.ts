@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,14 +11,14 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { formatSessionHistoryMarkdown } from "@oh-my-pi/pi-coding-agent/session/session-history-format";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { setAgentDir } from "@oh-my-pi/pi-utils";
-import { Composer } from "../src/ui/composer/composer";
+import type { Composer } from "../src/ui/composer/composer";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 const TINY_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -29,14 +29,8 @@ const QUESTION = "What is in [Image #1]?";
 const png = () => Buffer.from(TINY_PNG, "base64");
 
 function createPasteContext(sessionManager: SessionManager) {
-	const editor = new Composer();
-	const ctx = {
-		composer: editor,
-		shell: { focused: () => editor.field },
-		showStatus: vi.fn(),
-		sessionManager,
-	} as unknown as InteractiveModeContext;
-	return { ctx, editor };
+	const ctx = createInteractiveModeContext({ sessionManager });
+	return { ctx, editor: ctx.composer };
 }
 
 /** All text blocks the model would see for the session's non-assistant messages. */

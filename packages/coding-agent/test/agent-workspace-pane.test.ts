@@ -773,9 +773,7 @@ test("ANSI background panes gray while closing, and focusing one restores its li
 			status("unattended", true);
 			status("replacement", true);
 		});
-		expect(Bun.stripANSI((active.fullscreen ?? active.viewport).join("\n"))).not.toContain(
-			"transcript for replacement",
-		);
+		expect(Bun.stripANSI(active.viewport.join("\n"))).not.toContain("transcript for replacement");
 		const original = transcriptRow(active);
 		expect(Bun.stripANSI(original)).toContain("transcript for used");
 		const fading = await nextFrame(() => {
@@ -803,7 +801,7 @@ test("ANSI background panes gray while closing, and focusing one restores its li
 			memory.resize(225, 12);
 			policy.refill();
 		});
-		expect(Bun.stripANSI((expanded.fullscreen ?? expanded.viewport).join("\n"))).toContain("transcript for growth");
+		expect(Bun.stripANSI(expanded.viewport.join("\n"))).toContain("transcript for growth");
 	} finally {
 		policy.reset();
 		await host.stop();
@@ -856,7 +854,7 @@ test.each([
 		const visible = await nextFrame(() => {
 			for (const id of ids) status(id, "running");
 		});
-		const rows = (visible.fullscreen ?? visible.viewport).map(row => Bun.stripANSI(row));
+		const rows = visible.viewport.map(row => Bun.stripANSI(row));
 		for (const id of ids) expect(rows.join("\n")).toContain(`body for ${id}`);
 		await nextFrame(() => {
 			const drag = (x: number, y: number, toX: number, toY: number) =>
