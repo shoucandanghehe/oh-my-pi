@@ -362,6 +362,8 @@ export interface ComposerOptions {
 	readonly held?: Accessor<boolean>;
 	/** Ready to accept an atomic `send` (Tern). */
 	readonly sendable?: boolean;
+	/** Keep submission behind an unfinished paste on the addressed draft. */
+	readonly deferSubmit?: (replay: () => void) => boolean;
 	readonly autocomplete?: AutocompleteProvider;
 	/** Popup rows (default 10). */
 	readonly autocompleteMaxVisible?: number;
@@ -428,11 +430,13 @@ const SHELL_ICONS: Record<"bash" | "python" | "btw", string> = {
 	btw: "question",
 };
 
-/** A draft's structure and the image slots it refers to. */
+/** A draft's structure and the attachment slots it refers to. */
 interface DraftState {
 	readonly document: AtomDocument;
 	readonly images: readonly DraftImage[];
 	readonly links: readonly (string | undefined)[];
+	readonly audios: readonly AudioContent[];
+	readonly audioLinks: readonly (string | undefined)[];
 }
 
 interface HistoryEntry {
@@ -596,9 +600,12 @@ export class Composer {
 	#replacing: ReplacementPicker | undefined;
 	readonly #decorators = signal<readonly ComposerDecorator[]>([]);
 	#submitTransform: SubmitTransform | undefined;
+	#deferSubmit: ComposerOptions["deferSubmit"];
+	#guardDeferredSubmit?: (run: () => void) => () => void;
 
 	constructor(options: ComposerOptions = {}) {
 		this.#options = options;
+		this.#deferSubmit = options.deferSubmit;
 		const text = options.text ?? "";
 		this.#document = signal(new AtomDocument(text));
 		this.#text = computed(() => this.#document().text);
@@ -675,20 +682,23 @@ export class Composer {
 		this.setRichText(text);
 	}
 
-	/** Replace the draft. Supplying image slots starts a new draft rather than editing this one. */
+	/** Replace the draft. Supplying attachment slots starts a new draft rather than editing this one. */
 	setRichText(
 		rich: RichText,
 		images?: readonly (DraftImage | undefined)[],
 		links?: readonly (string | undefined)[],
+		audios?: readonly (AudioContent | undefined)[],
+		audioLinks?: readonly (string | undefined)[],
 	): void {
 		this.#recalledState = false;
 		this.#vimBrowse = null;
 		this.#vimEdits.clear();
 		batch(() => {
-			if (images) this.#resetDraft();
-			const content = images ? this.#appendImageSlots(rich, images, links) : rich;
-			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages);
-			this.#commitEdit(document, document.text.length, images ? "history" : "edit");
+			if (images || audios) this.#resetDraft();
+			const withImages = images ? this.#appendImageSlots(rich, images, links) : rich;
+			const content = audios ? this.#appendAudioSlots(withImages, audios, audioLinks) : withImages;
+			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages, this.pendingAudios);
+			this.#commitEdit(document, document.text.length, images || audios ? "history" : "edit");
 			if (images) this.relinkImages();
 		});
 	}
@@ -1248,7 +1258,7 @@ export class Composer {
 	 */
 	afterAttachments(run: () => void): boolean {
 		if (!this.#hasPendingLoad()) return false;
-		this.#afterLoads.push(run);
+		this.#afterLoads.push(this.#guardDeferredSubmit?.(run) ?? run);
 		return true;
 	}
 
@@ -1845,7 +1855,11 @@ export class Composer {
 			const safe = richTextToPlainCopy(richText).trim();
 			if (safe) this.#persistHistory?.(safe);
 			const document = AtomDocument.fromRichText(richText, this.#symbols);
-			if (document.text.trim()) this.#remember({ text: document.text, state: { document, images: [], links: [] } });
+			if (document.text.trim())
+				this.#remember({
+					text: document.text,
+					state: { document, images: [], links: [], audios: [], audioLinks: [] },
+				});
 			return;
 		}
 		if (!trimmed) return;
@@ -1864,6 +1878,8 @@ export class Composer {
 			document: this.#document.peek(),
 			images: this.pendingImages.slice(),
 			links: this.pendingImageLinks.slice(),
+			audios: this.pendingAudios.slice(),
+			audioLinks: this.pendingAudioLinks.slice(),
 		};
 	}
 
@@ -1976,6 +1992,8 @@ export class Composer {
 	#restoreState(state: DraftState, cursor: number): void {
 		this.pendingImages.splice(0, this.pendingImages.length, ...state.images);
 		this.pendingImageLinks.splice(0, this.pendingImageLinks.length, ...state.links);
+		this.pendingAudios.splice(0, this.pendingAudios.length, ...state.audios);
+		this.pendingAudioLinks.splice(0, this.pendingAudioLinks.length, ...state.audioLinks);
 		const current = this.#restoreSnapshot({ document: state.document, cursor, text: state.document.text });
 		this.#commitEdit(current.document, current.cursor, "history");
 		this.relinkImages();
@@ -2032,6 +2050,8 @@ export class Composer {
 				if (this.#recalledState) {
 					this.pendingImages.length = 0;
 					this.pendingImageLinks.length = 0;
+					this.pendingAudios.length = 0;
+					this.pendingAudioLinks.length = 0;
 					this.relinkImages();
 				}
 				this.#commitEdit(new AtomDocument(text), cursor, "history");
@@ -2829,8 +2849,14 @@ export class Composer {
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
 		if (this.#disableSubmit()) return;
+		if (this.#deferSubmit?.(() => this.submit())) return;
+		this.#submitWhenAttached();
+	}
+
+	#submitWhenAttached(): void {
+		if (this.#disableSubmit()) return;
 		// Sent with its attachments: one still loading holds the submission until it is in.
-		if (this.afterAttachments(() => this.submit())) return;
+		if (this.afterAttachments(() => this.#submitWhenAttached())) return;
 		const raw = this.#text();
 		if (raw.trim() === "" && !this.onSubmit) return;
 		this.#atomizeTyped(true);
@@ -2879,13 +2905,39 @@ export class Composer {
 	}
 
 	/** A Tern `send`: `text` goes through the submission path; the draft stays for local recall. */
-	#send(text: string): void {
+	#send(text: string, queued?: { draft: DraftState; from: number }): void {
 		if (!this.#nativeSendable() || text.trim() === "") return;
-		if (text !== this.#text()) {
+		const replay = () => this.#send(text, queued);
+		if (this.#deferSubmit?.(replay) || this.afterAttachments(replay)) {
+			const cursor = this.#cursor();
+			queued ??= { draft: this.#draftState(), from: this.field.fieldSelection!.range(cursor)?.from ?? cursor };
+			return;
+		}
+
+		// A delayed send owns the document Tern addressed. Keep the paste in
+		// the next draft; its range is known even when both texts repeat.
+		const current = this.#document.peek();
+		const cursor = this.#cursor();
+		if (
+			queued &&
+			(current !== queued.draft.document || (cursor > queued.from && !this.field.fieldSelection!.range(cursor)))
+		) {
+			const sendingDraft = queued.draft.document.text === text;
+			const late = sendingDraft ? this.sliceRichText(queued.from, cursor) : this.richText();
+			const { images, links, audios, audioLinks } = this.#draftState();
+			batch(() => {
+				if (sendingDraft) this.#restoreState(queued.draft, text.length);
+				else this.setRichText(text, []);
+				this.#submitWhenAttached();
+				if (late.length) this.insertRichText(late, images, links, audios, audioLinks);
+			});
+			return;
+		}
+		if (text !== current.text) {
 			this.clearDraft();
 			this.setText(text);
 		}
-		this.submit();
+		this.#submitWhenAttached();
 	}
 
 	/** The typed part a popup item's label starts with, lowercased (marked natively): the token's last path segment, without its sigil. */
@@ -3036,6 +3088,12 @@ export class Composer {
 	/** Rewrite (or cancel) what a submission sends. */
 	setSubmitTransform(transform: SubmitTransform | undefined): void {
 		this.#submitTransform = transform;
+	}
+
+	/** The guard binds work waiting on attachment loads to the conversation that submitted it. */
+	setSubmitDeferral(defer: ComposerOptions["deferSubmit"], guard?: (run: () => void) => () => void): void {
+		this.#deferSubmit = defer;
+		this.#guardDeferredSubmit = guard;
 	}
 
 	// ─── View ───────────────────────────────────────────────────────────────
