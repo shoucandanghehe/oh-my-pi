@@ -442,8 +442,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		};
 
 		const autoBgManager = session.asyncJobManager;
-		// At the running-job cap, run in the foreground instead of failing until a slot frees up.
-		if (!cfgEvalAutoBackgroundEnabled.get(session.settings) || !autoBgManager || autoBgManager.atCapacity) {
+		// Sleep mode enables auto-backgrounding even with the setting off. A full queue still runs in the foreground.
+		const autoBackground = cfgEvalAutoBackgroundEnabled.get(session.settings) || session.isSleepModeActive?.();
+		if (!autoBackground || !autoBgManager || autoBgManager.atCapacity) {
 			return await run(signal, emitToolUpdate, () => true);
 		}
 

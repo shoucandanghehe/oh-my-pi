@@ -64,6 +64,17 @@ it.each([
 	expect(result.content.find(block => block.type === "text")?.text).toContain("plain output");
 });
 
+posixIt("backgrounds bash in sleep mode even when auto-background is off", async () => {
+	const tool = bashTool(
+		{ "bash.autoBackground.enabled": false, "bash.autoBackground.thresholdMs": 0 },
+		{ isSleepModeActive: () => true },
+	);
+	const result = await run(tool, "printf 'unattended output'");
+	expect(result.async?.state).toBe("running");
+	await manager.waitForAll();
+	expect(manager.getJob(result.async!.jobId)?.status).toBe("completed");
+});
+
 posixIt("keeps variables and functions set by one call for the next call", async () => {
 	const tool = bashTool();
 	await run(tool, "PI_STATE_VAR=kept; pi_state_fn() { printf 'called %s' \"$1\"; }");

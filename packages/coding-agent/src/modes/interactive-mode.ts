@@ -2319,11 +2319,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
 		setCfgApprovalHost({
-			// A timed prompt settles on its own, so it stays agent time like a timed `ask`.
 			approve: (request, options) =>
-				askTimeoutMs(this.session.settings) === undefined
-					? this.session.waitForUser(() => this.#promptCfgChange(request, options?.signal))
-					: this.#promptCfgChange(request, options?.signal),
+				this.session.waitForUser(
+					() => this.#promptCfgChange(request, options?.signal),
+					askTimeoutMs(this.session.settings) !== undefined,
+				),
 			applied: change => {
 				if (change.settings !== this.session.settings) return;
 				this.#selectorController.handleSettingChange(change.path, change.value);

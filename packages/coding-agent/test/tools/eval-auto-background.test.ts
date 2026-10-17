@@ -8,18 +8,23 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 
 /** An EvalTool whose cells auto-background after `thresholdMs`. */
-function evalTool(thresholdMs: number, asyncJobManager: AsyncJobManager, maxTimeout = 0): EvalTool {
+function evalTool(
+	thresholdMs: number,
+	asyncJobManager: AsyncJobManager,
+	{ maxTimeout = 0, sleeping = false } = {},
+): EvalTool {
 	return new EvalTool({
 		cwd: "/tmp/eval-test",
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
 		settings: Settings.isolated({
-			"eval.autoBackground.enabled": true,
+			"eval.autoBackground.enabled": !sleeping,
 			"eval.autoBackground.thresholdMs": thresholdMs,
 			"tools.maxTimeout": maxTimeout,
 		}),
 		asyncJobManager,
+		isSleepModeActive: () => sleeping,
 	} satisfies ToolSession);
 }
 
@@ -177,7 +182,7 @@ describe("EvalTool auto-background", () => {
 			const cell = mockGatedCell("steered\n");
 			const steering = new AbortController();
 			steering.abort();
-			const result = await evalTool(60_000, asyncJobManager, maxTimeout).execute(
+			const result = await evalTool(60_000, asyncJobManager, { maxTimeout }).execute(
 				"call-steer",
 				{ language: "js", code: "await work()", timeout: 0 },
 				undefined,
@@ -199,4 +204,22 @@ describe("EvalTool auto-background", () => {
 			await asyncJobManager.dispose();
 		},
 	);
+
+	it("backgrounds a no-deadline cell in sleep mode even with auto-background off", async () => {
+		const asyncJobManager = new AsyncJobManager({});
+		const cell = mockGatedCell("watched\n");
+		const tool = evalTool(10, asyncJobManager, { sleeping: true });
+
+		// `timeout: 0` waiting on a file that never appears held a turn for two hours before: the
+		// gated cell cannot finish, so execute() returning proves sleep mode released the turn.
+		const result = await tool.execute("call-sleep", { language: "js", code: "await watch()", timeout: 0 });
+
+		expect(result.details?.async?.state).toBe("running");
+		const job = asyncJobManager.getJob(result.details?.async?.jobId ?? "");
+		expect(job?.status).toBe("running");
+		cell.release();
+		await job?.promise;
+		expect(job?.status).toBe("completed");
+		await asyncJobManager.dispose();
+	});
 });
