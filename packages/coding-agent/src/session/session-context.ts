@@ -427,6 +427,18 @@ export function getReadableCompactionEntry(
 	return null;
 }
 
+export const SLEEP_MODE_CONTEXT_MESSAGE_TYPE = "sleep-mode-context";
+
+/** Sleep survives compaction, but a cleared conversation has no prior authorization. */
+export function latestSleepModeEntry(branch: readonly SessionEntry[]): CustomMessageEntry | undefined {
+	const entry = branch.findLast(
+		entry =>
+			entry.type === "reset_boundary" ||
+			(entry.type === "custom_message" && entry.customType === SLEEP_MODE_CONTEXT_MESSAGE_TYPE),
+	);
+	return entry?.type === "custom_message" ? entry : undefined;
+}
+
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -643,6 +655,7 @@ export function buildBranchContext(
 	// so the provider's cached prefix survives a resume.
 	const notes = options?.transcript ? undefined : getContextNotes(path);
 	let notesAt: number | undefined;
+	const sleep = options?.transcript ? undefined : latestSleepModeEntry(path);
 
 	const appendMessage = (entry: SessionEntry) => {
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
@@ -661,7 +674,8 @@ export function buildBranchContext(
 				!options?.transcript &&
 				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE ||
 					entry.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE ||
-					entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE)
+					entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE ||
+					(entry.customType === SLEEP_MODE_CONTEXT_MESSAGE_TYPE && entry !== sleep))
 			) {
 				return;
 			}
@@ -923,6 +937,9 @@ export function buildBranchContext(
 		if (options?.transcript) {
 			pushMessage(compactionSummaryMsg);
 		}
+
+		// A summary cannot stand in for the user's exact grant (or its revocation).
+		if (sleep && path.indexOf(sleep) < retainedStart) appendMessage(sleep);
 
 		// Emit messages after compaction
 		for (let i = compactionIdx + 1; i < path.length; i++) {

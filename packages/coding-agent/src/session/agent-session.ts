@@ -280,6 +280,9 @@ import sideChannelNoToolsReminder from "../prompts/system/side-channel-no-tools.
 import titleCardPrompt from "../prompts/system/title-card.md" with { type: "text" };
 import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text" };
 import skillfulNoticePrompt from "../prompts/system/skillful-notice.md" with { type: "text" };
+import sleepModeActivePrompt from "../prompts/system/sleep-mode-active.md" with { type: "text" };
+import sleepModeDialogRefusedPrompt from "../prompts/system/sleep-mode-dialog-refused.md" with { type: "text" };
+import sleepModeEndedPrompt from "../prompts/system/sleep-mode-ended.md" with { type: "text" };
 import vibeModeActivePrompt from "../prompts/system/vibe-mode-active.md" with { type: "text" };
 import { obfuscateProviderContext, obfuscateToolArguments } from "../secrets/message-transform";
 import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent } from "../secrets/provider-stream";
@@ -419,6 +422,7 @@ import type {
 	SendUserMessageOptions,
 	SessionOAuthAccountList,
 	SessionStats,
+	SleepModeState,
 	SteerOptions,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
@@ -1433,6 +1437,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
 	#planModeState: PlanModeState | undefined;
 	#vibeModeState: VibeModeState | undefined;
+	#sleepModeState: SleepModeState | undefined;
 	#goalModeState: GoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
 	readonly #advisors: SessionAdvisors;
@@ -1959,8 +1964,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * question. Once the last open dialog settles, if a prompt is still in flight, the turn goes on: the run still active
 	 * in it (a dialog can be that run's control confirmation) and later runs hold the display again. While it is open,
 	 * the agent counts as blocked on the user ({@link USER_AWAIT_ID}), so a peer's wait for its reply ends.
+	 * Timed dialogs still pass through the sleep gate but keep their time on the running agent.
 	 */
-	async waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
+	async waitForUser<T>(dialog: () => Promise<T>, timed = false): Promise<T> {
+		if (this.#sleepModeState) throw new Error(prompt.render(sleepModeDialogRefusedPrompt).trim());
+		if (timed) return await dialog();
 		if (this.#userWaitCount++ === 0) {
 			this.#userWaitEndedTurn = this.#promptInFlightCount > 0;
 			this.#endComputerTurn();
@@ -8640,6 +8648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// calls, and error state. agent.reset() keeps the model and system prompt.
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
+		this.#sleepModeState = undefined;
 		this.#prunedTerminalFailure = undefined;
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()).
@@ -8774,8 +8783,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn. */
 	setUsageFallbackConfirmer(confirmer: UsageFallbackConfirmer | undefined): void {
+		// Asleep: nobody answers, so stay on the current model as an unanswered prompt would.
 		this.#usageFallbackConfirmer = confirmer
-			? (confirmation, signal) => this.waitForUser(() => confirmer(confirmation, signal))
+			? (confirmation, signal) =>
+					this.#sleepModeState ? Promise.resolve(false) : this.waitForUser(() => confirmer(confirmation, signal))
 			: undefined;
 	}
 
@@ -9962,6 +9973,50 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#vibeModeState;
 	}
 
+	getSleepModeState(): SleepModeState | undefined {
+		return this.#sleepModeState;
+	}
+
+	#readSleepModeState(branch: readonly SessionEntry[]): SleepModeState | undefined {
+		const entry = latestSleepModeEntry(branch);
+		if (!entry) return undefined;
+		const { details } = entry;
+		if (isRecord(details) && typeof details.enabled === "boolean") {
+			if (!details.enabled) return undefined;
+			return typeof details.authorization === "string" ? { authorization: details.authorization } : {};
+		}
+		// Older journals stored only the rendered directive. Match its header, never text inside a grant.
+		const content = textContent(entry.content);
+		if (!/^<sleep-mode>\s*Sleep mode ON:/.test(content)) return undefined;
+		const authorization = /<user-authorization>\n([\s\S]*)\n<\/user-authorization>/.exec(content)?.[1];
+		return authorization ? { authorization } : {};
+	}
+
+	/**
+	 * Enters (or re-authorizes) sleep mode with `state`, or ends it with `undefined`. The agent learns of the change
+	 * at once: steered into a running turn, otherwise appended for the next one.
+	 */
+	async setSleepModeState(state: SleepModeState | undefined): Promise<void> {
+		if (!state && !this.#sleepModeState) return;
+		this.#sleepModeState = state;
+		// A mid-turn change must not close the socket serving the current response.
+		const closeAfter = this.isStreaming ? this.agent.waitForIdle() : undefined;
+		this.#dropModeContext(SLEEP_MODE_CONTEXT_MESSAGE_TYPE, "sleep-mode-change", closeAfter);
+		const content = state
+			? prompt.render(sleepModeActivePrompt, { authorization: state.authorization })
+			: prompt.render(sleepModeEndedPrompt);
+		await this.sendCustomMessage(
+			{
+				customType: SLEEP_MODE_CONTEXT_MESSAGE_TYPE,
+				content,
+				details: { enabled: state !== undefined, authorization: state?.authorization },
+				display: false,
+				attribution: "agent",
+			},
+			{ deliverAs: this.isStreaming ? "steer" : "nextTurn" },
+		);
+	}
+
 	setVibeModeState(state: VibeModeState | undefined): void {
 		this.#vibeModeState = state;
 		if (state?.enabled) return;
@@ -9973,7 +10028,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * follow-up queues, and pending next-turn messages once that mode ends. A
 	 * history rewrite resets advisors and provider sessions under `reason`.
 	 */
-	#dropModeContext(customType: string, reason: string): void {
+	#dropModeContext(customType: string, reason: string, closeAfter?: Promise<void>): void {
 		const isModeContext = (message: AgentMessage): boolean =>
 			message.role === "custom" && message.customType === customType;
 		const messages = this.agent.state.messages;
@@ -9993,7 +10048,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (!historyChanged) return;
 		this.#advisors.resetAllRuntimes(reason);
-		this.#closeCodexProviderSessionsForHistoryRewrite();
+		this.#closeCodexProviderSessionsForHistoryRewrite(closeAfter);
 	}
 
 	#assertVibeSessionTransitionAllowed(action: string): void {
@@ -10385,8 +10440,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * skipped — no path is invented for them.
 	 */
 	#syncBranchRegistries(): void {
+		const branch = this.sessionManager.getBranch();
+		this.#sleepModeState = this.#readSleepModeState(branch);
 		this.#modelMentions.syncFromBranch();
-		this.#atomRefs.syncFromBranch(this.sessionManager.getBranch());
+		this.#atomRefs.syncFromBranch(branch);
 	}
 
 	async #ensureKeptVideoFiles(images: readonly ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
@@ -14884,6 +14941,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...options,
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
 				});
+				this.#sleepModeState = undefined;
 				await this.#secrets.load([]);
 				this.#restoreSamplingOverrides();
 				this.ttsrManager?.resetSession();
@@ -16084,10 +16142,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	#closeCodexProviderSessionsForHistoryRewrite(): void {
+	#closeCodexProviderSessionsForHistoryRewrite(closeAfter?: Promise<void>): void {
 		const currentModel = this.model;
 		if (currentModel?.api !== "openai-codex-responses") return;
-		this.#closeProviderSessionsForModelSwitch(currentModel, currentModel);
+		this.#closeProviderSessionsForModelSwitch(currentModel, currentModel, closeAfter);
 	}
 
 	#resetCodexProviderAfterCompaction(compaction: CodexCompactionContext): void {
@@ -17286,6 +17344,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			uiTeardown = this.#beginSessionUiTeardown();
 			// Emit session_switch event to hooks
 			if (this.#extensionRunner) {
+				// A resume hook may itself request a dialog before the live transcript is replaced.
+				this.#sleepModeState = this.#readSleepModeState(this.sessionManager.getBranchView());
 				await this.#extensionRunner.emit({
 					type: "session_switch",
 					reason: "resume",

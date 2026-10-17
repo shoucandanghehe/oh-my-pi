@@ -29,6 +29,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
+import type { SleepModeState } from "../../session/agent-session-types";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import {
@@ -77,6 +78,7 @@ let shortHostname: string | undefined;
 /** Session members the facts read beyond {@link AgentViewSession}; optional so collab replicas still draw. */
 interface StatusSessionExtras {
 	readonly isStreaming?: boolean;
+	getSleepModeState?(): SleepModeState | undefined;
 	getPromptCacheStatus?(nowMs: number, nextTokens?: number): StatusFacts["promptCache"];
 	getAdvisorStatusOverview?(): {
 		configured: boolean;
@@ -734,6 +736,8 @@ export class SessionStatusLine implements StatusLineModel {
 		const subagents = this.#subagents();
 		const turnStartedAt = this.#meter().since;
 		const activeMs = this.activeMs(now);
+		const hooks = [...this.#hooks()];
+		if (session.getSleepModeState?.()) hooks.push(["sleep", "Sleep mode"]);
 		this.#syncPricingTimer(segments.includes("cost") ? model?.cost : undefined, now);
 		const fastTier =
 			model && session.isFastModeActive()
@@ -822,7 +826,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
 			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
 			...(this.#quota() ? { quota: this.#quota() } : {}),
-			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
+			hooks: hooks.sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
 		};
 	}
 
