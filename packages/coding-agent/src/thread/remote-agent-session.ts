@@ -580,6 +580,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("waitForRunEnd");
 	}
 
+	prewarmModelConnection(): void {
+		void this.#command("prewarmModelConnection").catch(() => {});
+	}
+
 	/**
 	 * The worker session's statistics, with its AI credits summed here as `AgentSession.getSessionAiu`
 	 * does there: its own recorded calls plus its subagent tree's, read from main's registry.

@@ -145,6 +145,27 @@ async function createHarness(factory: ExtensionFactory) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("interactive native input ingress", () => {
+	it("prewarms the focused conversation but keeps approval-owned drafts on Main", async () => {
+		const h = await createHarness(() => {});
+		h.editor.setText("main draft");
+		expect(h.session.prewarmModelConnection).toHaveBeenCalledTimes(1);
+		h.session.prewarmModelConnection.mockClear();
+
+		const focusedPrewarm = vi.fn();
+		Object.defineProperties(h.ctx, {
+			focusedAgentId: { value: "child" },
+			viewSession: { value: { ...h.session, prewarmModelConnection: focusedPrewarm } },
+		});
+		h.editor.setText("child draft");
+		expect(focusedPrewarm).toHaveBeenCalledTimes(1);
+		expect(h.session.prewarmModelConnection).not.toHaveBeenCalled();
+
+		h.ctx.approvalOwnsComposer = true;
+		h.editor.setText("approval draft");
+		expect(h.session.prewarmModelConnection).toHaveBeenCalledTimes(1);
+		expect(focusedPrewarm).toHaveBeenCalledTimes(1);
+	});
+
 	it("Ctrl+Enter chains partial text/image transforms and restores materialized images after rejection", async () => {
 		const seen: InputEvent[] = [];
 		const h = await createHarness(pi => {
@@ -697,7 +718,7 @@ describe("interactive native input ingress", () => {
 			const focusedPrompt = vi.fn(async (_text: string, _options?: unknown) => true);
 			Object.defineProperties(h.ctx, {
 				focusedAgentId: { value: "focused-task" },
-				viewSession: { value: { isStreaming: true, prompt: focusedPrompt } },
+				viewSession: { value: { ...h.session, prompt: focusedPrompt } },
 			});
 			for (const text of ["focused chat", "/clear", "!echo blocked", "$ print('blocked')"]) {
 				h.editor.setText(text);
