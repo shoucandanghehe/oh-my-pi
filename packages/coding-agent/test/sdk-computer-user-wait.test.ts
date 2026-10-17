@@ -3,7 +3,7 @@
  * tool approval through the extension runner's) end the computer turn's display hold while they wait, and the turn
  * holds again after the answer.
  */
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -91,6 +91,36 @@ describe("SDK session dialogs and the computer display hold", () => {
 		await running;
 		// Without the hold, the answer began turn 2, which ended with the prompt.
 		expect(releases).toEqual(held ? [1] : [1, 2]);
+	});
+
+	it.each([
+		["timed ask", { "ask.timeout": 30 }, call("ask", { html: GO_ON_FORM })],
+		["tool approval", { "tools.approvalMode": "always-ask" }, call("bash", { command: "echo approval was granted" })],
+	] as const)("refuses a %s at the SDK dialog boundary during sleep mode", async (_lane, settings, step) => {
+		const select = vi.fn(async () => "Allow");
+		const notify = vi.fn();
+		const ui = { select, notify } as unknown as ExtensionUIContext;
+		const { session, setToolUIContext } = await kit.create({
+			settings: Settings.isolated(settings),
+			hasUI: true,
+			toolNames: ["ask", "bash"],
+		});
+		setToolUIContext(ui, true);
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {}, uiContext: ui });
+		const mock = createMockModel({ responses: [step, { content: ["done"] }] });
+		session.agent.streamFn = mock.stream;
+		await session.setSleepModeState({});
+		await session.prompt("go");
+
+		expect(select).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
+		const context = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(context).toContain("Sleep mode ON");
+		expect(context).not.toContain("<user-authorization>");
+		expect(context).not.toContain("{%");
+		const result = session.messages.find(message => message.role === "toolResult");
+		expect(result).toMatchObject({ isError: true });
+		expect(JSON.stringify(result)).toContain("The user is asleep (sleep mode)");
 	});
 });
 
