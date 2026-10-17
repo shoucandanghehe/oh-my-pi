@@ -338,7 +338,7 @@ describe("InputController escape behavior", () => {
 
 	it("leaves the side question or tangent on its chip's click, stopping neither the viewed subagent nor main", () => {
 		for (const chip of ["btw", "tangent"] as const) {
-			const agent = { abort: vi.fn(async (_options?: unknown) => {}) };
+			const agent = { abort: vi.fn(async (_options?: unknown) => {}), prewarmModelConnection: vi.fn() };
 			const t = setup({
 				ctx: { focusedAgentId: "Worker", viewSession: agent, working: "turn" },
 				session: { isStreaming: true },
