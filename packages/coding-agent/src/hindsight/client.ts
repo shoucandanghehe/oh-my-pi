@@ -169,6 +169,7 @@ export interface MentalModelTrigger {
 	 * Rewriting from scratch clears the growth that `delta` edits accumulate; older servers ignore it.
 	 */
 	full_refresh_cron?: string;
+	min_refresh_interval_seconds?: number;
 }
 
 /** Shape returned by list/get on the mental-models endpoint. Fields are populated by `detail`. */

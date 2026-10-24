@@ -1,11 +1,9 @@
 /**
  * Mental-model bootstrap, caching, and rendering for the Hindsight backend.
  *
- * Mental models are persisted, named summaries on the Hindsight server. They
- * are populated by a background reflect at create time, edited in `delta` mode
- * when consolidation runs (`refresh_after_consolidation: true`), and rewritten
- * from scratch weekly (`full_refresh_cron`) because `delta` edits do not hold
- * the content to `max_tokens`.
+ * Mental models are persisted, named summaries on the Hindsight server. Built-in
+ * seeds are populated at creation and rewritten after consolidation, subject to
+ * their minimum refresh interval and generation budget.
  *
  * This module:
  *   1. **Seeds** a small, curated set of mental models on first session boot
@@ -34,11 +32,10 @@
  * Untagged seeds (e.g. `user-preferences`) read every memory in the bank — the
  * reflect call applies no tag filter when `tags` is empty.
  *
- * Seed lifecycle is **create-only**: changes to `source_query`, `tags`,
- * `max_tokens`, or `trigger` in `seeds.json` will NOT propagate to existing
- * models on the server. Operators who want a structural change must
- * `/memory mm refresh <id>` (content-only) or `/memory mm delete <id>`
- * followed by a re-seed.
+ * Seed lifecycle is **create-only**: seed definitions and the configured
+ * generation budget apply only to missing models. Existing models are unchanged
+ * by automatic bootstrap and `/memory mm seed`; refresh updates content, not
+ * the stored generation budget.
  */
 
 import { logger } from "@oh-my-pi/pi-utils";
@@ -267,9 +264,9 @@ const SECTION_SEPARATOR = "\n\n";
 
 /**
  * Format a sorted list of models into the final `<mental_models>` wrapper,
- * bounded by `budgetChars`. Per-model truncation is divided proportionally
- * across the visible models; an overflow is signalled with a marker so the
- * model can tell context is missing.
+ * bounded by `budgetChars`. Models shorter than an even share render in full
+ * and leave their unused room to longer ones; an overflow is signalled with a
+ * marker so the model can tell context is missing.
  *
  * Exported for unit testing of the budget contract — callers should go
  * through `loadMentalModelsBlock`.
@@ -303,36 +300,28 @@ export function renderMentalModelsBlock(models: MentalModelSummary[], budgetChar
 	// to recall-only context.
 	if (budgetChars < minRenderBudgetChars()) return "";
 
-	const bodies = models.map(m => (m.content ?? "").trim());
-	const complete = `<mental_models>\n${models.map((m, i) => `${sectionHeader(m)}${bodies[i]}`).join(SECTION_SEPARATOR)}\n</mental_models>`;
+	const entries = models.map(model => ({ header: sectionHeader(model), body: (model.content ?? "").trim() }));
+	const complete = `<mental_models>\n${entries.map(({ header, body }) => `${header}${body}`).join(SECTION_SEPARATOR)}\n</mental_models>`;
 	if (complete.length <= budgetChars) return complete;
 
 	const truncatedOverhead = `<mental_models>\n${TRUNCATION_MARKER}\n</mental_models>`.length;
-	const cleanOverhead = `<mental_models>\n\n</mental_models>`.length;
 	const innerBudget = Math.max(0, budgetChars - truncatedOverhead);
-	const headerCost = models.reduce((sum, m) => sum + sectionHeader(m).length, 0);
-	const separatorCost = SECTION_SEPARATOR.length * Math.max(0, models.length - 1);
-	// Water-fill the body budget: models shorter than an even share keep their
-	// full body and their unused share is redistributed to the longer ones.
-	const bodyBudgets = Array.from({ length: models.length }, () => 0);
-	let remaining = Math.max(0, innerBudget - headerCost - separatorCost);
-	const order = bodies.map((_, i) => i).sort((a, b) => bodies[a].length - bodies[b].length);
-	for (let k = 0; k < order.length; k++) {
-		const i = order[k];
-		const share = Math.max(120, Math.floor(remaining / (order.length - k)));
-		bodyBudgets[i] = Math.min(bodies[i].length, share);
-		remaining = Math.max(0, remaining - bodyBudgets[i]);
-	}
+	const fixedCost = entries.reduce(
+		(sum, entry, i) => sum + entry.header.length + (i > 0 ? SECTION_SEPARATOR.length : 0),
+		0,
+	);
+	const bodyBudgets = allocateBodyBudgets(
+		entries.map(entry => entry.body.length),
+		Math.max(0, innerBudget - fixedCost),
+	);
 
 	const sections: string[] = [];
 	let consumed = 0;
 	let truncated = false;
-	for (const model of models) {
-		const header = sectionHeader(model);
-		const body = bodies[sections.length];
-		const truncatedBody = truncateTo(body, bodyBudgets[sections.length]);
-		if (truncatedBody.length < body.length) truncated = true;
-		const section = `${header}${truncatedBody}`;
+	for (const [index, entry] of entries.entries()) {
+		const truncatedBody = truncateTo(entry.body, bodyBudgets[index]);
+		if (truncatedBody.length < entry.body.length) truncated = true;
+		const section = `${entry.header}${truncatedBody}`;
 		const sectionCost = section.length + (sections.length > 0 ? SECTION_SEPARATOR.length : 0);
 		if (consumed + sectionCost > innerBudget && sections.length > 0) {
 			truncated = true;
@@ -350,18 +339,29 @@ export function renderMentalModelsBlock(models: MentalModelSummary[], budgetChar
 	// the body region while keeping the wrapper intact so `stripMemoryTags` can
 	// still find the closing tag.
 	if (assembled.length > budgetChars) {
-		const overhead = truncated ? truncatedOverhead : cleanOverhead;
-		const room = Math.max(0, budgetChars - overhead);
+		const room = innerBudget;
 		const body = sections.join(SECTION_SEPARATOR).slice(0, room).trimEnd();
 		assembled = `<mental_models>\n${body}${TRUNCATION_MARKER}\n</mental_models>`;
 	}
 	return assembled;
 }
 
+/** Short bodies keep their full length; the budget they leave unused is split evenly among the longer ones. */
+function allocateBodyBudgets(lengths: number[], total: number): number[] {
+	const budgets = lengths.map(() => 0);
+	const order = lengths.map((_, index) => index).sort((a, b) => lengths[a] - lengths[b]);
+	let remaining = total;
+	for (const [rank, index] of order.entries()) {
+		budgets[index] = Math.min(lengths[index], Math.floor(remaining / (order.length - rank)));
+		remaining -= budgets[index];
+	}
+	return budgets;
+}
+
 function truncateTo(text: string, maxChars: number): string {
 	if (text.length <= maxChars) return text;
-	if (maxChars <= 1) return "…";
-	return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
+	if (maxChars === 0) return "";
+	return `${text.slice(0, maxChars - 1)}…`;
 }
 
 /** Inventory line used by the `/memory mm list` command. */
