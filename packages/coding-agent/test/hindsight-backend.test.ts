@@ -488,18 +488,22 @@ describe("hindsightBackend live bank routing (#1902)", () => {
 		expect(retainSpy.mock.calls[0][0]).toBe("live-Minigames-proj");
 	});
 
-	it("creates the bank before mental-model bootstrap even when bankMission is blank", async () => {
+	it.each([undefined, 6144])("creates the bank before seeding with generation budget override %s", async maxTokens => {
 		const callOrder: string[] = [];
-		for (const method of ["createBank", "listMentalModels", "createMentalModel"] as const) {
-			vi.spyOn(HindsightApi.prototype, method).mockImplementation(async () => {
-				callOrder.push(method);
-				return (method === "listMentalModels" ? { items: [] } : {}) as never;
-			});
-		}
+		vi.spyOn(HindsightApi.prototype, "createBank").mockImplementation(async () => {
+			callOrder.push("createBank");
+			return {} as never;
+		});
+		vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({ items: [] });
+		const createModel = vi.spyOn(HindsightApi.prototype, "createMentalModel").mockImplementation(async () => {
+			callOrder.push("createMentalModel");
+			return { operation_id: "seed-op" };
+		});
 		const session = await startSession(
 			hsSettings({
 				"hindsight.mentalModelsEnabled": true,
 				"hindsight.mentalModelAutoSeed": true,
+				...(maxTokens === undefined ? {} : { "hindsight.mentalModelMaxTokens": maxTokens }),
 				"hindsight.bankMission": "",
 			}),
 			{ sessionId: "s-bank-first" },
@@ -508,6 +512,13 @@ describe("hindsightBackend live bank routing (#1902)", () => {
 
 		// Otherwise a mental-model POST lands against a never-created bank and FK-fails.
 		expect(callOrder[0]).toBe("createBank");
+		expect(createModel).toHaveBeenCalled();
+		for (const [, , , options] of createModel.mock.calls) {
+			expect(options).toMatchObject({
+				maxTokens: maxTokens ?? 1000,
+				trigger: { mode: "full", refresh_after_consolidation: true, min_refresh_interval_seconds: 21_600 },
+			});
+		}
 	});
 });
 
