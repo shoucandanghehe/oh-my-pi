@@ -124,6 +124,21 @@ describe("renderMentalModelsBlock", () => {
 		for (const content of [...short, truncation]) expect(block).toContain(content);
 	});
 
+	it("shares a tight render budget across multiple oversized models", () => {
+		const block = renderMentalModelsBlock([mental("A", "a".repeat(1_000)), mental("B", "b".repeat(1_000))], 200);
+		expect(block.length).toBeLessThanOrEqual(200);
+		expect(block).toContain(`# A\n${"a".repeat(40)}`);
+		expect(block).toContain(`# B\n${"b".repeat(40)}`);
+		expect(block).toContain(truncation);
+	});
+
+	it("keeps the wrapper and truncation marker within budget for a very long empty heading", () => {
+		const block = renderMentalModelsBlock([mental("A".repeat(1_000), "")], 100);
+		expect(block.length).toBeLessThanOrEqual(100);
+		expect(block).toContain(truncation);
+		expect(block).toEndWith("\n</mental_models>");
+	});
+
 	it.each([["User Preferences"], ["Project Conventions", "Project Decisions", "User Preferences"]])(
 		"respects the budget and keeps headings even when every model is oversized (#17548, %j)",
 		(...names) => {
