@@ -292,6 +292,34 @@ fn keeps_a_boundary_repeat_when_dropping_it_would_be_a_no_op() {
 }
 
 #[test]
+fn preserves_the_function_closer_when_boundary_echo_trimming_breaks_the_parse() {
+	let file = "mod outer {\nfn old_key() -> i32 {\n    1\n}\n}\n";
+	let result = apply(
+		file,
+		&replacement(2, 4, &["fn new_key() -> i32 {", "    let result = 2;", "    result", "}"], 1),
+		Some("closer.rs"),
+	);
+	assert_eq!(
+		result.text,
+		"mod outer {\nfn new_key() -> i32 {\n    let result = 2;\n    result\n}\n}\n"
+	);
+	assert!(parses_cleanly(Some("closer.rs"), file));
+	assert!(parses_cleanly(Some("closer.rs"), &result.text));
+	assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
+#[test]
+fn preserves_boundary_echoes_when_only_the_complete_multi_hunk_patch_parses() {
+	let file = "mod outer {\nfn old_key() -> i32 {\n    1\n}\n}\n";
+	let mut edits = replacement(2, 4, &["fn new_key() -> i32 {", "    2", "}", "}"], 1);
+	edits.extend(replacement(1, 1, &["mod outer {", "mod inner {"], 2));
+	let result = apply(file, &edits, Some("closer.rs"));
+	assert_eq!(result.text, "mod outer {\nmod inner {\nfn new_key() -> i32 {\n    2\n}\n}\n}\n");
+	assert!(parses_cleanly(Some("closer.rs"), &result.text));
+	assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
+#[test]
 fn rejects_a_leading_keeper_echo_when_the_payload_cannot_fill_the_widened_range() {
 	let file = "{\n    auto* handle = payloadFor<PyThreadHandle>(self);\n    if (!handle)\n        \
 	            return threadError(globalObject, \"thread not started\");\n    handle.setDone();\n}";
