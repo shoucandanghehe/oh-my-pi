@@ -13,6 +13,8 @@ export interface EvalToolDescriptionOptions {
 	js?: boolean;
 	/** Parent spawn policy: `true`/omitted unrestricted, `false`/`""` hides `agent()`, a comma list sets the default. */
 	spawns?: boolean | string | null;
+	/** Available general-purpose role agents. Omit for an unbound help topic. */
+	roleAgents?: readonly string[];
 	/** Advertise auto-backgrounding of long-running cells in the tool prompt. */
 	timedPromotion?: boolean;
 	/** Advertise `@tool` / `tool(fn)` and the `tools` spawn option (`eval.tools.enabled`). */
@@ -55,6 +57,7 @@ export function evalTemplateContext(options: EvalToolDescriptionOptions) {
 		spawns: spawnPolicy.enabled,
 		spawnDefaultAgent: spawnPolicy.defaultAgent,
 		spawnAllowedAgentsText: spawnPolicy.allowedPromptText,
+		roleAgents: options.roleAgents?.filter(agent => spawnPolicy.allowedAgents?.includes(agent) ?? true),
 		autoProvision: options.autoProvision ?? true,
 		perCallModel: options.perCallModel ?? false,
 		perCallModelAdvertisement: options.perCallModelAdvertisement,
