@@ -161,6 +161,14 @@ describe("AgentSession model persistence", () => {
 		return result.session;
 	}
 
+	it("preserves the selected tier across new sessions even when roles share a model", async () => {
+		const { session } = createSession({ initialModel: sonnet45, modelRoles: { default: S45, slow: S45 } });
+		await session.setModel(sonnet45, "slow");
+		await session.newSession();
+		expect(session.sessionManager.getLastModelChangeRole()).toBe("slow");
+		expect(session.sessionManager.buildSessionContext().models.slow).toBe(S45);
+	});
+
 	const resumeFile = async (file: string, settings?: Settings) =>
 		sdkSession(await SessionManager.open(file, path.join(tempDir.path(), "startup")), settings);
 
@@ -397,6 +405,34 @@ describe("AgentSession model persistence", () => {
 		await created.session.setModel(routeA);
 		await expect(created.session.switchSession(targetSessionFile)).resolves.toBe(true);
 		expect(routing(created.session.model!)).toBe(routing(routeB));
+	});
+
+	it("saves the reconciled /new model under the previous non-ephemeral role", async () => {
+		const restored = routedModel("sambanova");
+		const created = createSession({ persist: true });
+		await created.session.setModel(restored, "smol");
+		await created.session.setModelTemporary(sonnet46, undefined, { ephemeral: true });
+		expect(routing(created.session.model!)).toBe(S46);
+
+		created.session.setSessionSwitchReconciler(async () => {
+			// Like plan teardown, restore the former model only if the target
+			// transcript did not explicitly choose its own.
+			if (modelChanges(created.session).length === 0) await created.session.setModelTemporary(restored);
+		});
+		await expect(created.session.newSession()).resolves.toBe(true);
+		expect(routing(created.session.model!)).toBe(routing(restored));
+		expect(modelChanges(created.session).map(({ model, role }) => ({ model, role }))).toEqual([
+			{ model: routing(restored), role: TEMPORARY_MODEL_CHANGE_ROLE },
+			{ model: routing(restored), role: "smol" },
+		]);
+
+		const manager = created.session.sessionManager;
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile()!;
+		await created.session.dispose();
+		const resumed = await resumeFile(file, settingsWith({ default: S45 }));
+		expect(routing(resumed.model!)).toBe(routing(restored));
 	});
 
 	it("announces the restored route after a late switch failure", async () => {

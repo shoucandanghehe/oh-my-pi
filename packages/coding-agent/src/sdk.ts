@@ -349,6 +349,7 @@ import type { AgentDefinition } from "./task/types";
 import { refreshAgentDiscovery } from "./task";
 import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
 import { AgentOutputManager } from "./task/output-manager";
+import type { DelegationRole } from "./task/model-policy";
 import { PromptCacheFanout, type PromptCacheFanoutMember, sendWithPromptCacheHead } from "./task/prompt-cache-fanout";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
@@ -726,6 +727,8 @@ export interface CreateAgentSessionOptions {
 	inheritedNamedSecrets?: readonly NamedSecretEntry[];
 	/** Child key scope for reconstructing the same keyed tokens as the parent. */
 	inheritedSecretKeyDir?: string;
+	/** Assigned child tier, preserved independently of concrete-model aliases. */
+	delegationRole?: DelegationRole;
 
 	/** Auth storage for credentials. Default: discoverAuthStorage(agentDir) */
 	authStorage?: AuthStorage;
@@ -3039,7 +3042,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setActiveToolNames,
 			toolRegistry,
 			hasUI: options.hasUI ?? false,
-			canPromptUser: options.interactivePrompts ?? options.hasUI ?? false,
+			canPromptUser: options.interactivePrompts ?? options.hasUI,
 			advertiseHeadlessAsk: options.advertiseHeadlessAsk,
 			advertiseVibeTools: options.advertiseVibeTools === true && isSubagentSession,
 			settingsApproval: options.settingsApproval === true && !isSubagentSession,
@@ -3110,7 +3113,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get prewalkOwnsTodo() {
 				return session ? session.prewalkOwnsTodo : prewalk !== undefined || deferredPrewalk !== undefined;
 			},
-			taskDepth: options.taskDepth ?? 0,
+			taskDepth: Math.max(taskDepth, isSubagentSession ? 1 : 0),
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
@@ -3154,6 +3157,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getActiveModelString,
 			getActiveModel: () => agent?.state.model ?? model,
 			getThinkingLevel: () => session?.thinkingLevel,
+			getDelegationRole: () => (isSubagentSession ? options.delegationRole : undefined),
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),
