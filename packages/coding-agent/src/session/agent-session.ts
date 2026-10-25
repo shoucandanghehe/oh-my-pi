@@ -703,6 +703,7 @@ import {
 	COMMITTED_HEAD_CUSTOM_TYPE,
 	isAutomaticForkTrigger,
 	type ModelUsageEntry,
+	modelRoleOf,
 	type NewSessionOptions,
 	type PersistedSessionInit,
 	type SamplingOverrides,
@@ -16326,6 +16327,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
 		const previousSessionFile = this.sessionFile;
+		const previousModelRole = modelRoleOf(this.sessionManager.getLastModelChangeRole({ skipEphemeral: true }));
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -16451,6 +16453,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = false;
 			this.#reconnectToAgent(disconnectGeneration);
 			await this.#reconcileModeAfterTransition();
+			// Reconciliation can restore a pre-plan model; record the model the new session will use.
+			if (this.model && previousModelRole && this.sessionManager.getLastModelChangeRole() !== previousModelRole) {
+				this.sessionManager.appendModelChange(formatModelStringWithRouting(this.model), previousModelRole);
+			}
 			// Drop the process-lifetime context-file cache so the rebuild re-reads
 			// AGENTS.md and friends from disk: the user may have edited them since
 			// the previous session started, and proposeHeadRefresh() re-runs

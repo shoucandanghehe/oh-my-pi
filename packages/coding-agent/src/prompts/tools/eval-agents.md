@@ -62,6 +62,11 @@ await workpool(agent?, { name?, context?{% if evalTools %}, tools?{% endif %}{% 
 
 The cell `timeout` counts only the cell's own work, not waits on `agent()`/`wait()`/`tool.task(…)`, so a subagent can outlast it.
 
+{% if roleAgents %}
+Available general-purpose role agents: {% for name in roleAgents %}{{ ", " if not loop.first }}`{{ name }}`{% endfor %}.
+{% endif %}
+Use an available `default` or `slow` identity in `agent()` or `workpool()`. Main needs session approval for a higher role (`smol` < `default` < `slow`); approval or denial survives resume, but dismissal records no decision. Children MUST report the need for a higher role to Main. Specialists and user-tagged model agents follow their own authorization.
+
 <dag>
 Acyclic waves of handles:
 - **Name nodes.** `h = {% if py %}agent(…)`{% if js %} (JS: `await agent(…)`){% endif %}{% else %}await agent(…)`{% endif %} returns at once; `h.handle` is `agent://<id>`.
