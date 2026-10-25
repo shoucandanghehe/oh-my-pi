@@ -26,7 +26,11 @@ Run one agent synchronously.
 
 # Inputs
 - `agent`: most specific{% if batchEnabled %}, inside each `tasks[]` item, NEVER at the top level{% endif %}.
-  - Omit only for the default (`{{defaultAgent}}`); NEVER name it.
+  - Omit `agent` when the spawn-policy default (`{{ defaultAgent }}`) fits.
+  - `default` and `slow` select general-purpose role agents. Choose the lowest suitable name in Available Agents; keep specialists for specialized work.
+{% if delegation.role %}
+  - Current tier: `{{ delegation.role }}` (`smol` < `default` < `slow`).{% if delegation.subagent %} Need a higher role? Report the blocker to Main; NEVER invoke it yourself.{% else %} Higher role-agent approval: `{{ delegation.approval }}`. Main asks once per session; dismissal records no decision.{% endif %}
+{% endif %}
 {% if scoutAvailable %}
   - Read-only research MUST use `scout` only when files unknown.
 {% endif %}

@@ -45,6 +45,7 @@ import type { SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
+import type { DelegationRole } from "../task/model-policy";
 import type { AgentOutputManager } from "../task/output-manager";
 import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -347,6 +348,7 @@ export interface ToolSession {
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
 				| "branchNavigationRevision"
+				| "appendEntriesAtomically"
 			>
 		>;
 	/**
@@ -445,6 +447,8 @@ export interface ToolSession {
 	obfuscate?: (text: string) => string;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
+	/** Assigned delegation tier, independent of the currently routed model. */
+	getDelegationRole?: () => DelegationRole | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */
 	getServiceTierByFamily?: () => ServiceTierByFamily | undefined;
 	/**

@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
 import { runEvalWorkpool } from "../../src/eval/workpool-bridge";
 import { AgentRegistry } from "../../src/registry/agent-registry";
+import { SessionManager } from "../../src/session/session-manager";
 import * as discovery from "../../src/task/discovery";
+import * as executor from "../../src/task/executor";
 import * as structured from "../../src/task/structured-subagent";
 import type { AgentDefinition } from "../../src/task/types";
 import { WorkPoolRegistry } from "../../src/task/workpool";
@@ -81,6 +84,34 @@ describe("runEvalWorkpool", () => {
 		await expect(runEvalWorkpool({ op: "wait", name: "scout-pool" }, { session })).rejects.toThrow(
 			'unknown workpool operation "wait"',
 		);
+	});
+
+	it("does not dispatch any higher-role worker until the session approves it", async () => {
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
+		const journal = SessionManager.inMemory();
+		const session = makeSession({ modelRoles: { default: "p/default", slow: "p/slow" } });
+		session.sessionManager = journal;
+		session.getActiveModelString = () => "p/default";
+		session.hasUI = true;
+		const presented = Promise.withResolvers<void>();
+		const decision = Promise.withResolvers<string>();
+		const select = vi.fn(() => {
+			presented.resolve();
+			return decision.promise;
+		});
+		session.getToolContext = () => ({ hasUI: true, ui: { select } }) as unknown as AgentToolContext;
+		const run = vi.spyOn(executor, "runSubprocess").mockImplementation(async () => {
+			throw new Error("a denied worker must never launch");
+		});
+
+		await runEvalWorkpool({ op: "create", name: "higher-tier", agent: "slow" }, { session });
+		await runEvalWorkpool({ op: "push", name: "higher-tier", items: ["one", "two"] }, { session });
+		await presented.promise;
+		expect(run).not.toHaveBeenCalled();
+		decision.resolve("Deny");
+		await session.asyncJobManager!.waitForAll();
+		expect(run).not.toHaveBeenCalled();
+		expect(select).toHaveBeenCalledTimes(1);
 	});
 });
 

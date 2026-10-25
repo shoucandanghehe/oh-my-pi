@@ -317,11 +317,26 @@ describe("runEvalAgent", () => {
 		expect(runSpy.mock.calls[0]?.[0]?.modelOverride).toEqual(["p/requested:high"]);
 	});
 
+	it("dispatches an available role agent while preserving omitted agent defaults", async () => {
+		mockAgents();
+		const runSpy = spyRun();
+		const session = makeSession({
+			settings: Settings.isolated({
+				"task.isolation.enabled": false,
+				modelRoles: { default: "p/default", slow: "p/active", task: "p/task" },
+			}),
+		});
+
+		await runEvalAgentAndWait({ prompt: "work", agent: "default" }, { session });
+		await runEvalAgentAndWait({ prompt: "work" }, { session });
+
+		expect(runSpy.mock.calls[0]?.[0].modelOverride).toEqual(["p/default"]);
+		expect(runSpy.mock.calls[1]?.[0].modelOverride).toEqual(["p/task"]);
+	});
+
 	it.each([
-		// The gate wins over the selector check, so an invalid selector still reports the disabled gate.
 		{ mode: "off", model: "@smol", error: /task\.perCallModel: off/ },
 		{ mode: "on", model: "default", error: /invalid `model`/ },
-		// The argument schema accepts only a string, so a candidate array never reaches preflight.
 		{ mode: "on", model: ["p/preferred:high", "p/alternative"], error: /model must be a string/ },
 	])("rejects agent() model $model under $mode before dispatch", async ({ mode, model, error }) => {
 		mockAgents();
@@ -499,7 +514,7 @@ describe("agent() through eval runtimes", () => {
 	const exposeCode = {
 		js: [
 			'const plain = await agent("hi");',
-			'const structured = await agent("json", { schema: { type: "object" } });',
+			'const structured = await agent("json", { agent: "default", schema: { type: "object" } });',
 			'const node = await agent("handle", { schema: { type: "object" } });',
 			"const [text, data, nodeData] = await wait([plain, structured, node]);",
 			"return JSON.stringify({ text, data, node: { data: nodeData, handle: node.handle, id: node.id } });",
@@ -507,7 +522,7 @@ describe("agent() through eval runtimes", () => {
 		py: [
 			"import json",
 			'plain = agent("hi")',
-			'structured = agent("structured", schema={"type": "object"})',
+			'structured = agent("json", agent="default", schema={"type": "object"})',
 			'node = agent("handle", schema={"type": "object"})',
 			"text, data, node_data = wait([plain, structured, node])",
 			'print(json.dumps({"text": text, "data": data, "node": {"data": node_data, "handle": node.handle, "id": node.id}}))',
@@ -516,7 +531,7 @@ describe("agent() through eval runtimes", () => {
 
 	it.each(["js", "py"] as const)("exposes agent() in %s and returns host-parsed structured data", async lang => {
 		mockAgents();
-		spyRun(options =>
+		const runSpy = spyRun(options =>
 			singleResult(options, {
 				output: options.outputSchema ? "not JSON" : "hello from agent",
 				structuredOutput: options.outputSchema
@@ -529,7 +544,8 @@ describe("agent() through eval runtimes", () => {
 					: undefined,
 			}),
 		);
-		const output = (await runCell(lang, exposeCode[lang])) as
+		const env = evalEnv(settings({ modelRoles: { default: "p/default", slow: "p/active" } }));
+		const output = (await runCell(lang, exposeCode[lang], env)) as
 			| { text: string; data: unknown; node: { data: unknown; handle: string; id: string } }
 			| undefined;
 		if (!output) return;
@@ -537,6 +553,9 @@ describe("agent() through eval runtimes", () => {
 		expect(output.data).toEqual({ ok: true });
 		expect(output.node.data).toEqual({ ok: true });
 		expect(output.node.handle).toBe(`agent://${output.node.id}`);
+		expect(runSpy.mock.calls.find(([options]) => options.assignment === "json")?.[0].modelOverride).toEqual([
+			"p/default",
+		]);
 	});
 
 	it.each([
