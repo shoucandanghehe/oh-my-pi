@@ -52,6 +52,7 @@ import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
+import { delegationAgents, delegationContext, type DelegationContext } from "./model-policy";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
@@ -162,6 +163,7 @@ interface TaskDescriptionOptions {
 	strictSchemaDefault: boolean;
 	/** Resolves `task.agentModelOverrides` and role aliases so each agent names the model it runs on. */
 	settings: Settings;
+	delegation: DelegationContext;
 }
 
 /** Render the tool description from a cached agent list and current settings. */
@@ -215,6 +217,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		ircEnabled: options.ircEnabled,
 		asyncGuidance: options.asyncGuidance,
 		strictSchemaDefault: options.strictSchemaDefault,
+		delegation: options.delegation,
 	});
 }
 
@@ -933,7 +936,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					)
 				: undefined);
 		return renderDescription({
-			agents,
+			agents: [
+				...agents,
+				...delegationAgents(this.session).filter(role => !agents.some(agent => agent.name === role.name)),
+			],
 			sessionAgents,
 			isolationEnabled: !planMode && isolationEnabled,
 			applyIsolatedChanges: cfgTaskIsolationApply.get(this.session.settings),
@@ -950,6 +956,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
 			strictSchemaDefault: this.session.outputSchemaMode === "strict",
 			settings: this.session.settings,
+			delegation: delegationContext(this.session),
 		});
 	}
 	private constructor(

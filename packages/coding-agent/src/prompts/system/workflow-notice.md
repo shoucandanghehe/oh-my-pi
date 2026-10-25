@@ -25,6 +25,7 @@ State persists across `eval` calls. Every call provides:
 {% if evalTools %}- {% if py %}`@tool`{% else %}`tool(fn, { name?, description?, parameters? })`{% endif %}: kernel-local tool exposed via `tools`. Use for shared caches, dedup sets, scoring, or structured accumulation across pool workers; calls execute in YOUR kernel and a raised exception returns to the caller without killing it.{% if py and js %} JS: `tool(fn, { name, description, parameters })`.{% endif %}
 {% endif %}- `log(message)`: progress line. `phase(title)`: status-tree phase.
 - `budget`: {% if py %}`budget.total` / `budget.spent()` / `budget.remaining()`{% else %}`await budget.total()` / `await budget.spent()` / `await budget.remaining()`{% endif %}. User `+Nk` = advisory; `+Nk!` = hard.{% if py and js %} JS: `await budget.total()` / `await budget.spent()` / `await budget.remaining()`.{% endif %}
+- `agent()` and `workpool()` accept the available `default` and `slow` role identities.{% if py %} Python: `agent="default"` or `agent="slow"`.{% endif %}{% if js %} {% if py %}JS: {% endif %}`{ agent: "default" }` or `{ agent: "slow" }`.{% endif %} Choose the lowest suitable tier; use specialists for specialized work. Main needs session approval to delegate to a higher role (`smol` < `default` < `slow`). Children MUST report that need to Main.
 </helpers>
 
 <pool-workflow>

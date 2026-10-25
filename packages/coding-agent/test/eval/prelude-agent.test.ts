@@ -44,14 +44,14 @@ const waitReply = (text: string) => () => ({ items: [{ status: "completed", text
 
 describe("eval js agent() handle", () => {
 	it("returns an AgentHandle carrying the bridge id, agent name, and agent:// uri", async () => {
-		const { calls, run } = prelude({ __agent__: agentReply("abc123") });
-		expect(await run('agent("say hi", { label: "Greeter" }).then(h => ({ ...h }))')).toMatchObject({
+		const { calls, run } = prelude({ __agent__: agentReply("abc123", "default") });
+		expect(await run('agent("say hi", { label: "Greeter", agent: "default" }).then(h => ({ ...h }))')).toMatchObject({
 			kind: "agent",
 			id: "abc123",
-			agent: "task",
+			agent: "default",
 			handle: "agent://abc123",
 		});
-		expect(calls).toEqual([{ name: "__agent__", args: { prompt: "say hi", label: "Greeter" } }]);
+		expect(calls).toEqual([{ name: "__agent__", args: { prompt: "say hi", label: "Greeter", agent: "default" } }]);
 	});
 
 	it("maps positional args onto named options in order", async () => {

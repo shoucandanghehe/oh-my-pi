@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
@@ -17,6 +18,8 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import { authorizeAgentDelegation, delegationContext } from "../../../src/task/model-policy";
+import type { ToolSession } from "../../../src/tools";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -27,17 +30,19 @@ import {
 } from "../../../src/utils/run-status";
 import * as titleGenerator from "../../../src/utils/title-generator";
 import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { rejectionOf } from "../../helpers/rejection";
 
 beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
 
-function makeHarness() {
+function makeHarness(settings?: Settings) {
 	let uiContext: ExtensionUIContext | undefined;
 	// A real agent-core queue: approvals track and reorder its steering messages.
 	const agent = new Agent();
 	const steeringChips = () =>
 		agent.peekSteeringQueue().map(message => (message.role === "user" ? String(message.content) : ""));
 	const ctx: InteractiveModeContext = createInteractiveModeContext({
+		settings,
 		session: {
 			agent,
 			setUsageFallbackConfirmer: vi.fn(),
@@ -102,6 +107,66 @@ const formHtml = `<form>
 const confirmQuestion: ExtensionAskDialogQuestion[] = [
 	{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
 ];
+it("pages through model-upgrade details with both decisions visible and does not persist dismissal", async () => {
+	const harness = makeHarness(Settings.isolated());
+	const ui = await harness.init();
+	const session: ToolSession = {
+		cwd: process.cwd(),
+		hasUI: true,
+		settings: harness.ctx.settings,
+		sessionManager: harness.ctx.sessionManager,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		getDelegationRole: () => "default",
+		getToolContext: () => ({ ui }) as AgentToolContext,
+		obfuscate: text => text.replaceAll("unmasked-credential", "[hidden]"),
+	};
+	const assignment = Array.from({ length: 60 }, (_, i) => `detail ${String(i).padStart(2, "0")}`).join("\n");
+	const ask = () =>
+		authorizeAgentDelegation(session, { agent: "slow", assignment: `unmasked-credential\n${assignment}` });
+	const pending = rejectionOf(ask());
+	expect(harness.screen()).toContain("[hidden]");
+	expect(harness.screen()).not.toContain("unmasked-credential");
+	expect(harness.screen()).toContain("detail 00");
+	expect(harness.screen()).not.toContain("detail 50");
+	harness.term.press("pageDown");
+	expect(harness.screen()).not.toContain("detail 00");
+	expect(harness.screen()).toContain("Approve");
+	expect(harness.screen()).toContain("Deny");
+
+	harness.term.press("escape");
+	expect(await pending).toEqual(expect.objectContaining({ message: expect.stringContaining("dismissed") }));
+	expect(delegationContext(session).approval).toBe("ask");
+	const retry = rejectionOf(ask());
+	harness.term.press("enter");
+	expect(await retry).toEqual(expect.objectContaining({ message: expect.stringContaining("denied") }));
+	expect(delegationContext(session).approval).toBe("denied");
+});
+
+it("requires the explicit approve key for model upgrades in strict mode", async () => {
+	const harness = makeHarness(Settings.isolated({ "tools.approvalKeys": "strict" }));
+	const ui = await harness.init();
+	const session: ToolSession = {
+		cwd: process.cwd(),
+		hasUI: true,
+		settings: harness.ctx.settings,
+		sessionManager: harness.ctx.sessionManager,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		getDelegationRole: () => "default",
+		getToolContext: () => ({ ui }) as AgentToolContext,
+	};
+	const pending = authorizeAgentDelegation(session, { agent: "slow", assignment: "Review the migration" });
+	expect(harness.screen()).toContain("Approve");
+	harness.press("up", "enter");
+	await flushMicrotasks();
+	expect(harness.screen()).toContain("Approve");
+	expect(delegationContext(session).approval).toBe("ask");
+
+	harness.press("ctrl+enter");
+	await pending;
+	expect(delegationContext(session).approval).toBe("allowed");
+});
 
 describe("ExtensionUiController form dialog", () => {
 	it("shows the form above the composer with the keys and resolves the submitted data", async () => {

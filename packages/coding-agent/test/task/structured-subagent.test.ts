@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
@@ -13,10 +14,15 @@ import {
 } from "@oh-my-pi/pi-coding-agent/capability";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { extractSessionInit, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { BeforeSubagentSpawnEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
+import type {
+	BeforeSubagentSpawnEvent,
+	ExtensionUIContext,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
@@ -25,11 +31,14 @@ import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import { authorizeAgentDelegation } from "@oh-my-pi/pi-coding-agent/task/model-policy";
 import {
 	buildStructuredSubagentRecoveryHint,
 	resolveEffectiveSubagentPolicy,
@@ -38,7 +47,7 @@ import {
 	type StructuredSubagentRequest,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { SingleResult, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { liveAfterGc } from "../helpers/gc";
@@ -948,5 +957,512 @@ describe("session upstream routing inheritance", () => {
 		} finally {
 			await parentSession.dispose();
 		}
+	});
+});
+
+describe("model tier delegation", () => {
+	const roles = { smol: "test/small", default: "test/standard", slow: "test/strong" };
+
+	function tierSession(
+		journal: SessionManager,
+		role: keyof typeof roles,
+		select: ExtensionUIContext["select"],
+	): ToolSession {
+		journal.appendModelChange(roles[role], role);
+		return {
+			...session({ config: { modelRoles: roles } }),
+			hasUI: true,
+			sessionManager: journal,
+			getSessionId: () => journal.getSessionId(),
+			getSessionFile: () => journal.getSessionFile() ?? null,
+			getActiveModelString: () => roles[role],
+			getToolContext: () => ({ hasUI: true, ui: { select } }) as unknown as AgentToolContext,
+		};
+	}
+
+	it("honors the SDK host's UI binding and starts a new approval scope after newSession", async () => {
+		using dir = TempDir.createSync("@omp-sdk-role-approval-");
+		const authStorage = await AuthStorage.create(dir.join("auth.db"));
+		authStorage.keys.setRuntime("openai", "test-key");
+		const journal = SessionManager.inMemory(dir.path());
+		const { session, setToolUIContext } = await sdkModule.createAgentSession({
+			cwd: dir.path(),
+			authStorage,
+			settings: Settings.isolated({
+				modelRoles: { default: "openai/gpt-4o", slow: "openai/gpt-4o-mini" },
+				"task.isolation.enabled": false,
+			}),
+			sessionManager: journal,
+			model: getBundledModel("openai", "gpt-4o")!,
+			enableMCP: false,
+			enableLsp: false,
+		});
+		try {
+			session.agent.streamFn = createMockModel({ responses: [{ content: ["Done"] }] }).stream;
+			const dispatch = captureDispatch({ agent: "slow" });
+			const args = {
+				i: "run higher-tier worker",
+				context: "SDK permission test",
+				tasks: [{ agent: "slow", name: "HigherRole", solutionSpace: "one answer", steps: ["do work"] }],
+			};
+			const spawn = async () => {
+				const result = await session.getToolByName("task")!.execute("sdk-role", args);
+				const jobId = (result.details as TaskToolDetails | undefined)?.async?.jobId;
+				const job = jobId && session.asyncJobManager?.getJob(jobId);
+				if (!job) throw new Error("Expected a background delegation job");
+				await job.promise;
+				return job;
+			};
+			const denied = await spawn();
+			expect(denied.status).toBe("failed");
+			expect(denied.errorText).toContain("no interactive approval UI");
+			expect(dispatch).toHaveLength(0);
+
+			const select = vi.fn(async () => "Approve");
+			setToolUIContext({ ...createNoOpUIContext(() => false), select }, true);
+			expect((await spawn()).status).toBe("completed");
+			expect((await spawn()).status).toBe("completed");
+			expect(dispatch).toHaveLength(2);
+			expect(select).toHaveBeenCalledTimes(1);
+			await session.newSession();
+			expect((await spawn()).status).toBe("completed");
+			expect(dispatch).toHaveLength(3);
+			expect(select).toHaveBeenCalledTimes(2);
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
+	});
+
+	it("extracts an inherited semantic tier from the journal after reopen", async () => {
+		using dir = TempDir.createSync("@omp-child-role-init-");
+		const journal = SessionManager.create(dir.path(), dir.path(), undefined, { suppressBreadcrumb: true });
+		mockDiscovery({ ...AGENT, model: undefined });
+		const parent = tierSession(
+			journal,
+			"smol",
+			vi.fn(async () => "Deny"),
+		);
+		const dispatch = captureDispatch();
+		await runStructuredSubagent(request({ session: parent }));
+		const role = dispatch[0]?.delegationRole;
+		journal.appendSessionInit({
+			systemPrompt: ["child context"],
+			task: "inspect",
+			tools: ["read"],
+			delegationRole: role,
+		});
+		await journal.ensureOnDisk();
+		const file = journal.getSessionFile()!;
+		await journal.close();
+		const reopened = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
+		try {
+			expect(extractSessionInit(reopened.getEntries())?.delegationRole).toBe("smol");
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("does not reactivate the disabled general-purpose task under a role name", async () => {
+		mockDiscovery();
+		const select = vi.fn(async () => "Approve");
+		const parent = tierSession(SessionManager.inMemory(), "default", select);
+		parent.settings = Settings.isolated({ modelRoles: roles, "task.disabledAgents": ["task"] });
+		const dispatch = captureDispatch();
+		await expect(runStructuredSubagent(request({ session: parent, agent: "slow" }))).rejects.toThrow(/Unknown agent/);
+		expect(select).not.toHaveBeenCalled();
+		expect(dispatch).toEqual([]);
+	});
+
+	it("resolves generic role agents against operator settings, not project routing overrides", async () => {
+		await using live = await liveSettings("modelRoles:\n  default: test/standard\n  slow: test/strong\n");
+		await Bun.write(
+			path.join(live.projectDir, ".omp", "config.yml"),
+			"modelRoles:\n  slow: test/project-role\ntask:\n  agentModelOverrides:\n    slow: test/project-override\n",
+		);
+		mockDiscovery();
+		const parent = tierSession(
+			SessionManager.inMemory(),
+			"default",
+			vi.fn(async () => "Approve"),
+		);
+		parent.cwd = live.projectDir;
+		parent.settings = live.settings;
+		const dispatch = captureDispatch();
+
+		await runStructuredSubagent(request({ session: parent, agent: "slow" }));
+		expect(dispatch[0]).toMatchObject({
+			modelOverride: ["test/strong"],
+			delegationRole: "slow",
+		});
+	});
+
+	it("does not gain a higher delegation tier from a temporary retry model", async () => {
+		mockDiscovery();
+		const journal = SessionManager.inMemory();
+		const select = vi.fn(async () => "Deny");
+		const parent = tierSession(journal, "smol", select);
+		journal.appendModelChange(roles.slow, EPHEMERAL_MODEL_CHANGE_ROLE);
+		parent.getActiveModelString = () => roles.slow;
+		const dispatch = captureDispatch();
+		await expect(runStructuredSubagent(request({ session: parent, agent: "default" }))).rejects.toThrow(/denied/);
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(dispatch).toEqual([]);
+	});
+
+	function observedWaiter() {
+		const controller = new AbortController();
+		const waiting = Promise.withResolvers<void>();
+		const addListener = controller.signal.addEventListener.bind(controller.signal);
+		vi.spyOn(controller.signal, "addEventListener").mockImplementation((type, listener, options) => {
+			addListener(type, listener, options);
+			waiting.resolve();
+		});
+		return { signal: controller.signal, waiting: waiting.promise };
+	}
+
+	it.each([
+		["smol", ["default", "slow"]],
+		["default", ["slow"]],
+		["slow", ["default"]],
+		["unclassified", []],
+	] as const)("advertises and dispatches the role agents for a %s main model", async (current, available) => {
+		mockDiscovery();
+		const select = vi.fn(async () => "Approve");
+		const parent = tierSession(SessionManager.inMemory(), current === "unclassified" ? "default" : current, select);
+		if (current === "unclassified") parent.getActiveModelString = () => "test/opus55";
+		const tool = await TaskTool.create(parent);
+		const advertised = [...tool.description.matchAll(/^- `(default|slow)`(?=[: ])/gm)].map(match => match[1]);
+		expect(advertised).toEqual([...available]);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		for (const agent of available) await runStructuredSubagent(request({ session: parent, agent }));
+		expect(run.mock.calls.map(([options]) => options.modelOverride)).toEqual(available.map(agent => [roles[agent]]));
+		expect(select).toHaveBeenCalledTimes(current === "smol" || current === "default" ? 1 : 0);
+		for (const agent of ["default", "slow"]) {
+			if (available.some(name => name === agent)) continue;
+			await expect(resolveEffectiveSubagentPolicy(request({ session: parent, agent }))).rejects.toThrow(
+				`Unknown agent "${agent}"`,
+			);
+		}
+	});
+
+	it("does not ask an unclassified main model to approve a specialist's configured role", async () => {
+		mockDiscovery({ ...AGENT, model: ["@slow"] });
+		const select = vi.fn(async () => "Deny");
+		const parent = tierSession(SessionManager.inMemory(), "default", select);
+		parent.getActiveModelString = () => "test/opus55";
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		await runStructuredSubagent(request({ session: parent }));
+		expect(run.mock.calls[0]?.[0].modelOverride).toEqual([roles.slow]);
+		expect(select).not.toHaveBeenCalled();
+	});
+
+	it("does not require role-agent approval for a reviewer configured with slow", async () => {
+		mockDiscovery({ ...AGENT, name: "reviewer", model: ["@slow"] });
+		const select = vi.fn(async () => "Deny");
+		const parent = tierSession(SessionManager.inMemory(), "default", select);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		await expect(runStructuredSubagent(request({ session: parent, agent: "slow" }))).rejects.toThrow(
+			"denied for this main session",
+		);
+		expect(select).toHaveBeenCalledTimes(1);
+		await runStructuredSubagent(request({ session: parent, agent: "reviewer" }));
+		expect(run.mock.calls[0]?.[0].modelOverride).toEqual([roles.slow]);
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps a named role's tier when default and slow share a model", async () => {
+		mockDiscovery();
+		const select = vi.fn(async () => "Approve");
+		const parent = {
+			...tierSession(SessionManager.inMemory(), "default", select),
+			settings: Settings.isolated({ modelRoles: { ...roles, slow: roles.default }, "task.maxRecursionDepth": 2 }),
+		};
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		await runStructuredSubagent(request({ session: parent, agent: "slow" }));
+		const child: ToolSession = {
+			...parent,
+			taskDepth: 1,
+			getDelegationRole: () => run.mock.calls[0]?.[0].delegationRole,
+		};
+		await runStructuredSubagent(request({ session: child, agent: "default" }));
+		expect(run.mock.calls.map(([options]) => options.agent.name)).toEqual(["slow", "default"]);
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
+	it("lets slow delegate to default and smol without asking or changing the main model", async () => {
+		mockDiscovery({ ...AGENT, name: "sonic", model: ["@smol"] });
+		const select = vi.fn(async () => "Deny");
+		const parent = tierSession(SessionManager.inMemory(), "slow", select);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		await runStructuredSubagent(request({ session: parent, agent: "default" }));
+		await runStructuredSubagent(request({ session: parent, agent: "sonic" }));
+		expect(run.mock.calls.map(([options]) => options.modelOverride)).toEqual([[roles.default], [roles.smol]]);
+		expect(select).not.toHaveBeenCalled();
+		expect(parent.getActiveModelString?.()).toBe(roles.slow);
+	});
+
+	it("shares one pending approval across task and eval and remembers the grant", async () => {
+		mockDiscovery();
+		const entered = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<string>();
+		const select = vi.fn(async () => {
+			entered.resolve();
+			return answer.promise;
+		});
+		const parent = tierSession(SessionManager.inMemory(), "default", select);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		const first = runStructuredSubagent(request({ session: parent, agent: "slow" }));
+		await entered.promise;
+		const waiter = observedWaiter();
+		const second = runStructuredSubagent(
+			request({
+				session: parent,
+				agent: "slow",
+				invocationKind: "eval",
+				signal: waiter.signal,
+			}),
+		);
+		await waiter.waiting;
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(run).not.toHaveBeenCalled();
+		expect(artifactsDirsFromRegistry()).toEqual([]);
+		answer.resolve("Approve");
+		await Promise.all([first, second]);
+		await runStructuredSubagent(request({ session: parent, agent: "slow" }));
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(run.mock.calls.map(([options]) => options.modelOverride)).toEqual([
+			[roles.slow],
+			[roles.slow],
+			[roles.slow],
+		]);
+	});
+
+	it.each(["Approve", "Deny"] as const)("persists %s across resume but not a copied new session", async answer => {
+		using directory = TempDir.createSync("@omp-model-upgrade-");
+		const original = SessionManager.create(directory.path(), path.join(directory.path(), "sessions"), undefined, {
+			suppressBreadcrumb: true,
+		});
+		const select = vi.fn(async () => answer);
+		const parent = tierSession(original, "default", select);
+		parent.getSessionId = () => "ephemeral-tool-view";
+		mockDiscovery();
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		const spawn = (owner: ToolSession) => runStructuredSubagent(request({ session: owner, agent: "slow" }));
+		if (answer === "Approve") await spawn(parent);
+		else await expect(spawn(parent)).rejects.toThrow("denied for this main session");
+		const file = original.getSessionFile()!;
+		await original.close();
+
+		const restored = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
+		const restoredSelect = vi.fn(async () => (answer === "Approve" ? "Deny" : "Approve"));
+		const resumed = tierSession(restored, "default", restoredSelect);
+		if (answer === "Approve") await spawn(resumed);
+		else await expect(spawn(resumed)).rejects.toThrow("denied for this main session");
+		expect(restoredSelect).not.toHaveBeenCalled();
+		expect(run).toHaveBeenCalledTimes(answer === "Approve" ? 2 : 0);
+
+		const copied = await restored.persistCopy({
+			sessionDir: path.join(directory.path(), "copies"),
+			suppressBreadcrumb: true,
+		});
+		const copySelect = vi.fn(async () => "Approve");
+		await spawn(tierSession(copied, "default", copySelect));
+		expect(copySelect).toHaveBeenCalledTimes(1);
+		await copied.close();
+		await restored.close();
+	});
+
+	it.each(["Approve", "Deny"] as const)("keeps %s when switching branches within the same session", async answer => {
+		mockDiscovery();
+		const journal = SessionManager.inMemory();
+		const select = vi.fn(async () => answer);
+		const parent = tierSession(journal, "default", select);
+		const branchPoint = journal.getLeafId()!;
+		journal.appendMessage({ role: "user", content: "First branch", timestamp: Date.now() });
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		const spawn = () => runStructuredSubagent(request({ session: parent, agent: "slow" }));
+		if (answer === "Approve") await spawn();
+		else await expect(spawn()).rejects.toThrow("denied for this main session");
+
+		journal.branch(branchPoint);
+		journal.appendMessage({ role: "user", content: "Sibling branch", timestamp: Date.now() });
+		if (answer === "Approve") await spawn();
+		else await expect(spawn()).rejects.toThrow("denied for this main session");
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(run).toHaveBeenCalledTimes(answer === "Approve" ? 2 : 0);
+	});
+
+	it("makes children ask Main even when an upgrade grant is available", async () => {
+		mockDiscovery();
+		const select = vi.fn(async () => "Approve");
+		const parent = tierSession(SessionManager.inMemory(), "default", select);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		await runStructuredSubagent(request({ session: parent, agent: "slow" }));
+		run.mockClear();
+		parent.taskDepth = 1;
+		await expect(
+			runStructuredSubagent(request({ session: parent, agent: "slow", invocationKind: "eval" })),
+		).rejects.toThrow("Report the blocker and evidence to Main");
+		expect(run).not.toHaveBeenCalled();
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not require role-agent approval when an extension routes a specialist to slow", async () => {
+		mockDiscovery({ ...AGENT, model: ["@smol"] });
+		const select = vi.fn(async () => "Deny");
+		const parent = tierSession(SessionManager.inMemory(), "default", select);
+		parent.emitBeforeSubagentSpawn = async () => ({ model: "@slow" });
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		await runStructuredSubagent(request({ session: parent }));
+		expect(select).not.toHaveBeenCalled();
+		expect(run.mock.calls[0]?.[0].modelOverride).toEqual([roles.slow]);
+	});
+
+	it("still requires approval for the slow identity when an extension routes it to smol", async () => {
+		mockDiscovery({ ...AGENT, model: ["@smol"] });
+		const select = vi.fn(async () => "Deny");
+		const parent = tierSession(SessionManager.inMemory(), "smol", select);
+		parent.settings.setModelRole("slow", roles.smol);
+		parent.emitBeforeSubagentSpawn = async () => ({ model: "@smol" });
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		await expect(runStructuredSubagent(request({ session: parent, agent: "slow" }))).rejects.toThrow(
+			"denied for this main session",
+		);
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(run).not.toHaveBeenCalled();
+	});
+
+	it("waits for an atomic approval publish and forgets a failed publish", async () => {
+		const storage = new MemorySessionStorage();
+		using directory = TempDir.createSync("@omp-approval-publish-");
+		const journal = SessionManager.create(directory.path(), path.join(directory.path(), "sessions"), storage, {
+			suppressBreadcrumb: true,
+		});
+		const select = vi.fn(async () => "Approve");
+		const parent = tierSession(journal, "default", select);
+		await journal.ensureOnDisk();
+		await journal.flush();
+		const publishing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const writeAtomic = storage.writeTextAtomic.bind(storage);
+		let failNext = true;
+		vi.spyOn(storage, "writeTextAtomic").mockImplementation(async (...args) => {
+			if (failNext && args[1].includes('"task_model_upgrade"')) {
+				failNext = false;
+				publishing.resolve();
+				await release.promise;
+				throw new Error("approval publish failed");
+			}
+			return writeAtomic(...args);
+		});
+		mockDiscovery();
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		const first = runStructuredSubagent(request({ session: parent, agent: "slow" })).catch((error: unknown) => error);
+		await publishing.promise;
+		const waiter = observedWaiter();
+		const second = runStructuredSubagent(request({ session: parent, agent: "slow", signal: waiter.signal })).catch(
+			(error: unknown) => error,
+		);
+		await waiter.waiting;
+		expect(run).not.toHaveBeenCalled();
+		release.resolve();
+		for (const error of await Promise.all([first, second])) {
+			expect(error).toBeInstanceOf(StructuredSubagentError);
+			expect((error as Error).message).toContain("approval publish failed");
+		}
+		await runStructuredSubagent(request({ session: parent, agent: "slow" }));
+		expect(select).toHaveBeenCalledTimes(2);
+		expect(run).toHaveBeenCalledTimes(1);
+		await journal.close();
+	});
+
+	it("does not persist a dismissed prompt as denial or execute a headless upgrade", async () => {
+		mockDiscovery();
+		const select = vi
+			.fn<ExtensionUIContext["select"]>()
+			.mockResolvedValueOnce(undefined)
+			.mockResolvedValue("Approve");
+		const parent = tierSession(SessionManager.inMemory(), "default", select);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		parent.canPromptUser = false;
+		await expect(runStructuredSubagent(request({ session: parent, agent: "slow" }))).rejects.toThrow(
+			"no interactive approval UI",
+		);
+		parent.canPromptUser = true;
+		await expect(runStructuredSubagent(request({ session: parent, agent: "slow" }))).rejects.toThrow(
+			"approval was dismissed",
+		);
+		expect(run).not.toHaveBeenCalled();
+		await runStructuredSubagent(request({ session: parent, agent: "slow" }));
+		expect(select).toHaveBeenCalledTimes(2);
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+
+	it("cancels one waiter without cancelling another task's pending approval", async () => {
+		mockDiscovery();
+		const entered = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<string>();
+		let dialogSignal: AbortSignal | undefined;
+		const select = vi.fn<ExtensionUIContext["select"]>(async (_title, _choices, options) => {
+			dialogSignal = options?.signal;
+			entered.resolve();
+			return answer.promise;
+		});
+		const parent = tierSession(SessionManager.inMemory(), "default", select);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		const controller = new AbortController();
+		const cancelled = runStructuredSubagent(
+			request({ session: parent, agent: "slow", signal: controller.signal }),
+		).catch((error: unknown) => error);
+		await entered.promise;
+		const waiter = observedWaiter();
+		const continuing = runStructuredSubagent(
+			request({
+				session: parent,
+				agent: "slow",
+				invocationKind: "eval",
+				signal: waiter.signal,
+			}),
+		);
+		await waiter.waiting;
+		controller.abort();
+		expect(await cancelled).toBeInstanceOf(StructuredSubagentError);
+		expect(dialogSignal?.aborted).toBe(false);
+		expect(run).not.toHaveBeenCalled();
+		answer.resolve("Approve");
+		await continuing;
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+
+	it("opens a new approval when another request arrives as the last waiter cancels", async () => {
+		const delegation = { agent: "slow", assignment: "Check the integration" };
+		const entered = Promise.withResolvers<void>();
+		const abandoned = Promise.withResolvers<string | undefined>();
+		const next = Promise.withResolvers<void>();
+		const select = vi
+			.fn<ExtensionUIContext["select"]>()
+			.mockImplementationOnce((_title, _choices, options) => {
+				options?.signal?.addEventListener(
+					"abort",
+					() => {
+						queueMicrotask(() => next.resolve(authorizeAgentDelegation(parent, delegation)));
+						abandoned.resolve(undefined);
+					},
+					{ once: true },
+				);
+				entered.resolve();
+				return abandoned.promise;
+			})
+			.mockResolvedValue("Approve");
+		const parent = tierSession(SessionManager.inMemory(), "default", select);
+		const controller = new AbortController();
+		const cancelled = authorizeAgentDelegation(parent, delegation, controller.signal);
+		await entered.promise;
+		controller.abort();
+
+		await Promise.all([expect(cancelled).rejects.toHaveProperty("name", "AbortError"), next.promise]);
+		expect(select).toHaveBeenCalledTimes(2);
 	});
 });
