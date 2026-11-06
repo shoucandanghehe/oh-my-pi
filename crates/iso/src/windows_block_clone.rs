@@ -41,12 +41,9 @@ mod imp {
 	// winnt.h
 	const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 
-	pub fn start(lower: &Path, merged: &Path) -> IsoResult<()> {
-		clone_tree(lower, merged, &[])
-	}
-
 	pub fn clone_tree(lower: &Path, merged: &Path, skip: &[&std::ffi::OsStr]) -> IsoResult<()> {
 		let lower = tree::canonical_existing_dir(lower, "block-clone source", IsoError::other)?;
+		tree::relative_exclusions(&lower, merged, &[])?;
 		ensure_block_clone_supported(&lower, merged)?;
 		tree::prepare_destination(merged, "block clone", remove_path)?;
 		let result = (|| {

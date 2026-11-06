@@ -85,6 +85,24 @@ describe.skipIf(process.platform === "win32")("resume picker across git worktree
 		expect(await SessionManager.isStrandedIn(listed, repo)).toBe(false);
 	});
 
+	it("finds subfolder-owned worktree sessions in both directions and after removal", async () => {
+		process.env.OMP_WORKTREE_DIR = ".worktrees";
+		const cwd = path.join(repo, "pkg");
+		const stayed = await answeredSession(cwd);
+		const moved = await answeredSession(cwd, false);
+		const settings = Settings.isolated({ "ovnfs.path": "/nonexistent/ovnfs" });
+		const worktree = await createSessionWorktree(cwd, settings, "wt/subfolder");
+		await moved.moveTo(worktree.path);
+		await moved.close();
+		const expected = [moved.getSessionId(), stayed.getSessionId()].sort();
+		expect(await pickerIds(cwd)).toEqual(expected);
+		expect(await pickerIds(worktree.path)).toEqual(expected);
+		await $`git worktree remove --force ${worktree.path} && git worktree prune`.cwd(repo).quiet();
+		const listed = (await picker(cwd)).find(session => session.id === moved.getSessionId())!;
+		expect(listed.cwd).toBe(worktree.path);
+		expect(await SessionManager.isStrandedIn(listed, cwd)).toBe(true);
+	});
+
 	it.each([
 		{
 			name: "a removed worktree's session listed and relocates it into the checkout",

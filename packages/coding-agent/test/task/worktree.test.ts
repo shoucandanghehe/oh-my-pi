@@ -18,6 +18,7 @@ import {
 	type WorktreeBaseline,
 } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import { readRetainedMountBackend } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import { type IsolationWorkspace, nativeWorkspace } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
@@ -29,7 +30,7 @@ const posixNonRoot = !isWindows && process.getuid?.() !== 0;
 // Identity (CI has none), verbatim line endings (Git for Windows autocrlf), and no auto
 // maintenance (its transient locks race the fs.cp fixture copies).
 const REPO_CONFIG =
-	"[core]\n\tautocrlf = false\n[user]\n\temail = test@example.com\n\tname = Test User\n[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n";
+	"[core]\n\tautocrlf = false\n[user]\n\temail = test@example.com\n\tname = Test User\n[commit]\n\tgpgsign = false\n[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n";
 
 const GIT_ENV = {
 	...process.env,
@@ -224,15 +225,166 @@ describe("worktree isolation helpers", () => {
 
 		afterAll(() => removeWithRetries(repo));
 
+		it("captures untracked work and nested repos when the storage base is an ancestor of the workspace", async () => {
+			const savedEnv = process.env.OMP_WORKTREE_DIR;
+			const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "omp-capture-worktrees-"));
+			tempDirs.push(worktreeBase);
+			delete process.env.OMP_WORKTREE_DIR;
+			setWorktreesDir(worktreeBase);
+			let isolation: IsolationWorkspace | undefined;
+			try {
+				isolation = await nativeWorkspace(natives.IsoBackendKind.Rcopy)(repo, "ancestor-base", repo);
+				const baseline = await captureIsolationBaseline(isolation.dir, repo);
+				await Bun.write(path.join(isolation.dir, "new.txt"), "recover this work\n");
+				const delta = await captureDeltaPatch(isolation.dir, baseline);
+				expect(delta.rootPatch).toContain("new.txt");
+				expect(delta.rootPatch).toContain("+recover this work");
+				const nested = path.join(isolation.dir, "nested");
+				await fs.mkdir(nested);
+				await initRepo(nested);
+				await runGit(nested, [
+					"-c",
+					"user.name=Test",
+					"-c",
+					"user.email=test@example.com",
+					"commit",
+					"--allow-empty",
+					"-qm",
+					"nested",
+				]);
+				expect((await captureBaseline(isolation.dir)).nested.map(entry => entry.relativePath)).toEqual(["nested"]);
+			} finally {
+				await isolation?.cleanup();
+				setWorktreesDir(undefined);
+				if (savedEnv === undefined) delete process.env.OMP_WORKTREE_DIR;
+				else process.env.OMP_WORKTREE_DIR = savedEnv;
+			}
+		});
+
+		it("does not report deletions for unchanged managed storage inside a nested repository", async () => {
+			const savedEnv = process.env.OMP_WORKTREE_DIR;
+			delete process.env.OMP_WORKTREE_DIR;
+			setWorktreesDir(".worktrees");
+			const nested = path.join(repo, "nested-storage");
+			try {
+				await fs.mkdir(nested);
+				await initRepo(nested);
+				await runGit(nested, [
+					"-c",
+					"user.name=Test",
+					"-c",
+					"user.email=test@example.com",
+					"commit",
+					"--allow-empty",
+					"-qm",
+					"nested",
+				]);
+				await Bun.write(path.join(nested, ".worktrees", "previous", "keep.txt"), "unchanged workspace\n");
+				const baseline = await captureIsolationBaseline(repo, repo);
+				expect(baseline.nested.map(entry => entry.relativePath)).toEqual(["nested-storage"]);
+				expect(await captureDeltaPatch(repo, baseline)).toEqual({ rootPatch: "", nestedPatches: [] });
+				expect(await Bun.file(path.join(nested, ".worktrees", "previous", "keep.txt")).text()).toBe(
+					"unchanged workspace\n",
+				);
+			} finally {
+				setWorktreesDir(undefined);
+				if (savedEnv === undefined) delete process.env.OMP_WORKTREE_DIR;
+				else process.env.OMP_WORKTREE_DIR = savedEnv;
+				await fs.rm(nested, { recursive: true, force: true });
+			}
+		});
+
+		it("places nested isolation under each owning cwd without copying or capturing managed worktrees", async () => {
+			const savedEnv = process.env.OMP_WORKTREE_DIR;
+			delete process.env.OMP_WORKTREE_DIR;
+			setWorktreesDir(".worktrees");
+			const cwd = path.join(repo, "pkg");
+			await Bun.write(path.join(cwd, "local.txt"), "local content\n");
+			const previous = path.join(cwd, ".worktrees", "previous", "keep.txt");
+			await Bun.write(previous, "existing workspace\n");
+			let parent: IsolationWorkspace | undefined;
+			let child: IsolationWorkspace | undefined;
+			let retainedChildDir: string | undefined;
+			const open = nativeWorkspace(natives.IsoBackendKind.Rcopy);
+			try {
+				parent = await open(repo, "relative-parent", cwd);
+				expect(path.dirname(path.dirname(parent.dir))).toBe(path.join(cwd, ".worktrees"));
+				expect(await Bun.file(path.join(parent.dir, "pkg", "local.txt")).text()).toBe("local content\n");
+				expect(await Bun.file(path.join(parent.dir, "pkg", ".worktrees", "previous", "keep.txt")).exists()).toBe(
+					false,
+				);
+				const baseline = await captureIsolationBaseline(parent.dir, repo);
+				child = await open(parent.dir, "relative-child", parent.dir);
+				expect(path.dirname(path.dirname(child.dir))).toBe(path.join(parent.dir, ".worktrees"));
+				expect(await Bun.file(path.join(child.dir, "merged.txt")).text()).toBe("base version\n");
+				expect((await captureBaseline(parent.dir)).nested).toEqual([]);
+				expect(await captureDeltaPatch(parent.dir, baseline)).toEqual({ rootPatch: "", nestedPatches: [] });
+				expect(await Bun.file(previous).text()).toBe("existing workspace\n");
+				await Bun.write(path.join(child.dir, "recover.txt"), "retained child work\n");
+				retainedChildDir = (await child.retain()).dir;
+				await expect(parent.cleanup()).rejects.toThrow("still contains nested worktrees");
+				expect((await parent.retain()).dir).toBe(parent.dir);
+				await expect(open(repo, "relative-parent", cwd)).rejects.toThrow("still contains nested worktrees");
+				expect(await Bun.file(path.join(retainedChildDir, "recover.txt")).text()).toBe("retained child work\n");
+			} finally {
+				if (retainedChildDir) {
+					await cleanupIsolation({
+						mergedDir: retainedChildDir,
+						backend: natives.IsoBackendKind.Rcopy,
+						fellBack: false,
+						fallbackReason: null,
+					});
+				} else await child?.cleanup();
+				await parent?.cleanup();
+				setWorktreesDir(undefined);
+				if (savedEnv === undefined) delete process.env.OMP_WORKTREE_DIR;
+				else process.env.OMP_WORKTREE_DIR = savedEnv;
+				await fs.rm(cwd, { recursive: true, force: true });
+			}
+		});
+
+		it("keeps a retained child at its recovery path when its owner is a parent subdirectory", async () => {
+			await withRcopyIsolation(async () => {
+				setWorktreesDir(".worktrees");
+				const source = await createGitRepo({ "pkg/.gitignore": ".worktrees/\n" });
+				const open = nativeWorkspace(natives.IsoBackendKind.Rcopy);
+				const parent = await open(source, "parent", source);
+				const pkg = path.join(parent.dir, "pkg");
+				const child = await open(parent.dir, "child", pkg);
+				await Bun.write(path.join(child.dir, "recover.txt"), "child edits\n");
+				const retained = await child.retain();
+				expect(path.dirname(path.dirname(retained.dir))).toBe(path.join(pkg, ".worktrees"));
+
+				await expect(open(source, "parent", source)).rejects.toThrow("still contains nested worktrees");
+				await expect(parent.cleanup()).rejects.toThrow("still contains nested worktrees");
+				expect((await parent.retain()).dir).toBe(parent.dir);
+				expect(await Bun.file(path.join(retained.dir, "recover.txt")).text()).toBe("child edits\n");
+			});
+		});
+
+		it("does not protect an unrelated workspace reached only through a directory link", async () => {
+			await withRcopyIsolation(async () => {
+				setWorktreesDir(".worktrees");
+				const source = await createGitRepo({ "pkg/base.txt": "base\n" });
+				const open = nativeWorkspace(natives.IsoBackendKind.Rcopy);
+				const parent = await open(source, "parent", source);
+				await fs.symlink(source, path.join(parent.dir, "pkg", "link"), isWindows ? "junction" : "dir");
+				await parent.cleanup();
+				expect(await Bun.file(path.join(parent.dir, "pkg", "base.txt")).exists()).toBe(false);
+				expect(await Bun.file(path.join(source, "pkg", "base.txt")).text()).toBe("base\n");
+			});
+		});
+
 		it("retries path-unavailable backends and keeps isolation paths compact", async () => {
 			await withRcopyIsolation(async () => {
 				const unavailable = new Error("ISO_UNAVAILABLE: btrfs source is not a subvolume");
 				const { Btrfs, Rcopy } = natives.IsoBackendKind;
 				const isoResolve = vi.spyOn(natives, "isoResolve").mockResolvedValue(resolution(Btrfs, Rcopy));
+				const start = natives.isoStart;
 				const isoStart = vi
 					.spyOn(natives, "isoStart")
 					.mockRejectedValueOnce(unavailable)
-					.mockResolvedValueOnce(undefined);
+					.mockImplementationOnce(start);
 				vi.spyOn(natives, "isoIsUnavailableError").mockImplementation(message =>
 					message.startsWith("ISO_UNAVAILABLE:"),
 				);
