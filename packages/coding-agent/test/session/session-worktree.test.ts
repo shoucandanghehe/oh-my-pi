@@ -137,6 +137,7 @@ describe("session worktree helpers (real git and ovnfs checkouts)", () => {
 		setWorktreesDir(path.join(root, "wt"));
 		git(repo, "init", "-q", "-b", "main");
 		git(repo, "config", "core.autocrlf", "false");
+		git(repo, "config", "commit.gpgsign", "false");
 		await Bun.write(path.join(repo, "tracked.txt"), "base\n");
 		git(repo, "add", ".");
 		git(repo, "commit", "-q", "-m", "init");
@@ -189,6 +190,26 @@ describe("session worktree helpers (real git and ovnfs checkouts)", () => {
 
 	const create = ({ keepChanges = true, name = branch, backend = "git" as "git" | "ovnfs" } = {}) =>
 		createSessionWorktree(repo, settings[backend], name, { keepChanges });
+
+	it("resolves relative storage from the supplied cwd and protects nested worktrees", async () => {
+		setWorktreesDir(".worktrees");
+		const cwd = path.join(repo, "pkg");
+		await fs.mkdir(cwd);
+		await Bun.write(path.join(cwd, "local.txt"), "keep local content\n");
+		const previous = path.join(cwd, ".worktrees", "previous", "keep.txt");
+		await Bun.write(previous, "existing worktree\n");
+		const first = await createSessionWorktree(cwd, settings.git, "wt/first");
+		expect(path.dirname(first.path)).toBe(path.join(cwd, ".worktrees"));
+		expect(await Bun.file(path.join(first.path, "pkg", "local.txt")).text()).toBe("keep local content\n");
+		expect(await exists(path.join(first.path, "pkg", ".worktrees"))).toBe(false);
+		const second = await createSessionWorktree(first.path, settings.git, "wt/second");
+		expect(path.dirname(second.path)).toBe(path.join(first.path, ".worktrees"));
+		await expect(removeSessionWorktree(first, true)).rejects.toThrow(/nested worktrees/);
+		expect(await exists(second.path)).toBe(true);
+		expect(await Bun.file(previous).text()).toBe("existing worktree\n");
+		await removeSessionWorktree(second, false);
+		await removeSessionWorktree(first, false);
+	});
 
 	it("offers a worktree only in a primary checkout with commits", async () => {
 		const plain = path.join(root, "plain");
@@ -460,16 +481,22 @@ describe("session worktree helpers (real git and ovnfs checkouts)", () => {
 		expect(await canAutoCreateWorktree(wt.path, settings.ovnfs)).toBe(false);
 
 		const output = vi.spyOn(console, "log").mockImplementation(() => {});
-		await listWorktrees({ json: true });
+		await listWorktrees({ cwd: repo, json: true });
 		expect(JSON.parse(output.mock.calls.at(-1)?.[0])).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({ path: wt.path, kind: "ovnfs" }),
 				expect.objectContaining({ path: native.path, kind: "pr-checkout" }),
 			]),
 		);
-		expect(await clearWorktrees({ all: true, json: true, dryRun: true })).toEqual({ removed: 0, failed: 0 });
+		expect(await clearWorktrees({ cwd: repo, all: true, json: true, dryRun: true })).toEqual({
+			removed: 0,
+			failed: 0,
+		});
 		expect(await exists(wt.path)).toBe(true);
-		expect(await clearWorktrees({ all: true, json: true, dryRun: false })).toEqual({ removed: 2, failed: 0 });
+		expect(await clearWorktrees({ cwd: repo, all: true, json: true, dryRun: false })).toEqual({
+			removed: 2,
+			failed: 0,
+		});
 		expect(await exists(wt.path)).toBe(false);
 		expect(await exists(native.path)).toBe(false);
 
