@@ -1,9 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { getWorktreeDir, hashPath } from "@oh-my-pi/pi-utils";
+import { getWorktreeDir, hashPath, relativePathWithinRoot } from "@oh-my-pi/pi-utils";
 import { cfgIsolationBackend, cfgWorktreeClone } from "../task/settings";
-import { parseIsolationBackend } from "../task/worktree";
+import { hasNestedWorktrees, parseIsolationBackend } from "../task/worktree";
 import type { WorktreeBackend } from "./backend";
 import { managedGitWorktrees } from "./git-managed";
 import { resolveAvailableWorktreePath } from "./paths";
@@ -13,7 +13,7 @@ export const gitWorktree: WorktreeBackend = {
 	async create({ repository, settings, branch, sourceCwd, baseCommit, keptChanges }) {
 		const primaryRoot = repository.primaryRoot();
 		const slug = branch.replaceAll(/[^A-Za-z0-9._-]+/g, "-");
-		const basePath = getWorktreeDir(`${slug}-${hashPath(primaryRoot)}`);
+		const basePath = getWorktreeDir(sourceCwd, `${slug}-${hashPath(primaryRoot)}`);
 		const worktreePath = await resolveAvailableWorktreePath(basePath, await repository.worktrees());
 		await fs.mkdir(path.dirname(worktreePath), { recursive: true });
 
@@ -23,6 +23,7 @@ export const gitWorktree: WorktreeBackend = {
 			clone: cfgWorktreeClone.get(settings),
 			backend: parseIsolationBackend(cfgIsolationBackend.get(settings)),
 			keepChanges: keptChanges,
+			excludePaths: [path.dirname(basePath)],
 		});
 		return {
 			path: await fs.realpath(worktreePath),
@@ -44,6 +45,12 @@ export const gitWorktree: WorktreeBackend = {
 	},
 	async remove(wt, moved) {
 		const repository = vcs.requireGit(wt.sourceCwd);
+		if (
+			(await hasNestedWorktrees(wt.path)) ||
+			(await repository.worktrees()).some(({ path }) => !!relativePathWithinRoot(wt.path, path))
+		) {
+			throw new Error(`Kept ${wt.path} because it still contains nested worktrees; clear those first.`);
+		}
 		if (!(await repository.worktreeRemove(wt.path, true))) {
 			throw new Error(`Failed to remove worktree ${wt.path}; branch '${wt.branch}' kept.`);
 		}
