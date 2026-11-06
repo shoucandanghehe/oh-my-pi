@@ -3,13 +3,17 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
-import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
+import { clearWorktrees, listWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
 import {
 	ISOLATION_OWNER_FILE,
 	RETAINED_BACKEND_FILE,
 	writeIsolationOwner,
 	writeRetainedBackend,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import * as ovnfsClient from "@oh-my-pi/pi-coding-agent/ovnfs/client";
+import * as ovnfsDaemon from "@oh-my-pi/pi-coding-agent/ovnfs/daemon";
+import { OVNFS_CHECKOUT_FILE } from "@oh-my-pi/pi-coding-agent/ovnfs/task-record";
+import { ovnfsWorkspace } from "@oh-my-pi/pi-coding-agent/task/ovnfs";
 import { setWorktreesDir } from "@oh-my-pi/pi-utils";
 
 // #6761: `omp worktree clear` (no `--all`) deletes only task-isolation sandboxes whose owner is gone;
@@ -50,7 +54,7 @@ describe("worktree clear task-isolation ownership", () => {
 		return dir;
 	}
 
-	const clear = () => clearWorktrees({ all: false, dryRun: false, json: true });
+	const clear = () => clearWorktrees({ cwd: base, all: false, dryRun: false, json: true });
 	const exists = (p: string): Promise<boolean> =>
 		fs.stat(p).then(
 			() => true,
@@ -127,5 +131,71 @@ describe("worktree clear task-isolation ownership", () => {
 		if (stop === "fail") expect(failed).toBe(1);
 		expect(await Bun.file(path.join(retained, "m", "work.txt")).exists()).toBe(kept);
 		expect(await exists(retained)).toBe(kept);
+	});
+
+	it("does not traverse a retained child mount when reclaiming its orphan parent", async () => {
+		setWorktreesDir(".worktrees");
+		const cwd = path.join(base, "owner");
+		const parent = path.join(cwd, ".worktrees", "tparent");
+		const child = path.join(parent, "m", ".worktrees", "tchild.retained", "m");
+		await Bun.write(path.join(child, "work.txt"), "recoverable child work\n");
+		await writeRetainedBackend(path.dirname(child), natives.IsoBackendKind.Overlayfs);
+		const stop = vi.spyOn(natives, "isoStop").mockResolvedValue();
+		expect(await clearWorktrees({ cwd, all: false, dryRun: false, json: true })).toEqual({ removed: 0, failed: 1 });
+		expect(stop).not.toHaveBeenCalled();
+		expect(await Bun.file(path.join(child, "work.txt")).text()).toBe("recoverable child work\n");
+	});
+
+	it("retains an ovnfs checkout with nested worktrees while reusing its recovery slot", async () => {
+		setWorktreesDir(".worktrees");
+		const cwd = path.join(base, "owner");
+		const checkout = path.join(base, "daemon", "parent");
+		const replacement = path.join(base, "daemon", "replacement");
+		await fs.mkdir(checkout, { recursive: true });
+		vi.spyOn(ovnfsDaemon, "startDaemon").mockResolvedValue({
+			socket: "fixture.socket",
+		});
+		const call = vi
+			.spyOn(ovnfsClient, "callSocket")
+			.mockResolvedValueOnce({ checkout: { name: "parent", path: checkout } })
+			.mockResolvedValue({ checkout: { name: "replacement", path: replacement } });
+		const open = ovnfsWorkspace("fixture-ovnfs");
+		await open(path.join(base, "source"), "parent", cwd);
+		const storage = path.join(cwd, ".worktrees");
+		const [entry] = await fs.readdir(storage);
+		const slot = path.join(storage, entry!);
+		await Bun.write(path.join(checkout, ".worktrees", "child", "m", "work.txt"), "recoverable ovnfs child\n");
+		expect(await clearWorktrees({ cwd, all: true, dryRun: false, json: true })).toEqual({ removed: 0, failed: 1 });
+		await open(path.join(base, "source"), "parent", cwd);
+		expect(call.mock.calls.map(args => args[1])).toEqual(["new", "new"]);
+		const [retained] = (await fs.readdir(storage)).filter(name => name.startsWith(`${entry}.retained-`));
+		expect((await Bun.file(path.join(storage, retained!, OVNFS_CHECKOUT_FILE)).json()).dir).toBe(checkout);
+		expect((await Bun.file(path.join(slot, OVNFS_CHECKOUT_FILE)).json()).dir).toBe(replacement);
+		expect(await Bun.file(path.join(checkout, ".worktrees", "child", "m", "work.txt")).text()).toBe(
+			"recoverable ovnfs child\n",
+		);
+	});
+
+	it("lists and clears only the relative base of the supplied cwd", async () => {
+		setWorktreesDir(".worktrees");
+		const first = path.join(base, "first");
+		const second = path.join(base, "second");
+		const orphan = path.join(first, ".worktrees", "orphan");
+		const untouched = path.join(second, ".worktrees", "orphan");
+		await fs.mkdir(orphan, { recursive: true });
+		await fs.mkdir(untouched, { recursive: true });
+		const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await listWorktrees({ cwd: first, json: true });
+		expect(JSON.parse(log.mock.calls.at(-1)![0])).toEqual([expect.objectContaining({ path: orphan, kind: "empty" })]);
+		await clearWorktrees({ cwd: first, all: false, dryRun: true, json: true });
+		expect(JSON.parse(log.mock.calls.at(-1)![0])).toEqual({ wouldRemove: [orphan] });
+		expect(await fs.stat(orphan).then(stat => stat.isDirectory())).toBe(true);
+		expect(await clearWorktrees({ cwd: first, all: false, dryRun: false, json: true })).toEqual({
+			removed: 1,
+			failed: 0,
+		});
+		await expect(fs.stat(orphan)).rejects.toThrow();
+		expect(await fs.stat(untouched).then(stat => stat.isDirectory())).toBe(true);
 	});
 });
