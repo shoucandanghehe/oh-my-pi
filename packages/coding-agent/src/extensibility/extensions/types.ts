@@ -2353,11 +2353,11 @@ export interface ExtensionAPI {
 	 * `deliverAs: "aside"` injects the message at the next agent step boundary without interrupting
 	 * the in-flight tool batch; when the session is idle it starts a turn regardless of `triggerTurn`
 	 * (plan mode folds it into context instead).
+	 *
+	 * `autoTitle: true` makes a task eligible for initial automatic naming when the model replies.
+	 * It preserves attribution and requires an unnamed session with automatic titles enabled.
 	 */
-	sendMessage<T = unknown>(
-		message: CustomMessagePayload<T>,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
-	): void;
+	sendMessage<T = unknown>(message: CustomMessagePayload<T>, options?: SendMessageOptions): void;
 
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
@@ -2617,6 +2617,13 @@ export interface ExtensionShortcut {
 
 type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 
+export interface SendMessageOptions {
+	triggerTurn?: boolean;
+	deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+	/** Use this task for initial session naming when its reply begins. */
+	autoTitle?: boolean;
+}
+
 export type SendMessageHandler = <T = unknown>(
 	message: CustomMessagePayload<T>,
 	/**
@@ -2626,7 +2633,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn` (plan mode folds into context).
 	 */
-	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+	options?: SendMessageOptions,
 ) => void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
