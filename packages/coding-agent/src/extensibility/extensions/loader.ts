@@ -56,6 +56,7 @@ import type {
 	PreparedExtension,
 	ProviderConfig,
 	RegisteredCommand,
+	SendMessageOptions,
 	ShortcutConflict,
 	SourceInfo,
 	TodoBackendDefinition,
@@ -408,10 +409,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		return this.runtime.flagValues.get(name);
 	}
 
-	sendMessage<T = unknown>(
-		message: CustomMessagePayload<T>,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
-	): void {
+	sendMessage<T = unknown>(message: CustomMessagePayload<T>, options?: SendMessageOptions): void {
 		this.runtime.sendMessage(message, options);
 	}
 
