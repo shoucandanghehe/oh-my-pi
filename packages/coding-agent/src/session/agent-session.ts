@@ -219,7 +219,7 @@ import { extensionEventFromSessionEvent } from "../extensibility/extensions/life
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
 import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context";
-import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
+import type { CompactOptions, ContextUsage, SendMessageOptions } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
@@ -1118,7 +1118,7 @@ type SetSessionNameWithTrigger = (
 	trigger?: SessionNameTrigger,
 ) => Promise<boolean>;
 
-/** The operator's latest message while an auto-titled session is unnamed: what its title names. */
+/** The latest eligible title source while an auto-titled session is unnamed. */
 interface TitleInput {
 	sessionId: string;
 	/** Title-model text: the typed prompt, or a `/skill:` chip rather than the expanded skill body. */
@@ -1127,6 +1127,11 @@ interface TitleInput {
 	replied: boolean;
 	/** A title request ran for it; an interrupt clears this so its next reply tries again. */
 	tried: boolean;
+}
+
+interface SendCustomMessageOptions extends SendMessageOptions {
+	queueChipText?: string;
+	acceptTerminalEmptyStop?: boolean;
 }
 
 const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
@@ -1510,18 +1515,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  generation path. Refresh via {@link AgentSession.setTitleSystemPrompt} when
 	 *  the session cwd changes. */
 	#titleSystemPrompt: string | undefined;
-	/** Name the session from the operator's messages (see {@link AgentSessionConfig.autoTitle}). */
+	/** Name the session automatically (see {@link AgentSessionConfig.autoTitle}). */
 	readonly #autoTitle: boolean;
 	/** The host shows this session's title (see {@link AgentSessionConfig.showsTitle}). */
 	readonly #showsTitle: boolean;
 	#titleGenerationInFlightFor: string | undefined;
+	/** Opt-ins follow messages through delivery queues without changing their persisted identity. */
+	readonly #autoTitleMessages = new WeakSet<CustomMessage>();
 	/** First-message auto-title that may be retried from conversation context.
-	 *  Once the operator's message has been declined — by the title model (too
+	 *  Once the title source has been declined — by the title model (too
 	 *  ambiguous, e.g. a pasted image plus "help"), or before any request by the
 	 *  deterministic pre-filter in {@link #noteTitleInput} (a greeting, or a
 	 *  request that is all attachment or markup) — AND the assistant has
 	 *  replied, the title is regenerated once from the recent
-	 *  user/assistant/thinking turns. At most one such request per operator
+	 *  user/assistant/thinking turns. At most one such request per title-source
 	 *  message: no assistant turn ever arms it. */
 	#deferredTitle: { sessionId: string; declined: boolean; replied: boolean; words: number } | undefined;
 	/** What the next automatic title names (see {@link #maybeStartTitle}). */
@@ -6018,7 +6025,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const expectedSpawns =
 			event.type === "message_update" ? this.#spawnSignal?.observe(event.assistantMessageEvent) : undefined;
 		if (expectedSpawns) prewarmSubagentWorker(this.settings, this.#modelRegistry, expectedSpawns);
-		// Title the session once the reply to the operator's latest message starts
+		// Title the session once the reply to its latest eligible message starts
 		// a non-thinking block, synchronously: a title fork snapshots the streaming
 		// reply before its first await.
 		if (event.type === "message_end") {
@@ -13338,12 +13345,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-			queueChipText?: string;
-			acceptTerminalEmptyStop?: boolean;
-		},
+		options?: SendCustomMessageOptions,
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#sendCustomMessage(message, options));
 	}
@@ -13362,16 +13364,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			message.timestamp,
 			message.excludeFromContext,
 		);
+		if (this.#autoTitleMessages.has(message)) this.#noteTitleInput(message);
 	}
 
 	async #sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-			queueChipText?: string;
-			acceptTerminalEmptyStop?: boolean;
-		},
+		options?: SendCustomMessageOptions,
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
 		// (`pi.sendMessage(..., { triggerTurn: true })`) and return without awaiting
@@ -13391,14 +13389,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #dispatchCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options:
-			| {
-					triggerTurn?: boolean;
-					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-					queueChipText?: string;
-					acceptTerminalEmptyStop?: boolean;
-			  }
-			| undefined,
+		options: SendCustomMessageOptions | undefined,
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
@@ -13464,6 +13455,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				triggerTurn: false,
 				deliverAs: options?.deliverAs === "nextTurn" ? "nextTurn" : undefined,
 			};
+		} else if (options?.autoTitle) {
+			this.#autoTitleMessages.add(normalizedAppMessage);
 		}
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
@@ -14287,15 +14280,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Record an operator message as the title source while an auto-titled session
-	 * is unnamed. A message {@link isLowSignalTitleInput} declines (a greeting, or
-	 * one that is all attachment or markup) records no input; it arms
+	 * Record an operator message or opted-in extension task as the title source
+	 * while an auto-titled session is unnamed. A message {@link isLowSignalTitleInput}
+	 * declines (a greeting, or one that is all attachment or markup) arms
 	 * {@link #deferredTitle} instead, so a session launched from one attached brief
 	 * is still titled from the assistant's reading. An existing deferral is kept.
 	 */
 	#noteTitleInput(message: AgentMessage): void {
 		if (!this.#autoTitle || this.sessionName || $env.PI_NO_TITLE) return;
-		const text = operatorTitleText(message);
+		const text =
+			operatorTitleText(message) ??
+			(message.role === "custom" && this.#autoTitleMessages.has(message)
+				? this.#getCustomMessageTextContent(message)
+				: undefined);
 		if (!text) return;
 		const sessionId = this.sessionManager.getSessionId();
 		if (isLowSignalTitleInput(text)) {
@@ -14309,7 +14306,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Name the unnamed session from {@link #titleInput} once its reply has begun:
-	 * one request at a time, one try per operator message.
+	 * one request at a time, one try per title source.
 	 *
 	 * Under `title.generator: fork` the request is an ephemeral side turn forked
 	 * from the streaming reply on the same model, system prompt, tools and

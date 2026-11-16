@@ -3,13 +3,16 @@ import { describe, expect, it, vi } from "bun:test";
 import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import {
 	assistantMessage,
+	inlineExtensionRunner,
 	nextTitle,
 	stubTitleModel,
 	type TestSessionOptions,
@@ -25,7 +28,7 @@ const CARD_REPLY = '<title nf="nf-md-flask" emoji="🧪" code="FLAKY">Fix flaky 
 const CARD_TITLE = "🧪 FLAKY: Fix flaky park tests";
 
 /** `side` answers side turns: the title fork. */
-interface SessionOptions extends Pick<TestSessionOptions, "settings" | "config" | "modelRegistry"> {
+interface SessionOptions extends Pick<TestSessionOptions, "settings" | "config" | "modelRegistry" | "sessionManager"> {
 	main?: MockModelOptions;
 	side?: MockModelOptions;
 }
@@ -36,11 +39,14 @@ function createSession({
 	settings,
 	config,
 	modelRegistry,
+	sessionManager,
 }: SessionOptions = {}) {
 	const sideModel = createMockModel(side);
 	const { session, mock } = harness.create({
 		mock: main,
 		modelRegistry,
+		sessionManager,
+		agent: { convertToLlm },
 		// The default `nf+emoji` follows the global theme's symbol preset, which an
 		// earlier file in the suite can leave on nerd glyphs; the card under test is emoji.
 		settings: { modelRoles: { tiny: "anthropic/claude-sonnet-4-5" }, "title.icons": "emoji", ...settings },
@@ -67,6 +73,152 @@ async function promptTitled(target: AgentSession, text = FIRST_MESSAGE): Promise
 	await target.prompt(text);
 	await titled;
 }
+
+describe("Extension task auto-titling", () => {
+	const task = { customType: "extension-task", content: FIRST_MESSAGE, display: true, attribution: "agent" } as const;
+
+	it.each([undefined, "nextTurn", "aside"] as const)(
+		"titles an extension task delivered as %s without changing transcript or provider attribution",
+		async deliverAs => {
+			const sessionManager = SessionManager.inMemory(harness.cwd);
+			const extensionRunner = await inlineExtensionRunner(harness, sessionManager, pi => {
+				pi.on("session_start", () => {
+					pi.sendMessage(task, { triggerTurn: true, autoTitle: true, deliverAs });
+				});
+			});
+			const { target, main, side } = createSession({ sessionManager, config: { extensionRunner } });
+			const sends: Promise<unknown>[] = [];
+			const reportError = vi.fn();
+			const titled = nextTitle(target);
+
+			await initializeExtensions(target, {
+				reportSendError: reportError,
+				reportRuntimeError: reportError,
+				trackExtensionSend: send => sends.push(send),
+			});
+			expect(await Promise.all(sends)).toEqual([true]);
+			expect(reportError).not.toHaveBeenCalled();
+			expect(side.calls).toHaveLength(1);
+			await titled;
+
+			expect(sessionManager.getEntries()).toContainEqual(
+				expect.objectContaining({ type: "title_change", title: CARD_TITLE, source: "auto" }),
+			);
+			expect(sessionManager.getBranch()).toContainEqual(
+				expect.objectContaining({ type: "custom_message", ...task }),
+			);
+			expect(target.messages[0]).toMatchObject({ role: "custom", ...task });
+			expect(main.calls[0]?.context.messages[0]).toMatchObject({ role: "developer", attribution: "agent" });
+			expect(JSON.stringify(side.calls[0]?.context.messages)).toContain(FIRST_MESSAGE);
+		},
+	);
+
+	it.each([undefined, "nextTurn"] as const)(
+		"uses a task appended while idle (%s) when a later reply begins",
+		async deliverAs => {
+			const { target, main, side } = createSession();
+			await target.sendCustomMessage(task, { autoTitle: true, deliverAs });
+
+			expect(main.calls).toHaveLength(0);
+			expect(side.calls).toHaveLength(0);
+			expect(target.sessionName).toBeUndefined();
+
+			const titled = nextTitle(target);
+			await target.sendCustomMessage("Continue with the task above.", { triggerTurn: true });
+			expect(side.calls).toHaveLength(1);
+			await titled;
+
+			expect(target.sessionName).toBe(CARD_TITLE);
+			expect(JSON.stringify(side.calls[0]?.context.messages)).toContain(FIRST_MESSAGE);
+		},
+	);
+
+	it.each(["steer", "followUp", "nextTurn", "aside"] as const)(
+		"waits for a queued %s task to reach the model before titling",
+		async deliverAs => {
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { target, side } = createSession({
+				main: {
+					responses: [
+						async () => {
+							started.resolve();
+							await release.promise;
+							return { content: ["Ready for a task."] };
+						},
+					],
+					handler: { content: ["Reading the park tests first."] },
+				},
+			});
+			const run = target.sendCustomMessage("Waiting for a task.", { triggerTurn: true });
+			await started.promise;
+			const titled = nextTitle(target);
+			try {
+				await target.sendCustomMessage(task, { autoTitle: true, triggerTurn: true, deliverAs });
+				expect(side.calls).toHaveLength(0);
+			} finally {
+				release.resolve();
+			}
+			await run;
+			await target.waitForIdle();
+			expect(side.calls).toHaveLength(1);
+			await titled;
+
+			expect(target.sessionName).toBe(CARD_TITLE);
+			expect(JSON.stringify(side.calls[0]?.context.messages)).toContain(FIRST_MESSAGE);
+		},
+	);
+
+	it.each(["no opt-in", "autoTitle disabled", "PI_NO_TITLE", "manual name", "excluded from context"] as const)(
+		"does not request a title with %s",
+		async gate => {
+			const { target, side } = createSession({ config: { autoTitle: gate !== "autoTitle disabled" } });
+			const titleModel = vi.spyOn(ai, "completeSimple");
+			if (gate === "manual name") await target.sessionManager.setSessionName("My session", "user");
+
+			const previous = Bun.env.PI_NO_TITLE;
+			if (gate === "PI_NO_TITLE") Bun.env.PI_NO_TITLE = "1";
+			try {
+				await target.sendCustomMessage(
+					{ ...task, excludeFromContext: gate === "excluded from context" },
+					{ triggerTurn: true, autoTitle: gate !== "no opt-in" },
+				);
+				if (gate === "excluded from context") {
+					await target.sendCustomMessage("Give an unrelated status update.", { triggerTurn: true });
+				}
+			} finally {
+				if (previous === undefined) delete Bun.env.PI_NO_TITLE;
+				else Bun.env.PI_NO_TITLE = previous;
+			}
+
+			expect(target.sessionName).toBe(gate === "manual name" ? "My session" : undefined);
+			expect(side.calls).toHaveLength(0);
+			expect(titleModel).not.toHaveBeenCalled();
+		},
+	);
+
+	it("uses the opted-in task's text blocks with the tiny title generator", async () => {
+		const { target, side } = createSession({ settings: { "title.generator": "tiny" } });
+		const titleInputs = stubTitleModel("<title>Fix flaky park tests</title>");
+		const titled = nextTitle(target);
+
+		await target.sendCustomMessage(
+			{
+				...task,
+				content: [
+					{ type: "text", text: "fix the " },
+					{ type: "text", text: "flaky park tests" },
+				],
+			},
+			{ triggerTurn: true, autoTitle: true },
+		);
+		expect(titleInputs).toEqual([expect.stringContaining(FIRST_MESSAGE)]);
+		await titled;
+
+		expect(target.sessionName).toBe("Fix flaky park tests");
+		expect(side.calls).toHaveLength(0);
+	});
+});
 
 describe("AgentSession auto-titling", () => {
 	it.each<[string, (target: AgentSession) => Promise<unknown>]>([
