@@ -40,10 +40,10 @@ exact asset from the Linux binary build alongside the release binaries.
 
 Exports from a source checkout inline the generated viewer, so `bun gen:export-viewer`
 followed by `/export` exercises local changes without publishing or a local
-server. Packaged releases reference their versioned `build.stencil.so` viewer.
-Both load Markdown and Highlight.js from immutable content-addressed
-`stencil.so/assets/omp/` files. Keep those files on the site permanently: older
-exports reference them directly.
+server. Standalone binaries embed the viewer at build time; npm releases reference
+their versioned `build.stencil.so` viewer. All exports load Markdown and Highlight.js
+from immutable content-addressed `stencil.so/assets/omp/` files. Keep those files on
+the site permanently: older exports reference them directly.
 
 Scope fake timers to the deadline a test exercises, then restore real timers
 before real socket listeners are started. Bun's mocked clock can defer
