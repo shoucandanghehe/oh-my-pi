@@ -2,6 +2,7 @@ import * as path from "node:path";
 // Deep import: the pi-utils barrel loads the host native addon, which is
 // absent on cross-compiling release runners.
 import { APP_NAME, USER_AGENT, VERSION } from "@oh-my-pi/pi-utils/dirs";
+import type { ExportViewerMetadata } from "../../collab-web/scripts/build-export-viewer";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
 import { author } from "../package.json" with { type: "json" };
 import { buildDocsIndexPayload } from "./generate-docs-index";
@@ -57,6 +58,11 @@ const OMP_WINDOWS_BRANDING: WindowsBranding = {
  * Windows executables get omp's icon and version resources in place of Bun's.
  */
 export async function compileCodingAgent(options: CodingAgentCompileOptions): Promise<void> {
+	// Both build entrypoints generate these files before calling the compiler.
+	const viewerAsset: ExportViewerMetadata = await Bun.file(
+		new URL("../src/export/html/viewer.generated.json", import.meta.url),
+	).json();
+	const viewer = await Bun.file(new URL(`../export-assets/${viewerAsset.file}`, import.meta.url)).text();
 	const previousCodesignSetting = Bun.env.BUN_NO_CODESIGN_MACHO_BINARY;
 	if (options.skipBuiltinCodesign) {
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY = "1";
@@ -73,6 +79,8 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
+				// Fork binaries can't publish their viewer to the upstream CDN.
+				"process.env.PI_EXPORT_VIEWER_EMBED": JSON.stringify(viewer),
 			},
 			// Precompiled bytecode skips parsing the ~20 MB bundle at boot:
 			// `omp --version` 256 ms -> 30 ms on M4 Max (+52 MB binary).
