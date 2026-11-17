@@ -4,6 +4,7 @@ import * as path from "node:path";
 // absent on cross-compiling release runners.
 import { USER_AGENT } from "@oh-my-pi/pi-utils/dirs";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
+import viewerAsset from "../src/export/html/viewer.generated.json" with { type: "json" };
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { createJsonParsePlugin } from "./json-parse-plugin";
@@ -17,24 +18,23 @@ export const COMPILED_EXTERNAL_DEPENDENCIES: readonly string[] = Object.freeze([
 ]);
 
 /** Inputs shared by local and release coding-agent binary builds. */
-export interface CodingAgentCompileOptions {
+export type CodingAgentCompileOptions = {
 	/** Absolute repository root used for package resolution. */
 	readonly repoRoot: string;
 	/** Absolute CLI entrypoint. */
 	readonly entrypoint: string;
 	/** Absolute standalone executable output path. */
 	readonly outfile: string;
-	/** Unbundled executable for the output's OS, architecture, libc and Bun version. */
-	readonly executablePath: string;
 	/** Bun uses this separately from executablePath for platform defines and virtual paths. */
 	readonly target: Bun.Build.CompileTarget;
-	/** Nix's sandbox builds its own addon; release runtimes already contain theirs. */
-	readonly embeddedNative?: NativeEmbedTarget;
 	/** Match release builds that minify identifiers while retaining names. */
 	readonly minifyIdentifiers?: boolean;
 	/** Disable Bun's built-in Darwin signing before the caller re-signs. */
 	readonly skipBuiltinCodesign?: boolean;
-}
+} & (
+	| { readonly executablePath: string; readonly embeddedNative?: NativeEmbedTarget }
+	| { readonly executablePath?: undefined; readonly embeddedNative: NativeEmbedTarget }
+);
 
 /**
  * Compile the coding-agent executable with its legacy Pi compatibility module
@@ -61,6 +61,10 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
+				// Fork binaries cannot publish their modified viewer to the upstream CDN.
+				"process.env.PI_EXPORT_VIEWER_EMBED": JSON.stringify(
+					await Bun.file(new URL(`../export-assets/${viewerAsset.file}`, import.meta.url)).text(),
+				),
 			},
 			// Precompiled bytecode skips parsing the ~20 MB bundle at boot:
 			// `omp --version` 256 ms -> 30 ms on M4 Max (+52 MB binary).
@@ -82,7 +86,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 				// Bun's process-wide fetch User-Agent default. Any explicit
 				// provider fingerprint (Anthropic/Codex OAuth) still wins.
 				execArgv: [`--user-agent=${USER_AGENT}`],
-				executablePath: options.executablePath,
+				...(options.executablePath ? { executablePath: options.executablePath } : {}),
 				target: options.target,
 				outfile: options.outfile,
 				autoloadBunfig: false,
