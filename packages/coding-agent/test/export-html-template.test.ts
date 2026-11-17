@@ -5,12 +5,14 @@ import * as path from "node:path";
 import { VERSION } from "@oh-my-pi/pi-utils";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type { BunPlugin } from "bun";
+import { compileCodingAgent } from "../scripts/compile-binary";
 import { getTemplate } from "../src/export/html/index";
 import viewerAsset from "../src/export/html/viewer.generated.json" with { type: "json" };
 
 const bundleDistUrl = new URL("../scripts/bundle-dist.ts", import.meta.url).href;
 const probePath = path.resolve(import.meta.dir, "fixtures", "html-export-template-probe.ts");
 const packageDir = path.resolve(import.meta.dir, "..");
+const repoRoot = path.resolve(packageDir, "../..");
 const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-html-template-"));
 const unrelatedCwd = path.join(tempRoot, "unrelated-cwd");
 const bundleDir = path.join(tempRoot, "bundle");
@@ -19,7 +21,7 @@ let bundlePath: string;
 const dependencyStubs: Record<string, string> = {
 	"@oh-my-pi/omp-stats/trace":
 		'export const buildSessionTraceFromSnapshots = () => { throw new Error("Trace assembly is outside the template probe"); };',
-	"@oh-my-pi/pi-utils": `export const APP_NAME = "omp"; export const VERSION = ${JSON.stringify(VERSION)}; export const isEnoent = err => err?.code === "ENOENT"; export const isCompiledBinary = () => false;`,
+	"@oh-my-pi/pi-utils": `export const APP_NAME = "omp"; export const VERSION = ${JSON.stringify(VERSION)}; export const isEnoent = err => err?.code === "ENOENT"; export const isCompiledBinary = () => Boolean(process.env.PI_COMPILED);`,
 	"../../ui/theme/service":
 		"export const getResolvedThemeColors = async () => ({}); export const getThemeExportColors = async () => ({});",
 	"../../session/sub-sessions": "export const collectSubSessions = async () => ({});",
@@ -73,14 +75,14 @@ const bundledDefine = { "process.env.PI_BUNDLED": '"true"' };
 beforeAll(async () => {
 	await fs.mkdir(unrelatedCwd);
 	bundlePath = await bundleProbe(bundleDir, bundledDefine);
-	const compiled = await Bun.build({
-		entrypoints: [probePath],
-		target: "bun",
-		plugins: [focusedBundlePlugin],
-		define: bundledDefine,
-		compile: { outfile: compiledPath },
+	// Stub unrelated runtime dependencies first, then use the standalone build's
+	// real compiler to embed the generated viewer into the probe.
+	await compileCodingAgent({
+		repoRoot,
+		entrypoint: await bundleProbe(path.join(tempRoot, "compile-entry")),
+		outfile: compiledPath,
+		native: null,
 	});
-	if (!compiled.success) throw new AggregateError(compiled.logs, "Compiled template probe failed");
 }, 120_000);
 
 afterAll(async () => {
@@ -136,12 +138,15 @@ describe("HTML export template", () => {
 			expect(script.getAttribute("crossorigin")).toBe("anonymous");
 			expect(script.hasAttribute("defer")).toBe(true);
 		}
+		expect(await fs.readdir(bundleDir)).toEqual([path.basename(bundlePath)]);
 	});
 
-	test("npm-style bundle and compiled binary export identical hosted HTML from an unrelated directory", async () => {
-		const expected = await runProbe([process.execPath, bundlePath]);
-		expect(await runProbe([compiledPath])).toBe(expected);
-		expect(await fs.readdir(bundleDir)).toEqual([path.basename(bundlePath)]);
+	test("standalone exports inline the generated viewer without local source assets", async () => {
+		const { document } = parseHTML(await runProbe([compiledPath]));
+		const viewer = await Bun.file(path.join(packageDir, "export-assets", viewerAsset.file)).text();
+		expect(document.querySelectorAll("script[src]")).toHaveLength(2);
+		const inline = document.querySelector("body script:not([src]):not(#session-data)")?.textContent;
+		expect(inline).toContain(viewer.replace(/<(?=\/script)/gi, "<\\"));
 	});
 
 	test("npm packages keep the tiny loader and metadata but omit hosted viewer source assets", async () => {
@@ -157,7 +162,6 @@ describe("HTML export template", () => {
 		expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
 		expect(await Bun.file(staleAsset).exists()).toBe(false);
 
-		const repoRoot = path.resolve(packageDir, "../..");
 		const packWorkspace = path.join(tempRoot, "pack-workspace");
 		const packageRel = path.relative(repoRoot, packageDir).split(path.sep).join("/");
 		const rootManifest = await Bun.file(path.join(repoRoot, "package.json")).json();
