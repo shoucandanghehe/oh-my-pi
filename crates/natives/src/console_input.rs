@@ -120,10 +120,11 @@ mod sys {
 		Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
 		System::{
 			Console::{
-				CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_VIRTUAL_TERMINAL_INPUT,
+				CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_VIRTUAL_TERMINAL_INPUT, ENHANCED_KEY,
 				GetConsoleMode, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents,
-				GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_INPUT_HANDLE,
-				STD_OUTPUT_HANDLE, SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT,
+				GetStdHandle, INPUT_RECORD, KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED,
+				RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW, SHIFT_PRESSED,
+				STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT,
 			},
 			Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
 		},
@@ -135,6 +136,58 @@ mod sys {
 	const BATCH: usize = 8192;
 	/// `VK_MENU`: Alt+Numpad composition types its character on the Alt release.
 	const VK_MENU: u16 = 0x12;
+	const ALT: u32 = LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED;
+	const CTRL: u32 = LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED;
+
+	/// Older console hosts still report navigation and function keys with no
+	/// Unicode payload.
+	fn legacy_virtual_key(key: u16, state: u32) -> Option<String> {
+		const FUNCTION_KEYS: [u16; 12] = [11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24];
+		const SHIFTED_FUNCTION_KEYS: [u16; 10] = [23, 24, 25, 26, 28, 29, 31, 32, 33, 34];
+		let alt = if state & ALT != 0 { "\x1b" } else { "" };
+		let shift = state & SHIFT_PRESSED != 0;
+		let ctrl = state & CTRL != 0;
+		let navigation = match key {
+			0x0c | 0x65 => Some(("", 'G')),
+			0x21 | 0x69 => Some(("5", '~')),
+			0x22 | 0x63 => Some(("6", '~')),
+			0x23 | 0x61 => Some(("4", '~')),
+			0x24 | 0x68 => Some(("1", '~')),
+			0x25 | 0x64 => Some(("", 'D')),
+			0x26 | 0x67 => Some(("", 'A')),
+			0x27 | 0x66 => Some(("", 'C')),
+			0x28 | 0x62 => Some(("", 'B')),
+			0x2d | 0x60 => Some(("2", '~')),
+			0x2e | 0x6e => Some(("3", '~')),
+			_ => None,
+		};
+		if let Some((code, suffix)) = navigation {
+			if !shift && !ctrl {
+				return Some(format!("{alt}\x1b[{code}{suffix}"));
+			}
+			let code = if code.is_empty() { "1" } else { code };
+			let modifier = 1 + u8::from(shift) + 4 * u8::from(ctrl);
+			return Some(format!("{alt}\x1b[{code};{modifier}{suffix}"));
+		}
+		let index = usize::from(key.checked_sub(0x70)?);
+		let normal = *FUNCTION_KEYS.get(index)?;
+		if !shift && !ctrl && index < 5 {
+			let suffix = char::from(b"ABCDE"[index]);
+			return Some(format!("{alt}\x1b[[{suffix}"));
+		}
+		let code = if shift {
+			SHIFTED_FUNCTION_KEYS.get(index).copied().unwrap_or(normal)
+		} else {
+			normal
+		};
+		let suffix = match (index >= 10 && shift, ctrl) {
+			(true, true) => '@',
+			(true, false) => '$',
+			(false, true) => '^',
+			(false, false) => '~',
+		};
+		Some(format!("{alt}\x1b[{code}{suffix}"))
+	}
 
 	/// A console or event handle moved to the reader thread. Console and event
 	/// handles are process-wide kernel objects, usable from any thread.
@@ -231,14 +284,35 @@ mod sys {
 						let key = unsafe { record.Event.KeyEvent };
 						// SAFETY: UnicodeChar is the W API's member of the union.
 						let unit = unsafe { key.uChar.UnicodeChar };
-						if unit == 0 {
+						let code = key.wVirtualKeyCode;
+						let state = key.dwControlKeyState;
+						if key.bKeyDown == 0 {
+							if code == VK_MENU && unit != 0 {
+								units.push(unit);
+							}
 							continue;
 						}
-						if key.bKeyDown != 0 {
-							let repeat = key.wRepeatCount.max(1);
-							units.extend(std::iter::repeat_n(unit, usize::from(repeat)));
-						} else if key.wVirtualKeyCode == VK_MENU {
-							units.push(unit);
+						// Ignore the Alt+numpad composition steps. The Alt release
+						// carries the result.
+						if state & LEFT_ALT_PRESSED != 0
+							&& state & ENHANCED_KEY == 0
+							&& matches!(code, 0x0c | 0x21..=0x28 | 0x2d | 0x60..=0x69)
+						{
+							continue;
+						}
+						let repeat = usize::from(key.wRepeatCount.max(1));
+						if unit == 0 {
+							if let Some(sequence) = legacy_virtual_key(code, state) {
+								for _ in 0..repeat {
+									units.extend(sequence.encode_utf16());
+								}
+							}
+						} else if state & ALT != 0 && state & CTRL == 0 {
+							for _ in 0..repeat {
+								units.extend([0x1b, unit]);
+							}
+						} else {
+							units.extend(std::iter::repeat_n(unit, repeat));
 						}
 					},
 					WINDOW_BUFFER_SIZE_EVENT => resized = true,
