@@ -435,8 +435,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#started = true;
 		this.#lastIdempotentRestore = "";
 		this.#lastPopRestore = "";
-		this.#enterRawMode();
-		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
+		const raw = this.#enterRawMode();
+		if (raw && this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
 		// Only a console in VT input mode reports what a terminal sends; any other is read through stdin.
 		if (this.#savedConsoleMode !== null) {
 			this.#stopConsoleReader =
@@ -732,14 +732,16 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	// ── Lifecycle internals ───────────────────────────────────────────────
 
-	#enterRawMode(): void {
+	#enterRawMode(): boolean {
 		const stdin = this.#stdin;
-		if (!stdin.isTTY || !stdin.setRawMode) return;
+		if (!stdin.isTTY || !stdin.setRawMode) return false;
 		this.#wasRaw = stdin.isRaw ?? false;
 		try {
 			stdin.setRawMode(true);
+			return true;
 		} catch (error) {
 			logger.warn("failed to enable raw mode", { error: String(error) });
+			return false;
 		}
 	}
 

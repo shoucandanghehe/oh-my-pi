@@ -744,6 +744,23 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(calls).toEqual(["enable", "restore:7"]);
 	});
 
+	it("keeps stdin as the reader when the Windows console cannot enter raw mode", async () => {
+		const h = setup({
+			...WIN32,
+			consoleMode: {
+				enable: () => {
+					throw new Error("must not switch console mode after raw mode fails");
+				},
+				restore: () => {},
+			},
+		});
+		h.stdin.rawError = Object.assign(new Error("raw mode unavailable"), { code: "EIO" });
+		await Promise.all([h.input.start(), h.settle()]);
+		h.feed("a");
+		expect(h.ids()).toEqual(["a"]);
+		h.input.stop();
+	});
+
 	it("reads a VT console through its batch reader instead of stdin, resizes included, until stop", async () => {
 		const calls: string[] = [];
 		let deliver: ((text: string) => void) | undefined;

@@ -1,0 +1,62 @@
+import { expect, test } from "bun:test";
+
+// A private ConPTY, not the desktop terminal or system clipboard.
+test.skipIf(process.platform !== "win32")(
+	"native console reader receives resize, paste and keys, then hands back the console",
+	async () => {
+		const fixture = `${import.meta.dir}/../fixtures/windows-console-input.ts`;
+
+		let phase = "start";
+		let output = "";
+		const decode = new TextDecoder();
+		const drained = Promise.withResolvers<void>();
+		const proc = Bun.spawn([process.execPath, fixture], {
+			env: {
+				...process.env,
+				PI_TEST_RUNTIME: undefined,
+				BUN_ENV: undefined,
+				NODE_ENV: undefined,
+				TERM_PROGRAM: undefined,
+				TERM: "xterm-256color",
+				PI_TUI_NATIVE: "0",
+			},
+			signal: AbortSignal.timeout(20_000),
+			terminal: {
+				cols: 80,
+				rows: 25,
+				data(terminal, bytes) {
+					output += decode.decode(bytes, { stream: true });
+					if (phase === "start" && output.includes("READY")) {
+						phase = "resize";
+						terminal.resize(96, 32);
+					}
+					if (phase === "resize" && output.includes("RESIZED")) {
+						phase = "paste";
+						const paste = `\x1b[200~${"x".repeat(1_000_000)}\x1b[201~\x1b[D!`;
+						for (let offset = 0; offset < paste.length; offset += 8192) {
+							terminal.write(paste.slice(offset, offset + 8192));
+						}
+					}
+					if (phase === "paste" && output.includes("RESUMED")) {
+						phase = "resumed";
+						terminal.write("q");
+						return;
+					}
+					if (phase === "resumed" && output.includes("AFTER:q")) drained.resolve();
+				},
+				exit() {
+					drained.resolve();
+				},
+			},
+		});
+		try {
+			expect(await proc.exited, `${phase}: ${output.slice(-1000)}`).toBe(0);
+			await drained.promise;
+			expect(output).toContain("PASTE:1000000:xx:true");
+			expect(output).toContain("AFTER:q");
+		} finally {
+			proc.terminal?.close();
+		}
+	},
+	60_000,
+);
