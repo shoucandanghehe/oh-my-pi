@@ -10,6 +10,9 @@ export const WORKER_HOST_SELECTOR_PREFIX = "__omp_worker_";
  */
 export const SHELL_PROCESS_SELECTOR = "__omp_worker_shell_process";
 
+/** Selector of the native Windows console input worker. */
+export const WINDOWS_CONSOLE_INPUT_WORKER_ARG = "__omp_worker_windows_console_input";
+
 /** Whether an argv value selects a worker hosted by the shared CLI entrypoint. */
 export function isWorkerHostSelector(value: string | undefined): value is string {
 	return value?.startsWith(WORKER_HOST_SELECTOR_PREFIX) ?? false;

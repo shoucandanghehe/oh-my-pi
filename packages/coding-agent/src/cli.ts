@@ -35,6 +35,7 @@ import {
 	installWorkerInbox,
 	isWorkerHostSelector,
 	SHELL_PROCESS_SELECTOR,
+	WINDOWS_CONSOLE_INPUT_WORKER_ARG,
 } from "@oh-my-pi/pi-utils/worker-host";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { commands, resolveCliArgv } from "./cli-commands";
@@ -216,6 +217,12 @@ const STT_WORKER_ARG = "__omp_worker_stt";
 const TTS_WORKER_ARG = "__omp_worker_tts";
 
 async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
+	if (arg === WINDOWS_CONSOLE_INPUT_WORKER_ARG) {
+		// Windows FFI and worker threads must stay out of ordinary CLI startup.
+		const { runWindowsConsoleInputWorker } = await import("@oh-my-pi/pi-tui/driver/process/windows-console-input");
+		runWindowsConsoleInputWorker();
+		return true;
+	}
 	if (arg === TINY_WORKER_ARG) {
 		await runTinyWorker();
 		return true;
