@@ -107,11 +107,11 @@ export interface SlashCommandRuntime {
  */
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
-	/** Post-extension-hook attachments belonging to the submitted slash draft. */
+	/** Post-extension-hook content and attachments belonging to the submitted slash draft. */
 	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
-	/** The editor snapshot was cleared before asynchronous input hooks ran. */
+	/** The submitted draft is no longer the live editor draft. */
 	draftDetached?: boolean;
-	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
+	/** Conversation bound at submission by the follow-up key or an explicit queue command. */
 	followUp?: ConversationPosition;
 }
 

@@ -24,8 +24,7 @@ describe("InputController focused submit restore-on-error", () => {
 		const controller = new InputController(t.ctx);
 		controller.setupEditorSubmitHandler();
 		// Enter took the text; the images stay for the submit handler.
-		submitDraft(t.editor, text);
-		await controller.waitForSubmissionDispatches();
+		await submitDraft(t.editor, text);
 
 		expect(prompt).toHaveBeenCalledTimes(1);
 		expect(t.ctx.showError).toHaveBeenCalledWith("focused dispatch rejected");

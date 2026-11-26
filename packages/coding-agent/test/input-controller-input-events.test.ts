@@ -8,9 +8,11 @@ import type { ExtensionFactory, InputEvent } from "@oh-my-pi/pi-coding-agent/ext
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { sessionCommandQueue } from "@oh-my-pi/pi-coding-agent/session/session-command-queue";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -65,15 +67,30 @@ async function createHarness(factory: ExtensionFactory) {
 			prompt,
 			buildUserSkillPrompt: buildSkillPromptMessage,
 			promptCustomMessage: vi.fn(async (_message: unknown, _options?: unknown) => {}),
+			popLastQueuedMessage: () => undefined,
 		},
 	});
 	const { ctx, editor, session } = t;
 	Object.assign(ctx, { clearEditor: () => editor.clearDraft() });
+	const queue = sessionCommandQueue(ctx.session);
+	Object.defineProperty(ctx, "yieldCompaction", {
+		get: () => queue.request,
+		set: (request: InteractiveModeContext["yieldCompaction"]) => {
+			queue.request = request;
+		},
+	});
+	Object.assign(ctx, {
+		hasPendingSubmission: () => false,
+		handleCompactCommand: vi.fn(async () => "ok" as const),
+		runYieldCompaction: vi.fn(),
+	});
 	const helpers = new UiHelpers(ctx);
+	ctx.flushCompactionQueue = options => helpers.flushCompactionQueue(options);
+	ctx.isKnownSlashCommand = text => helpers.isKnownSlashCommand(text);
 	ctx.queueCompactionMessage = (text, mode, images, options) =>
 		helpers.queueCompactionMessage(text, mode, images, options);
 	const controller = new InputController(ctx);
-	ctx.handleQueueCommand = (message, detached) => controller.handleQueueCommand(message, detached);
+	ctx.handleQueueCommand = (...args) => controller.handleQueueCommand(...args);
 	controller.setupKeyHandlers();
 	controller.setupEditorSubmitHandler();
 	const onSubmit = editor.onSubmit;
@@ -111,6 +128,7 @@ async function createHarness(factory: ExtensionFactory) {
 	const draft = () => ({ images: editor.pendingImages, links: editor.pendingImageLinks });
 	return {
 		ctx,
+		controller,
 		editor,
 		session,
 		prompt,
@@ -211,10 +229,138 @@ describe("interactive native input ingress", () => {
 		h.session.isCompacting = true;
 		h.editor.setText("original");
 		await h.submitDuring(FOLLOW_UP, g, () => h.editor.setText("new draft"));
-		expect(h.ctx.compactionQueuedMessages).toEqual([
-			{ text: "queued after compaction", mode: "followUp", images: undefined },
-		]);
+		expect(h.ctx.compactionQueuedMessages).toMatchObject([{ text: "queued after compaction", mode: "followUp" }]);
 		expect(h.editor.expandedText()).toBe("new draft");
+	});
+
+	it.each([
+		["", "steer"],
+		["/queue ", "followUp"],
+		["-> ", "followUp"],
+		["=> ", "followUp"],
+	] as const)(
+		"Enter with prefix %p queues its image and link after a hook, then restores them on edit",
+		async (prefix, mode) => {
+			const g = gate();
+			const h = await createHarness(holdInput(g));
+			h.session.isCompacting = true;
+			h.draftWithImage(`${prefix}inspect [Image #1]`);
+			await h.submitDuring(ENTER, g, () => h.draftWithImage("newer [Image #1]", newerImage, "local://new.jpg"));
+
+			expect(h.ctx.compactionQueuedMessages).toMatchObject([
+				{
+					richText: ["inspect ", { type: "image", n: 1, link: "local://original.png" }],
+					mode,
+					images: [originalImage],
+				},
+			]);
+			expect(h.editor.expandedText()).toBe('newer <IMG id="1" path="local://new.jpg"/>');
+			expect(h.editor.pendingImages).toEqual([newerImage]);
+			expect(h.editor.pendingImageLinks).toEqual(["local://new.jpg"]);
+
+			h.controller.handleDequeue();
+			expect(h.ctx.compactionQueuedMessages).toEqual([]);
+			expect(h.editor.expandedText()).toBe(
+				'inspect <IMG id="2" path="local://original.png"/>\n\nnewer <IMG id="1" path="local://new.jpg"/>',
+			);
+			expect(h.draft()).toEqual({
+				images: [newerImage, originalImage],
+				links: ["local://new.jpg", "local://original.png"],
+			});
+		},
+	);
+
+	it.each([
+		{ text: "/queue /compact", key: ENTER, hold: "none" },
+		{ text: "-> /compact", key: ENTER, hold: "compacting" },
+		{ text: "=> /compact", key: ENTER, hold: "barrier" },
+		{ text: "/queue /compact", key: FOLLOW_UP, hold: "none" },
+		{ text: "/queue /compact", key: FOLLOW_UP, hold: "compacting" },
+		{ text: "/compact", key: FOLLOW_UP, hold: "barrier" },
+	])("returns $text ($key) after a session switch ($hold)", async ({ text, key, hold }) => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const h = await createHarness(pi => {
+			pi.on("input", async () => {
+				entered.resolve();
+				await release.promise;
+			});
+		});
+		h.draftWithImage(`${text} soft keep [Image #1]`);
+		const submitting = h.pressSubmit(key);
+		await entered.promise;
+		await h.ctx.sessionManager.newSession();
+		h.session.isCompacting = hold === "compacting";
+		const queue = sessionCommandQueue(h.ctx.session);
+		const request =
+			hold === "barrier"
+				? { sessionId: h.ctx.sessionManager.getSessionId(), leafId: null, text: "/compact newer request" }
+				: undefined;
+		queue.request = request;
+		h.draftWithImage("newer [Image #1]", newerImage, "local://new.jpg");
+		release.resolve();
+		await submitting;
+
+		expect(h.editor.expandedText()).toBe(
+			'/compact soft keep <IMG id="2" path="local://original.png"/>\n\nnewer <IMG id="1" path="local://new.jpg"/>',
+		);
+		expect(h.editor.pendingImages).toEqual([newerImage, originalImage]);
+		expect(h.editor.pendingImageLinks).toEqual(["local://new.jpg", "local://original.png"]);
+		expect(h.ctx.showWarning).toHaveBeenCalledTimes(1);
+		expect(queue.request).toBe(request);
+		expect(h.ctx.compactionQueuedMessages).toEqual([]);
+		expect(h.ctx.handleCompactCommand).not.toHaveBeenCalled();
+		expect(h.session.followUp).not.toHaveBeenCalled();
+		expect(h.prompt).not.toHaveBeenCalled();
+	});
+
+	it("holds a queued compact in the same session and leaves newer input untouched when it runs", async () => {
+		const h = await createHarness(() => {});
+		h.session.isCompacting = true;
+		h.editor.setText("/queue /compact soft keep decisions");
+		await h.pressSubmit(ENTER);
+		expect(h.ctx.compactionQueuedMessages.map(item => item.text)).toEqual(["/compact soft keep decisions"]);
+		expect(h.ctx.handleCompactCommand).not.toHaveBeenCalled();
+
+		h.session.isCompacting = false;
+		h.draftWithImage("newer [Image #1]", newerImage, "local://new.jpg");
+		await h.ctx.flushCompactionQueue();
+		expect(h.ctx.handleCompactCommand).toHaveBeenCalledWith("keep decisions", "soft");
+		expect(h.editor.expandedText()).toBe('newer <IMG id="1" path="local://new.jpg"/>');
+		expect(h.editor.pendingImageLinks).toEqual(["local://new.jpg"]);
+	});
+
+	it("a slow compact hook holds a later Enter queue submission behind the compaction", async () => {
+		const g = gate();
+		const h = await createHarness(pi =>
+			pi.on("input", async event => {
+				if (event.text.startsWith("/compact")) await g.hold();
+			}),
+		);
+		h.editor.setText("/compact soft keep decisions");
+		const compacting = h.pressSubmit(FOLLOW_UP);
+		await g.entered;
+		h.editor.setText("/queue inspect the result");
+		const submitting = h.pressSubmit(ENTER);
+		g.release();
+		await Promise.all([compacting, submitting]);
+
+		expect(h.ctx.yieldCompaction?.text).toBe("/compact soft keep decisions");
+		expect(h.ctx.compactionQueuedMessages.map(message => message.text)).toEqual(["inspect the result"]);
+		expect(h.session.followUp).not.toHaveBeenCalled();
+	});
+
+	it("Ctrl+Enter /queue queues the attachments of its detached draft", async () => {
+		const h = await createHarness(() => {});
+		h.draftWithImage("/queue inspect [Image #1]");
+		await h.pressSubmit(FOLLOW_UP);
+		expect(h.session.followUp.mock.calls).toEqual([
+			[
+				'inspect <IMG id="1" path="local://original.png"/>',
+				[originalImage],
+				{ richText: ["inspect ", { type: "image", n: 1, link: "local://original.png" }] },
+			],
+		]);
 	});
 
 	it("Ctrl+Enter /queue that rejects (held in the queue call or its input hook) restores it beside a newer draft", async () => {
@@ -640,10 +786,9 @@ describe("interactive native input ingress", () => {
 		h.draftWithImage();
 		await h.pressSubmit(FOLLOW_UP);
 
-		expect(h.ctx.compactionQueuedMessages).toEqual([
+		expect(h.ctx.compactionQueuedMessages).toMatchObject([
 			{
-				text: "/skill:review changed ",
-				richText: ["/skill:review changed ", { type: "image", n: 1 }],
+				richText: ["/skill:review changed ", { type: "image", n: 1, link: expect.stringMatching(/^blob:/) }],
 				mode: "followUp",
 				images: [transformedImage],
 			},

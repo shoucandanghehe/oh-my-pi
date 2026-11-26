@@ -1141,7 +1141,7 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; imageLinks?: (string | undefined)[] },
 	): void {
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
@@ -1149,6 +1149,7 @@ export class UiHelpers {
 			text: richText === undefined ? text : richTextToPlainCopy(richText),
 			mode,
 			images: queuedImages,
+			imageLinks: options?.imageLinks,
 			...(richText === undefined ? {} : { richText }),
 		});
 		this.ctx.composer.addToHistory(text, richText);
@@ -1176,7 +1177,10 @@ export class UiHelpers {
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const builtin = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
-			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
+			input:
+				message.images || message.richText
+					? { images: message.images, richText: message.richText, imageLinks: message.imageLinks }
+					: undefined,
 			draftDetached: true,
 		});
 		if (builtin === true) {
@@ -1246,21 +1250,30 @@ export class UiHelpers {
 	}
 
 	async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
-		// Follow-ups queued behind a yield compaction wait for it, not for a pass that lands first.
-		if (this.ctx.yieldCompaction) return;
+		while (!this.ctx.yieldCompaction && this.ctx.compactionQueuedMessages.length > 0) {
+			if (!(await this.#flushCompactionBatch(options))) return;
+		}
+		if (!this.ctx.yieldCompaction) this.ctx.compactionQueueOrigin = undefined;
+	}
+
+	async #flushCompactionBatch(options?: { willRetry?: boolean }): Promise<boolean> {
 		const origin = this.ctx.compactionQueueOrigin;
-		this.ctx.compactionQueueOrigin = undefined;
-		if (this.ctx.compactionQueuedMessages.length === 0) return;
-		// Held behind the queued compaction that just ran: a switch or tree move while it summarized
-		// means they belong to a conversation that is no longer live, so they go back to the editor.
-		if (origin && !continuesConversation(this.ctx.sessionManager, origin)) {
+		const isCurrent = () => !origin || continuesConversation(this.ctx.sessionManager, origin);
+		if (!isCurrent()) {
+			this.ctx.compactionQueueOrigin = undefined;
 			this.ctx.restoreCompactionQueueToEditor();
-			return;
+			return false;
 		}
 
 		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])];
 		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
 		this.ctx.updatePendingMessagesDisplay();
+		const checkBranch = (remaining: CompactionQueuedMessage[], from = 0): boolean => {
+			if (isCurrent()) return true;
+			this.ctx.compactionQueuedMessages.unshift(...remaining.slice(from));
+			this.ctx.restoreCompactionQueueToEditor();
+			return false;
+		};
 		// On failure the batch goes back to the compaction queue, so the messages this flush pushed
 		// onto the session queues must leave them. Only those: what other sources queue (an
 		// extension's message, input sent through other paths), before, during or after the flush,
@@ -1296,17 +1309,18 @@ export class UiHelpers {
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
 			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
-			this.ctx.compactionQueuedMessages = batch;
+			this.ctx.compactionQueuedMessages.unshift(...batch);
 			reportFailure(batch.length, error);
 		};
 
 		try {
 			if (options?.willRetry) {
-				for (const message of queuedMessages) {
+				for (const [index, message] of queuedMessages.entries()) {
+					if (!checkBranch(queuedMessages, index)) return false;
 					await this.#deliverQueuedMessage(message, onDelivered);
 				}
 				this.ctx.updatePendingMessagesDisplay();
-				return;
+				return !restored;
 			}
 
 			let firstPromptIndex = -1;
@@ -1318,10 +1332,11 @@ export class UiHelpers {
 				}
 			}
 			if (firstPromptIndex === -1) {
-				for (const message of queuedMessages) {
+				for (const [index, message] of queuedMessages.entries()) {
+					if (!checkBranch(queuedMessages, index)) return false;
 					await this.#deliverQueuedMessage(message, onDelivered);
 				}
-				return;
+				return !restored;
 			}
 
 			const preCommands = queuedMessages.slice(0, firstPromptIndex);
@@ -1329,18 +1344,21 @@ export class UiHelpers {
 			firstPrompt = first;
 			const rest = queuedMessages.slice(firstPromptIndex + 1);
 
-			for (const message of preCommands) {
+			for (const [index, message] of preCommands.entries()) {
+				if (!checkBranch(queuedMessages, index)) return false;
 				// preCommands are all slash commands; #deliverQueuedMessage handles
 				// that branch (no local-submission marking needed since slash
 				// commands don't generate a matching user message_start).
 				await this.#deliverQueuedMessage(message, onDelivered);
 			}
+			const admission = Promise.withResolvers<void>();
 
 			const onFirstQueued = (queued: readonly AgentMessage[]) => {
 				firstQueued = queued;
 			};
 			const onFirstAdmitted = () => {
 				firstAdmitted = firstQueued;
+				admission.resolve();
 				// Admitted after the batch was already restored with it: the session must not send
 				// it as well. Take a queued prompt back out (the batch keeps it); a prompt whose turn
 				// already started leaves the batch instead.
@@ -1387,6 +1405,7 @@ export class UiHelpers {
 			// recordLocalSubmission and dispose manually in the catch. Skill prompts
 			// are rebuilt as user-attributed custom messages so queued `/skill:` text
 			// is not sent as a literal prompt after compaction.
+			let promptPromise: Promise<unknown>;
 			if (isKnownSkillCommand(this.ctx, first.text, first.richText)) {
 				const built = await buildSkillCommandPrompt(
 					this.ctx,
@@ -1396,24 +1415,26 @@ export class UiHelpers {
 					undefined,
 					first.richText,
 				);
-				if (built) {
-					this.ctx.session
-						.promptCustomMessage(built.message, {
-							...built.options,
-							onPromptQueued: onFirstQueued,
-							onPromptAdmitted: onFirstAdmitted,
-						})
-						.then(sent => {
-							if (sent === false) onFirstDropped();
-						}, onFirstFailed);
-				}
+				if (!checkBranch([first, ...rest])) return false;
+				promptPromise = built
+					? this.ctx.session
+							.promptCustomMessage(built.message, {
+								...built.options,
+								onPromptQueued: onFirstQueued,
+								onPromptAdmitted: onFirstAdmitted,
+							})
+							.then(sent => {
+								if (sent === false) onFirstDropped();
+							}, onFirstFailed)
+					: Promise.resolve();
 			} else {
+				if (!checkBranch([first, ...rest])) return false;
 				const disposeFirstPrompt = this.ctx.recordLocalSubmission(
 					first.text,
 					first.images?.length ?? 0,
 					first.richText,
 				);
-				this.ctx.session
+				promptPromise = this.ctx.session
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
@@ -1427,21 +1448,26 @@ export class UiHelpers {
 					});
 			}
 
-			for (const message of rest) {
+			await Promise.race([admission.promise, promptPromise]);
+			if (restored) return false;
+			for (const [index, message] of rest.entries()) {
+				if (!checkBranch(rest, index)) return false;
 				await this.#deliverQueuedMessage(message, onDelivered);
 				// The first prompt failed while the rest was still being delivered: the whole batch is
 				// back in the compaction queue, so take back what was delivered since and stop.
 				if (restored) {
 					this.ctx.session.dropQueuedMessages(deliveredByFlush);
-					return;
+					return false;
 				}
 			}
 			this.ctx.updatePendingMessagesDisplay();
 			// The dispatch above bypasses `getUserInput`, so nothing would schedule
 			// the next loop iteration for a prompt queued during compaction.
 			if (this.ctx.loopModeEnabled) this.ctx.armLoopAutoSubmit();
+			return true;
 		} catch (error) {
 			restoreQueue(error);
+			return false;
 		}
 	}
 
