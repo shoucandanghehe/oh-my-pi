@@ -41,7 +41,7 @@ import {
 } from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
-import { statusLineHost } from "../status-line-host";
+import { readStatusLineSettings, statusLineHost } from "../status-line-host";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
 import {
 	type CodexResetFireworksEvent,
@@ -138,6 +138,7 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Wall clock, advanced once a second while a segment shows time, and at the shown cost's and cache's edges. */
 	readonly #clock = signal(Date.now());
 	readonly #saved: Signal<StatusLineSettings>;
+	readonly #workspacePane: boolean;
 	readonly #preview = signal<Partial<StatusLineSettings> | undefined>(undefined);
 	readonly #hooks = signal<ReadonlyMap<string, string>>(new Map());
 	readonly #awaiting = signal(false);
@@ -246,7 +247,7 @@ export class SessionStatusLine implements StatusLineModel {
 		const model = session.state.model ?? session.model;
 		const last = session.state.messages.at(-1);
 		const failedAt = last?.role === "assistant" && last.stopReason === "error" ? last.timestamp : undefined;
-		if (this.#live()) this.#syncUsage(model?.provider, model?.id, failedAt);
+		if (!this.#workspacePane && this.#live()) this.#syncUsage(model?.provider, model?.id, failedAt);
 		return session.getAnthropicSlowModeLabel();
 	});
 	readonly #speculation = computed(() => {
@@ -302,11 +303,15 @@ export class SessionStatusLine implements StatusLineModel {
 		};
 	});
 
-	constructor(session: AgentViewSession, options?: { deferStartupReads?: boolean; startupContext?: StatusContext }) {
+	constructor(
+		session: AgentViewSession,
+		options?: { deferStartupReads?: boolean; startupContext?: StatusContext; workspacePane?: boolean },
+	) {
 		this.#session = session;
 		this.#live = signal(!options?.deferStartupReads);
 		this.#startupContext = options?.startupContext;
-		this.#saved = signal(statusLineHost.getSettings());
+		this.#workspacePane = options?.workspacePane ?? false;
+		this.#saved = signal(this.#readSettings());
 		this.#attach(session);
 		this.#syncClock();
 	}
@@ -314,6 +319,10 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Start reading context, checkout and account usage once startup can spare the event loop. */
 	finishStartup(): void {
 		this.#live.set(true);
+	}
+
+	#readSettings(): StatusLineSettings {
+		return this.#workspacePane ? readStatusLineSettings(this.#session.settings) : statusLineHost.getSettings();
 	}
 
 	/** Called with the first PR the active branch resolves to (terminal title). */
@@ -514,13 +523,13 @@ export class SessionStatusLine implements StatusLineModel {
 
 	previewSettings(settings: Partial<StatusLineSettings> | undefined): void {
 		this.#preview.set(settings);
-		if (settings === undefined) this.#saved.set(statusLineHost.getSettings());
+		if (settings === undefined) this.#saved.set(this.#readSettings());
 		this.#syncClock();
 	}
 
 	/** Re-read the saved `statusLine.*` settings (after a settings change). */
 	reloadSettings(): void {
-		this.#saved.set(statusLineHost.getSettings());
+		this.#saved.set(this.#readSettings());
 		this.#syncClock();
 	}
 
@@ -861,7 +870,7 @@ export class SessionStatusLine implements StatusLineModel {
 		if (!this.#live() || this.#checkoutHomed) return {};
 		const wantsGit = segments.includes("git") || segments.includes("pr");
 		const wantsPath = segments.includes("path");
-		if (!statusLineHost.gitEnabled() || (!wantsGit && !wantsPath)) return {};
+		if ((!wantsGit && !wantsPath) || !statusLineHost.gitEnabled()) return {};
 		const snapshot = this.#vcs();
 		const cwd = getProjectDir();
 		const wantsPr = segments.includes("pr");

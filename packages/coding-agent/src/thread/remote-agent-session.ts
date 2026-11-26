@@ -49,7 +49,8 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import type { ExtensionRunner } from "../extensibility/extensions";
-import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
+import type { ExtensionPresentation, ExtensionPresentationSource } from "../extensibility/extensions/presentation";
+import type { CompactOptions, ContextUsage, InputEventResult } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
@@ -135,6 +136,7 @@ import {
 	restoreStreamedToolArgs,
 	type SessionAbortOptions,
 	type SessionEntriesDelta,
+	type SessionExtensionPresentation,
 	type SessionHostProtocol,
 	type SessionMessagesDelta,
 	type SessionMirrorState,
@@ -228,6 +230,7 @@ function emptyViewState(): SessionViewState {
 		tools: [],
 		toolNames: [],
 		builtInTools: [],
+		extensionPresentation: { widgets: [], statuses: [] },
 		pendingToolResults: [],
 		runToolCallIds: [],
 		systemPrompt: [],
@@ -356,6 +359,23 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	readonly #speculationStateListeners = new Set<() => void>();
+	readonly #presentationListeners = new Set<() => void>();
+	#presentation: ExtensionPresentation = {
+		widgets: [],
+		statuses: new Map(),
+	};
+	readonly presentation: ExtensionPresentationSource = {
+		getPresentation: () => this.#presentation,
+		subscribePresentation: listener => {
+			const first = !this.#hasViewObservers();
+			this.#presentationListeners.add(listener);
+			if (first) this.#watch(true);
+			return () => {
+				if (!this.#presentationListeners.delete(listener)) return;
+				if (!this.#hasViewObservers()) this.#watch(false);
+			};
+		},
+	};
 	#closed: string | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
@@ -423,12 +443,12 @@ export class RemoteAgentSession implements AgentViewSession {
 			getTree: () => this.#entryIndex.tree(this.#entries),
 			appendLabelChange: (id, label) => this.#command("appendLabelChange", id, label),
 			subscribeToEntries: observer => {
-				const first = this.#entryObservers.size === 0 && this.#listeners.size === 0;
+				const first = !this.#hasViewObservers();
 				this.#entryObservers.add(observer);
 				if (first) this.#watch(true);
 				return () => {
 					if (!this.#entryObservers.delete(observer)) return;
-					if (this.#entryObservers.size === 0 && this.#listeners.size === 0) this.#watch(false);
+					if (!this.#hasViewObservers()) this.#watch(false);
 				};
 			},
 			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
@@ -634,6 +654,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	prewarmModelConnection(): void {
 		void this.#command("prewarmModelConnection").catch(() => {});
+	}
+
+	emitInteractiveInput(text: string, images?: ImageContent[]): Promise<InputEventResult | undefined> {
+		return this.#command("emitInteractiveInput", text, images);
 	}
 
 	/**
@@ -1007,13 +1031,17 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#notify("refreshIdleMaintenance");
 	}
 
+	#hasViewObservers(): boolean {
+		return this.#listeners.size > 0 || this.#entryObservers.size > 0 || this.#presentationListeners.size > 0;
+	}
+
 	subscribe(listener: AgentSessionEventListener): () => void {
-		const first = this.#listeners.size === 0 && this.#entryObservers.size === 0;
+		const first = !this.#hasViewObservers();
 		this.#listeners.add(listener);
 		if (first) this.#watch(true);
 		return () => {
 			if (!this.#listeners.delete(listener)) return;
-			if (this.#listeners.size === 0 && this.#entryObservers.size === 0) this.#watch(false);
+			if (!this.#hasViewObservers()) this.#watch(false);
 		};
 	}
 
@@ -1168,6 +1196,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#view.compactionSpeculation !== prevSpeculation) {
 			this.#emitSpeculationChange();
 		}
+		this.#applyExtensionPresentation(state.extensionPresentation);
 	}
 
 	/** Bridge only: merge a view-state patch from the publisher. */
@@ -1181,6 +1210,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#view.compactionSpeculation !== prevSpeculation) {
 			this.#emitSpeculationChange();
 		}
+		if (patch.extensionPresentation) this.#applyExtensionPresentation(patch.extensionPresentation);
+	}
+
+	#applyExtensionPresentation(presentation: SessionExtensionPresentation): void {
+		this.#presentation = { widgets: presentation.widgets, statuses: new Map(presentation.statuses) };
+		for (const listener of this.#presentationListeners) listener();
 	}
 
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
@@ -1291,6 +1326,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#runStateListeners.clear();
 		this.#speculationStateListeners.clear();
 		this.#entryObservers.clear();
+		this.#applyExtensionPresentation({ widgets: [], statuses: [] });
+		this.#presentationListeners.clear();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
@@ -1301,7 +1338,10 @@ export class RemoteAgentSession implements AgentViewSession {
 			const args = forwarded.streamArgsPatch
 				? (applyWirePatch(previousArgs, forwarded.streamArgsPatch) as StreamedToolArgs | undefined)
 				: previousArgs;
-			const message = restoreStreamedToolArgs(applyWirePatch(this.#streamBase, forwarded.patch) as AgentMessage, args);
+			const message = restoreStreamedToolArgs(
+				applyWirePatch(this.#streamBase, forwarded.patch) as AgentMessage,
+				args,
+			);
 			this.#streamBase = message;
 			return {
 				type: "message_update",

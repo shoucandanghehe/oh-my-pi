@@ -247,7 +247,12 @@ import { createExtensionModelQuery } from "../extensibility/extensions/model-api
 import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../discovery/helpers";
 import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
-import type { CompactOptions, ContextUsage, SendMessageOptions } from "../extensibility/extensions/types";
+import type {
+	CompactOptions,
+	ContextUsage,
+	InputEventResult,
+	SendMessageOptions,
+} from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
@@ -10143,6 +10148,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionId = this.agent.sessionId;
 		if (sessionId) noteClaudeCacheActivity(sessionId);
 		void prewarmModelConnection(model);
+	}
+
+	async emitInteractiveInput(text: string, images?: ImageContent[]): Promise<InputEventResult | undefined> {
+		return this.extensionRunner?.emitInput(text, images, "interactive");
 	}
 
 	get isAborting(): boolean {
@@ -21999,6 +22008,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Get the extension runner (for setting UI context and error handlers).
 	 */
 	get extensionRunner(): ExtensionRunner | undefined {
+		return this.#extensionRunner;
+	}
+
+	get presentation(): ExtensionRunner | undefined {
 		return this.#extensionRunner;
 	}
 

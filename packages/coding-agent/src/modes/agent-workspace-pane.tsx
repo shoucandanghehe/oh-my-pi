@@ -1,8 +1,14 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { createSurface, type KeyEvent } from "@oh-my-pi/pi-tui";
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import { createSurface, effect, onCleanup, Show, untrack, type KeyEvent } from "@oh-my-pi/pi-tui";
+import { CombinedAutocompleteProvider } from "../autocomplete/autocomplete";
 import { getKeybindings } from "../config/keybindings/keybindings";
-import { appFollowUpKeys, matchesAnyKey, matchesAppInterrupt } from "../config/keybindings/matchers";
+import {
+	appFollowUpKeys,
+	appToolsExpandKeys,
+	matchesAnyKey,
+	matchesAppInterrupt,
+} from "../config/keybindings/matchers";
 import type { Settings } from "../config/settings";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentHubRegistry } from "../registry/agent-hub-types";
@@ -15,26 +21,44 @@ import {
 	queueEntriesForDraft,
 	sessionCommandQueue,
 } from "../session/session-command-queue";
-import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
+import { BUILTIN_SLASH_COMMANDS, lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import { Composer } from "../ui/composer/composer";
+import { PaneExtensionWidgets, useExtensionPresentation } from "../ui/dock/widgets";
 import { AgentTranscriptViewerModel } from "../ui/overlays/panels/agent-transcript-viewer-model";
 import { AgentWorkspaceStatus, AgentWorkspaceTranscript } from "../ui/overlays/panels/agent-transcript-viewer";
 import { TreeSelector } from "../ui/overlays/pickers/tree-selector";
 import { Overlays } from "../ui/shell/overlays";
-import { isClipboardTerminalLocal, readClipboardContent } from "../utils/clipboard";
+import { StatusLine } from "../ui/status/status-line";
+import {
+	copyToClipboard,
+	isClipboardTerminalLocal,
+	readClipboardContent,
+	readTextFromClipboard,
+} from "../utils/clipboard";
 import { EnhancedPasteController } from "../utils/enhanced-paste";
+import { getEditorCommand, openInEditor } from "../utils/external-editor";
 import { htmlToPaste } from "../utils/html-paste";
 import { ensureSupportedImageInput } from "../utils/image-input";
 import { agentTranscriptSource } from "./agent-hub-runtime";
 import { firstOfKind } from "./controllers/selector-views";
+import { SessionStatusLine } from "./interactive/status-line";
+import { cfgAutocompleteMaxVisible, cfgTuiVimMode, cfgTuiVimStartMode, cfgTuiVimYankToClipboard } from "./settings";
 import type { NativeWorkspaceSurface } from "./native-workspace/workspace";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 import { compactImageMarkers, shiftImageMarkers } from "./view-model/prompt/composer-attachments";
 import { mergeQueueEntries, parseQueueShorthand, splitQueuedMessages } from "./view-model/prompt/queue-input";
 import { materializeImageChipLinks } from "./utils/ui-helpers";
 import { conversationPosition } from "./utils/conversation-position";
+
+const COMMANDS = [
+	{ name: "stop", description: "Interrupt this agent" },
+	{ name: "retry", description: "Retry this agent’s last failed turn" },
+	{ name: "continue", description: "Continue this agent" },
+	...BUILTIN_SLASH_COMMANDS.filter(command => command.name === "queue" || command.name === "compact"),
+	{ name: "tree", description: "Navigate this agent’s history" },
+];
 
 interface Draft {
 	text: string;
@@ -87,6 +111,7 @@ interface AgentPaneOptions {
 	readonly agentId: string;
 	readonly close: () => void;
 	readonly rows: () => number;
+	readonly columns: () => number;
 	readonly writeRaw?: (data: string) => void;
 	readonly registry: Pick<AgentHubRegistry<AgentRef>, "get">;
 	readonly lifecycle?: Pick<AgentLifecycleApi, "ensureLive">;
@@ -95,6 +120,8 @@ interface AgentPaneOptions {
 	readonly draft: AgentPaneDraft;
 	readonly isCurrent: () => boolean;
 	readonly knownCommand: (text: string) => boolean;
+	readonly copyText?: (text: string) => Promise<void>;
+	readonly editInTerminal?: (run: () => Promise<string | null>) => Promise<string | null>;
 }
 
 export interface AgentWorkspaceSurface extends NativeWorkspaceSurface {
@@ -122,8 +149,12 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 	let disposed = false;
 	let interacted = false;
 	let generation = 0;
+	let submissionTail = Promise.resolve();
+	let preparingAdmissions = 0;
+	let submitMode: "steer" | "followUp" = "steer";
 	let composer: Composer;
 	const sendable = ref()?.kind !== "advisor" && (lifecycle !== undefined || remote !== undefined);
+	const local = sendable && lifecycle !== undefined && !remote;
 	const model = new AgentTranscriptViewerModel({
 		agentId,
 		transcript: agentTranscriptSource,
@@ -134,6 +165,20 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		terminalRows: rows,
 		expandKeys: keybindings.keysFor("app.tools.expand"),
 		hubKeys: [],
+		actions: {
+			prompt: (act, prompt) => {
+				if (act === "copy-message") copy(prompt.text);
+			},
+			reply: (act, message, text) => {
+				if ((act === "copy-answer" || act === "copy-error") && text) copy(text);
+				if (act === "retry" && canRetry(message)) retryFromPane();
+			},
+			allowAction: (act, message) =>
+				act === "copy-message" ||
+				act === "copy-answer" ||
+				act === "copy-error" ||
+				(act === "retry" && message !== undefined && canRetry(message)),
+		},
 		onClose: close,
 		onHubClose: close,
 	});
@@ -141,6 +186,31 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		if (disposed) return;
 		model.notice = message;
 		model.touch();
+	}
+
+	function copy(text: string): void {
+		if (!text || disposed || !ref()) return;
+		interacted = true;
+		void (options.copyText ?? copyToClipboard)(text).catch(error => notice(`Copy failed: ${String(error)}`));
+	}
+
+	function canRetry(message: AssistantMessage): boolean {
+		if (!local || message.stopReason !== "error") return false;
+		const last = model.blocks().findLast(block => block.kind === "assistant" && block.actionMessage !== undefined);
+		return last?.kind === "assistant" && last.actionMessage === message;
+	}
+
+	async function retry(session: AgentViewSession): Promise<void> {
+		if (!(await session.retry())) throw new Error("This agent has no failed turn to retry");
+	}
+
+	function retryFromPane(): void {
+		interacted = true;
+		void ensure()
+			.then(session => {
+				if (!disposed) return retry(session);
+			})
+			.catch(error => notice(String(error)));
 	}
 
 	function tree(session: AgentViewSession): void {
@@ -186,20 +256,41 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 	async function stop(session: AgentViewSession | undefined): Promise<void> {
 		generation++;
 		if (!session) return;
-		if (!session.isStreaming) {
+		const queue = sessionCommandQueue(session);
+		const hasHeldInput = queue.request !== undefined || queue.messages.length > 0;
+		if (!session.isStreaming && !session.hasInterruptibleInput && !hasHeldInput) {
 			await session.abort({ reason: USER_INTERRUPT_LABEL });
 			return;
 		}
-		const queue = sessionCommandQueue(session);
-		await session.interruptAndRestoreQueue(
-			input => {
-				const entries = queueEntriesForDraft(input, queue.takeForRestore());
-				if (!entries.length) return;
+		await session.interruptAndRestoreQueue(input => {
+			const entries = queueEntriesForDraft(input, queue.takeForRestore());
+			if (entries.length) {
 				const { text, images, imageLinks } = mergeQueueEntries(entries, 0);
 				draft.restore({ text, images, links: imageLinks });
-			},
-			queue.request !== undefined || queue.messages.length > 0,
-		);
+			}
+		}, hasHeldInput);
+	}
+
+	function restoreHeld(session: AgentViewSession): void {
+		const { request, messages } = sessionCommandQueue(session).takeForRestore();
+		const entries = request ? [{ text: `/queue ${request.text}` }, ...messages] : messages;
+		if (entries.length) {
+			const { text, images, imageLinks } = mergeQueueEntries(entries, 0);
+			draft.restore({ text, images, links: imageLinks });
+		}
+	}
+
+	function flushHeld(session: AgentViewSession): Promise<void> {
+		const queue = sessionCommandQueue(session);
+		return queue.drain(session, {
+			execute: message =>
+				admit(session, message, undefined, generation, () => {
+					const index = queue.messages.indexOf(message);
+					if (index !== -1) queue.messages.splice(index, 1);
+				}),
+			restore: () => restoreHeld(session),
+			changed: () => model.poll(),
+		});
 	}
 
 	async function send(input: Draft, mode: "steer" | "followUp", submittedGeneration: number): Promise<void> {
@@ -239,7 +330,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		}
 		if (
 			command &&
-			!["retry", "continue", "compact", "tree"].includes(command.name) &&
+			!COMMANDS.some(candidate => candidate.name === command?.name) &&
 			(lookupBuiltinSlashCommand(command.name) || options.knownCommand(text))
 		) {
 			throw new Error(`This command is not available in this pane: /${command.name}`);
@@ -250,7 +341,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		if (command?.name === "retry" || command?.name === "continue" || command?.name === "tree") {
 			if (command.args.trim() || images?.length) throw new Error(`Usage: /${command.name}`);
 			if (command.name === "retry") {
-				if (!(await session.retry())) throw new Error("This agent has no failed turn to retry");
+				await retry(session);
 			} else if (command.name === "continue") {
 				if (session.continuePausedAgents) {
 					const result = await session.continuePausedAgents();
@@ -267,18 +358,6 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			const queue = sessionCommandQueue(session);
 			const args = parseCompactArgs(command.args);
 			if ("error" in args) throw new Error(args.error);
-			const restore = () => {
-				const { request, messages } = queue.takeForRestore();
-				for (const message of messages)
-					draft.restore({ text: message.text, images: message.images, links: message.imageLinks });
-				if (request) draft.restore({ text: `/queue ${request.text}` });
-			};
-			const flush = () =>
-				queue.drain(session, {
-					execute: message => admit(session, message),
-					restore,
-					changed: () => model.poll(),
-				});
 			if (mode === "followUp" || queue.holdsInput) {
 				queue.request = {
 					...conversationPosition(session.sessionManager),
@@ -289,18 +368,18 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 				for (const followUp of followUps ?? []) queue.messages.push({ text: followUp, mode: "followUp" });
 				void queue
 					.run(session, {
-						settleSubmissions: () => Promise.resolve(),
-						hasPendingSubmission: () => false,
+						settleSubmissions: () => submissionTail,
+						hasPendingSubmission: () => preparingAdmissions > 0,
 						isCurrent: () => options.isCurrent() && current() === session,
 						execute: async request => {
 							await session.compact(request.instructions, { mode: request.mode });
 						},
-						flush,
-						restore,
+						flush: () => flushHeld(session),
+						restore: () => restoreHeld(session),
 						changed: () => model.poll(),
 					})
 					.catch(error => {
-						restore();
+						restoreHeld(session);
 						notice(String(error));
 					});
 			} else {
@@ -308,7 +387,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 				try {
 					await session.compact(args.instructions, { mode: args.mode });
 				} finally {
-					await flush();
+					await flushHeld(session);
 				}
 			}
 			return;
@@ -319,10 +398,9 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			queue.origin ??= conversationPosition(session.sessionManager);
 			queue.messages.push({ text, images, imageLinks: input.links, mode });
 			for (const followUp of followUps ?? []) queue.messages.push({ text: followUp, mode: "followUp" });
-			model.poll();
 			return;
 		}
-		await admit(session, { text, images, mode }, followUps, submittedGeneration);
+		await admit(session, { text, images, imageLinks: input.links, mode }, followUps, submittedGeneration);
 	}
 
 	async function admit(
@@ -330,30 +408,48 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		input: CompactionQueuedMessage,
 		followUps?: string[],
 		submittedGeneration = generation,
+		onAdmitted?: () => void,
 	): Promise<void> {
-		let { text, images } = input;
-		const queue = sessionCommandQueue(session);
-		const prepare = Promise.resolve(session.extensionRunner?.emitInput(text, images, "interactive"));
-		queue.trackSubmission(
-			prepare.then(
-				() => {},
-				() => {},
-			),
-		);
-		const result = await prepare;
-		if (result?.handled) return;
-		if (result?.text !== undefined) text = result.text.trim();
-		images = result?.images ?? images;
-		if (!text && !images?.length) return;
-		if (submittedGeneration !== generation || current() !== session)
-			throw new Error("The pane's target changed before sending");
-		await session.prompt(text, {
-			images,
-			followUps,
-			streamingBehavior: input.mode,
-			runCommands: false,
-			throwOnDrop: true,
-		});
+		const previous = submissionTail;
+		const submission = Promise.withResolvers<void>();
+		submissionTail = submission.promise;
+		preparingAdmissions++;
+		let released = false;
+		const release = () => {
+			if (released) return;
+			released = true;
+			preparingAdmissions--;
+			submission.resolve();
+		};
+		sessionCommandQueue(session).trackSubmission(submission.promise);
+		const checkTarget = () => {
+			if (submittedGeneration !== generation || current() !== session)
+				throw new Error("The pane's target changed before sending");
+		};
+		try {
+			await previous;
+			checkTarget();
+			let { text, images } = input;
+			const result = await session.emitInteractiveInput(text, images);
+			checkTarget();
+			if (result?.handled) return;
+			if (result?.text !== undefined) text = result.text.trim();
+			images = result?.images ?? images;
+			if (!text && !images?.length) return;
+			await session.prompt(text, {
+				images,
+				followUps,
+				streamingBehavior: input.mode,
+				runCommands: false,
+				throwOnDrop: true,
+				onPromptAdmitted() {
+					onAdmitted?.();
+					release();
+				},
+			});
+		} finally {
+			release();
+		}
 	}
 
 	function submit(text: string, mode: "steer" | "followUp"): void {
@@ -382,7 +478,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;
-		if (keybindings.matches(key, "app.tools.expand")) {
+		if (matchesAnyKey(key, appToolsExpandKeys(keybindings))) {
 			model.toggleExpanded();
 			return true;
 		}
@@ -390,28 +486,94 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			return pasteNative();
 		}
 		if (overlays.open()) return false;
-		if (key.id === "escape") {
-			const session = current();
-			if (session?.isStreaming || session?.isCompacting || session?.isRetrying) {
+		if (key.id === "escape" || matchesAppInterrupt(key, keybindings) || keybindings.matches(key, "app.clear")) {
+			const clear = keybindings.matches(key, "app.clear");
+			if (!clear && (composer.completing() || composer.vimConsumesEscape())) return false;
+			const session = local ? current() : undefined;
+			const queue = session && sessionCommandQueue(session);
+			if (
+				session?.isStreaming ||
+				session?.isCompacting ||
+				session?.isRetrying ||
+				session?.hasInterruptibleInput ||
+				queue?.request ||
+				queue?.messages.length ||
+				preparingAdmissions > 0
+			) {
 				void stop(session).catch(error => notice(String(error)));
 			} else if (composer.text() || composer.pendingImages.length) composer.clearDraft();
-			else close();
+			else if (!clear) close();
 			return true;
 		}
-		if (matchesAppInterrupt(key)) {
-			void stop(current()).catch(error => notice(String(error)));
+		if (!sendable) return false;
+		if (keybindings.matches(key, "app.clipboard.copyPrompt")) {
+			copy(composer.expandedText());
 			return true;
 		}
-		if (sendable && matchesAnyKey(key, appFollowUpKeys(keybindings))) {
-			const text = composer.expandedText();
-			submit(text, "followUp");
-			composer.clearDraft({ recall: false });
+		if (keybindings.matches(key, "app.clipboard.copyLine")) {
+			const text = composer.text();
+			const cursor = composer.cursor();
+			const start = cursor === 0 ? 0 : text.lastIndexOf("\n", cursor - 1) + 1;
+			const newline = text.indexOf("\n", cursor);
+			copy(text.slice(start, newline === -1 ? text.length : newline));
 			return true;
 		}
-		if (sendable && keybindings.matches(key, "app.message.dequeue")) {
+		if (keybindings.matches(key, "app.clipboard.pasteTextRaw")) {
+			if (!takesPaste() || !isClipboardTerminalLocal()) return false;
+			void readTextFromClipboard().then(
+				text => {
+					if (text && takesPaste()) composer.insertText(text);
+				},
+				error => notice(`Paste failed: ${String(error)}`),
+			);
+			return true;
+		}
+		const editInTerminal = options.editInTerminal;
+		if (editInTerminal && keybindings.matches(key, "app.editor.external")) {
+			const command = getEditorCommand();
+			if (!command) notice("No editor configured. Set $VISUAL or $EDITOR.");
+			else {
+				const original = composer.expandedText();
+				void editInTerminal(() => openInEditor(command, original, { extension: ".omp.md" })).then(
+					text => {
+						if (!disposed && text !== null && composer.expandedText() === original)
+							composer.setCollapsedText(text);
+					},
+					error => notice(`Failed to open external editor: ${String(error)}`),
+				);
+			}
+			return true;
+		}
+		if (!local) return false;
+		if (matchesAnyKey(key, appFollowUpKeys(keybindings))) {
+			submitMode = "followUp";
+			try {
+				composer.submit();
+			} finally {
+				submitMode = "steer";
+			}
+			return true;
+		}
+		if (keybindings.matches(key, "app.message.dequeue")) {
 			const message = current()?.popLastQueuedMessage();
 			if (message) draft.restore({ text: message.text, images: message.images });
 			else notice("This agent has no queued messages");
+			return true;
+		}
+		if (keybindings.matches(key, "app.retry")) {
+			retryFromPane();
+			return true;
+		}
+		if (keybindings.matches(key, "app.session.tree")) {
+			void ensure()
+				.then(session => {
+					if (!disposed) tree(session);
+				})
+				.catch(error => notice(String(error)));
+			return true;
+		}
+		if (keybindings.matches(key, "app.thinking.cycle")) {
+			current()?.cycleThinkingLevel();
 			return true;
 		}
 		return false;
@@ -421,18 +583,100 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 	const surface = createSurface(() => {
 		composer = new Composer({ sendable: false, placeholder: `Message ${agentId}` });
 		composer.setNativePlaceholder(`Message ${agentId}`);
-		composer.onSubmit = text => submit(text, "steer");
+		composer.onSubmit = text => submit(text, submitMode);
 		composer.addKeyHandler(onKey);
 		if (sendable) draft.attach(composer);
 		composer.addEditListener(() => {
 			interacted = true;
+			if (local && composer.text()) current()?.prewarmModelConnection();
 		});
+		composer.onYank = (text, register) => {
+			if (register === "+" || register === "*" || cfgTuiVimYankToClipboard.get(model.settings() ?? options.settings))
+				copy(text);
+		};
+		if (isClipboardTerminalLocal()) composer.readClipboard = readTextFromClipboard;
+		composer.setImageLinkResolver(async images => {
+			const target = current();
+			if (!target) return [];
+			const links = await materializeImageChipLinks(images, target.sessionManager);
+			return current() === target ? links : [];
+		});
+		effect(() => {
+			const cwd = model.cwd();
+			untrack(() =>
+				composer.setAutocomplete(local && cwd ? new CombinedAutocompleteProvider(COMMANDS, cwd) : undefined),
+			);
+		});
+		effect(() => {
+			const settings = model.settings() ?? options.settings;
+			untrack(() => {
+				composer.setVimStartMode(cfgTuiVimStartMode.get(settings));
+				composer.setVim(cfgTuiVimMode.get(settings));
+				composer.setAutocompleteMaxVisible(cfgAutocompleteMaxVisible.get(settings));
+			});
+		});
+		effect(() => {
+			const session = model.live();
+			if (!session) return;
+			const queue = sessionCommandQueue(session);
+			const recoverHeld = () => {
+				if (current() !== session || session.isCompacting || queue.holdsInput || !queue.messages.length) return;
+				void flushHeld(session).catch(error => {
+					restoreHeld(session);
+					notice(String(error));
+				});
+			};
+			onCleanup(
+				session.subscribe(event => {
+					if (event.type === "manual_compaction_end" || event.type === "auto_compaction_end")
+						queueMicrotask(recoverHeld);
+				}),
+			);
+			queueMicrotask(recoverHeld);
+		});
+		const presentationSource = () => model.live()?.presentation;
+		const presentation = useExtensionPresentation(presentationSource);
+		const size = () => ({ rows: rows(), columns: options.columns() });
 		return {
 			main: <AgentWorkspaceTranscript model={model} />,
 			dock: (
 				<>
 					<AgentWorkspaceStatus model={model} />
+					<PaneExtensionWidgets runner={presentationSource} placement="aboveEditor" size={size} />
 					{sendable && composer.node}
+					<PaneExtensionWidgets runner={presentationSource} placement="belowEditor" size={size} />
+					<Show
+						when={model.live}
+						fallback={
+							!remote && <text key="missing-session" text="Status unavailable · no live session" tone="muted" />
+						}
+					>
+						{session => {
+							const status = new SessionStatusLine(session, { workspacePane: true });
+							status.setSession(session, agentId);
+							onCleanup(() => status.dispose());
+							// Keep the Main renderer, but only request facts useful in a narrow agent pane.
+							status.previewSettings({
+								preset: "custom",
+								leftSegments: ["model"],
+								rightSegments: ["context_pct", "token_total", "cost"],
+								segmentOptions: { model: { showThinkingLevel: true } },
+								compactThinkingLevel: false,
+							});
+							return (
+								<StatusLine
+									settings={status.settings}
+									facts={() => ({
+										...status.facts(),
+										hooks: [...presentation().statuses]
+											.sort(([a], [b]) => a.localeCompare(b))
+											.map(([, text]) => text),
+									})}
+									placement={() => ({ bar: "full", gap: false, autocomplete: composer.completing() })}
+								/>
+							);
+						}}
+					</Show>
 				</>
 			),
 			layer: () => overlays.nodes(),
