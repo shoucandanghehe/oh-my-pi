@@ -37,12 +37,13 @@ interface PauseRun {
 	screen(): string;
 }
 
-function startPause(session: object = idleSession()): PauseRun {
+function startPause(session: object = idleSession(), shutdownWhilePaused?: () => Promise<boolean>): PauseRun {
 	const statuses: string[] = [];
 	const ctx = createInteractiveModeContext({
 		showStatus: (message: string) => {
 			statuses.push(message);
 		},
+		...(shutdownWhilePaused ? { shutdownWhilePaused } : {}),
 	});
 	// The session itself, not merged into the fixture's: the test moves its state while the screen polls.
 	Object.defineProperty(ctx, "session", { value: session, configurable: true });
@@ -249,7 +250,7 @@ describe("pause screen", () => {
 	});
 
 	it.each(["the worker pauses", "the parallel tool finishes"])(
-		"becomes ready with vibe_wait still running after %s",
+		"keeps durable exit unavailable with vibe_wait still running after %s",
 		async pendingWork => {
 			vi.useFakeTimers();
 			const manager = new AsyncJobManager({});
@@ -271,12 +272,19 @@ describe("pause screen", () => {
 					return { content: [{ type: "text", text: "checked" }], details: {} };
 				},
 			};
+			const workerTool: AgentTool = {
+				...parallelTool,
+				name: "worker_check",
+				async execute() {
+					return { content: [{ type: "text", text: "worker checked" }] };
+				},
+			};
 			const workerMock = createMockModel({
 				responses: [
 					async () => {
 						workerEntered.resolve();
 						await releaseWorker.promise;
-						return { content: [{ type: "toolCall", name: parallelTool.name, arguments: {} }] };
+						return { content: [{ type: "toolCall", name: workerTool.name, arguments: {} }] };
 					},
 					{ content: ["done"] },
 				],
@@ -287,7 +295,7 @@ describe("pause screen", () => {
 				"task",
 				"worker turn",
 				async () => {
-					await worker.run([parallelTool]);
+					await worker.run([workerTool]);
 					return "worker done";
 				},
 				{ ownerId: "Main", agentId: workerId },
@@ -332,7 +340,12 @@ describe("pause screen", () => {
 						releaseParallel.resolve();
 						await parallelDone.promise;
 					}
-					expect(screenAfterPoll()).toContain("Paused — ready to suspend");
+					// A blocked wait no longer counts as outstanding work, but its tool result is not committed.
+					const blocked = screenAfterPoll();
+					expect(blocked).not.toContain("Unsettled turns:");
+					expect(blocked).toContain("Pausing — waiting for work to settle");
+					expect(blocked).not.toContain("exit paused");
+					expect(agentPauseGate.ready).toBe(false);
 					expect(session.isStreaming).toBe(true);
 					expect(manager.getJob(jobId)?.status).toBe("running");
 				});
@@ -380,6 +393,29 @@ describe("pause screen", () => {
 			expect(run.ctx.shell.overlays.open()).toBe(false);
 			expect(agentPauseGate.paused).toBe(true); // foreign pause not stolen
 		} finally {
+			run.term.dispose();
+		}
+	});
+	it("won't exit before the barrier, and invokes paused shutdown without releasing it", async () => {
+		const participant = agentPauseGate.registerParticipant();
+		const shutdownWhilePaused = vi.fn(async () => {
+			expect(agentPauseGate.ready).toBe(true);
+			return true;
+		});
+		const run = startPause(idleSession(), shutdownWhilePaused);
+		try {
+			expect(run.screen()).not.toContain("exit paused");
+			run.term.press("q");
+			expect(shutdownWhilePaused).not.toHaveBeenCalled();
+			expect(agentPauseGate.paused).toBe(true);
+			participant.setReady(true);
+			expect(run.screen()).toContain("exit paused");
+			run.term.press("q");
+			await run.done;
+			expect(shutdownWhilePaused).toHaveBeenCalledTimes(1);
+			expect(run.statuses.some(message => message.includes("Resumed after"))).toBe(false);
+		} finally {
+			participant.dispose();
 			run.term.dispose();
 		}
 	});

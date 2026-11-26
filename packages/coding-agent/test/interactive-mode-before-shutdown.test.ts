@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
@@ -14,7 +15,6 @@ import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controlle
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
@@ -71,7 +71,6 @@ describe("InteractiveMode pre-quit extension gate", () => {
 	// The prompts run on the shell: keys reach them through the terminal.
 	const h = useModeHarness({
 		startTerminal: true,
-		sessionManager: dir => SessionManager.inMemory(dir),
 		session: ({ dir, modelRegistry, sessionManager }) => ({
 			extensionRunner: new ExtensionRunner([extension], new ExtensionRuntime(), dir, sessionManager, modelRegistry),
 		}),
@@ -136,6 +135,57 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		expect(attempts).toBe(2);
 		expect(laterHandlers).toBe(1);
 		expectClosed();
+	});
+
+	it.each([false, true])(
+		"uses durable teardown without another close confirmation (pending operator quit: %s)",
+		async pendingQuit => {
+			const entered = Promise.withResolvers<AbortSignal>();
+			const late = Promise.withResolvers<SessionBeforeShutdownResult>();
+			beforeShutdown = event => {
+				if (!pendingQuit) return { cancel: true };
+				entered.resolve(event.signal);
+				return late.promise;
+			};
+			const pausedExit = vi.spyOn(h.session, "disposeForPausedExit");
+			const showStatus = vi.spyOn(h.mode, "showStatus");
+			agentPauseGate.pause();
+			try {
+				const quitting = pendingQuit ? h.mode.shutdown() : undefined;
+				const signal = pendingQuit ? await entered.promise : undefined;
+				const saving = h.mode.shutdownWhilePaused();
+				expect(showStatus.mock.calls).toEqual([["Saving paused session…"]]);
+				expect(await saving).toBe(true);
+				await quitting;
+				expect(signal?.aborted).toBe(pendingQuit ? true : undefined);
+				expect(attempts).toBe(pendingQuit ? 1 : 0);
+				expect(laterHandlers).toBe(0);
+				expect(pausedExit).toHaveBeenCalledTimes(1);
+				expect(h.session.isDisposed).toBe(true);
+				expect(shutdownEvents).toBe(1);
+				expect(postmortem.quit).toHaveBeenCalledTimes(1);
+			} finally {
+				late.resolve({ cancel: true });
+				agentPauseGate.resume();
+			}
+		},
+	);
+
+	it("retries a paused checkpoint that failed before disposal", async () => {
+		await h.mode.init();
+		vi.spyOn(h.session, "preparePausedExit").mockRejectedValueOnce(new Error("turn not settled"));
+		agentPauseGate.pause();
+		try {
+			expect(await h.mode.shutdownWhilePaused()).toBe(false);
+			expect(h.mode.isShuttingDown).toBe(false);
+			expect(agentPauseGate.paused).toBe(true);
+			expectOpen();
+
+			expect(await h.mode.shutdownWhilePaused()).toBe(true);
+			expectClosed();
+		} finally {
+			agentPauseGate.resume();
+		}
 	});
 
 	it.each([

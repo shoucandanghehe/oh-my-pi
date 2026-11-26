@@ -1,8 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The pause screen: the session is held until the user resumes. Shows the pause clock, whether outstanding work
- * settled, what pausing means, and Resume. Both the native tree and the terminal update settlement status from live
- * state while the native clock counts on its own.
+ * Displays the model-boundary barrier and the remaining work while paused.
+ * Resume stays in this process; exit saves the paused turn for `/continue`.
  */
 import { type Accessor, type JSXNode, Show } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -24,13 +23,15 @@ export interface PauseScreenProps {
 	readonly since: Accessor<number>;
 	/** Outstanding turns and jobs (the controller polls until settled). */
 	readonly work: Accessor<PauseWorkStatus>;
+	readonly ready: Accessor<boolean>;
 	onResume(): void;
+	onExit(): void;
 }
 
 const FACTS: ReadonlyArray<readonly [icon: string, head: string, body: string]> = [
-	["users", "Every agent holds", "Main agent, subagents and advisor stop at their next step."],
-	["activity", "Running calls finish", "A reply or tool already under way completes; nothing new starts."],
-	["message", "Queued messages wait", "Steering and follow-ups already queued send after you resume."],
+	["users", "Every agent holds", "Agents and advisors stop before their next model request."],
+	["activity", "Committed tools finish", "An in-flight reply and the tools it calls finish before the hold."],
+	["message", "Queued messages wait", "Steering and follow-ups send when you resume in this process."],
 	["pen", "The repo is yours", "Edit files freely, then tell the agent what changed."],
 ];
 
@@ -51,14 +52,19 @@ export function PauseScreen(props: PauseScreenProps): JSXNode {
 		<col
 			role={rowsRole("omp.pause")}
 			gap="md"
-			term={() => ({ since: props.since(), session: props.sessionName, work: props.work() })}
+			term={() => ({ since: props.since(), session: props.sessionName, work: props.work(), ready: props.ready() })}
 			onKey={key => {
+				if (key.id === "q") {
+					if (props.ready()) props.onExit();
+					return true;
+				}
 				if (!RESUME_KEYS.has(key.id) && !matchesAppInterrupt(key)) return false;
 				props.onResume();
 				return true;
 			}}
 			onAction={act => {
 				if (act === "resume") props.onResume();
+				else if (act === "exit" && props.ready()) props.onExit();
 			}}
 		>
 			<row key="hero" role="omp.pause.hero" align="center" gap="md">
@@ -78,7 +84,7 @@ export function PauseScreen(props: PauseScreenProps): JSXNode {
 				<text
 					key="settlement"
 					role="omp.pause.settlement"
-					spans={() => (isSettled(props.work()) ? SETTLED_SPANS : UNSETTLED_SPANS)}
+					spans={() => (props.ready() && isSettled(props.work()) ? SETTLED_SPANS : UNSETTLED_SPANS)}
 				/>
 				<Show when={() => !isSettled(props.work())}>
 					<text
@@ -106,6 +112,16 @@ export function PauseScreen(props: PauseScreenProps): JSXNode {
 			</col>
 			<row key="actions" role="omp.actions" align="center" gap="sm">
 				<spacer grow={1} />
+				{() =>
+					props.ready() && (
+						<ActionButton
+							id="exit"
+							label="Exit paused"
+							title="Exit paused; resume later with /continue"
+							keys={kbdOf("q")}
+						/>
+					)
+				}
 				<ActionButton
 					id="resume"
 					label="Resume"
