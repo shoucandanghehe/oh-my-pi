@@ -560,6 +560,9 @@ export interface InteractiveModeContext {
 	): Promise<void>;
 	/** A finished background agent or job leaves a receipt in the transcript (a native host draws the tray). */
 	drawsFleetReceipts(): boolean;
+	/** Whether the host can open an independent agent pane instead of replacing Main's view. */
+	canOpenAgentWorkspacePane(): boolean;
+	openAgentWorkspacePane(id: string): Promise<void>;
 	/** Focus the focused agent's parent session, falling back to main (delegates to focusParent). */
 	focusParentSession(): Promise<void>;
 	/** Return the view to the main session (delegates to SessionFocusController.unfocus). */

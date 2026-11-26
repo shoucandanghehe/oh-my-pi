@@ -27,7 +27,13 @@ import { type TrackSegment } from "./view-model/chrome/segment-track";
 import { actionKey } from "../ui/keys/hints";
 
 import { flattenRichText, type RichText, type RichTextPart, type TspText } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImageAtoms } from "../atoms";
+import {
+	legacyTextToRichText,
+	obfuscateRichText,
+	richTextToPlainCopy,
+	shiftAudioAtoms,
+	shiftImageAtoms,
+} from "../atoms";
 import {
 	$env,
 	errorMessage,
@@ -110,8 +116,9 @@ import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type:
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
 import type { AgentHubRegistry } from "../registry/agent-hub-types";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID, type RegistryEvent } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
+import { AgentPaneDraft, type AgentWorkspaceSurface, mountAgentWorkspacePane } from "./agent-workspace-pane";
 import type { AgentTreeSpend } from "./view-model/overlays/agent-hub-projection";
 import {
 	type AgentSession,
@@ -261,6 +268,8 @@ import { MCPCommandController } from "./controllers/mcp-command-controller";
 import { OmfgController } from "./controllers/omfg-controller";
 import { SelectorController } from "./controllers/selector-controller";
 import { SessionFocusController } from "./controllers/session-focus-controller";
+import { NativeAgentPanes } from "./controllers/native-agent-panes";
+import { NativeWorkspace } from "./native-workspace/workspace";
 import { SSHCommandController } from "./controllers/ssh-command-controller";
 import { TanCommandController } from "./controllers/tan-command-controller";
 import { TerminalActivityController } from "./controllers/terminal-activity-controller";
@@ -306,6 +315,7 @@ import type {
 	InteractiveModeContext,
 	InteractiveModeInitOptions,
 	InteractiveSelectorDialogOptions,
+	ModePromptInput,
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
 	ResumeSessionOptions,
@@ -765,13 +775,13 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	scheduledTurn: undefined,
 	presentRecap: undefined,
 };
-type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
 
-function recoveredPrompt(
-	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
-): { richText: RichText; images: readonly ImageContent[]; links?: readonly (string | undefined)[] } {
+function recoveredPrompt(input: ModePromptInput & Pick<SubmittedUserInput, "text" | "followUps">) {
 	const richText = input.richText ?? legacyTextToRichText(input.text);
-	if (!input.followUps?.length) return { richText, images: input.images ?? [], links: input.imageLinks };
+	const audios = [...(input.audios ?? [])];
+	const audioLinks = audios.map((_, i) => input.audioLinks?.[i]);
+	if (!input.followUps?.length)
+		return { richText, images: input.images ?? [], links: input.imageLinks, audios, audioLinks };
 	const images = [...(input.images ?? [])];
 	const links = images.map((_, i) => input.imageLinks?.[i]);
 	const messages: RichText[] = [richText];
@@ -780,13 +790,18 @@ function recoveredPrompt(
 			messages.push(legacyTextToRichText(entry));
 			continue;
 		}
-		messages.push(shiftImageAtoms(entry.richText, images.length, entry.images?.length ?? 0));
+		const rich = shiftImageAtoms(entry.richText, images.length, entry.images?.length ?? 0);
+		messages.push(shiftAudioAtoms(rich, audios.length, entry.audios?.length ?? 0));
+		for (const audio of entry.audios ?? []) {
+			audios.push(audio);
+			audioLinks.push(undefined);
+		}
 		for (const image of entry.images ?? []) {
 			images.push(image);
 			links.push(undefined);
 		}
 	}
-	return { richText: formatQueuedRichText(messages), images, links };
+	return { richText: formatQueuedRichText(messages), images, links, audios, audioLinks };
 }
 type PlanPreModelState = {
 	model?: Model;
@@ -1568,8 +1583,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showAgentHub({ transcript: id });
 			return Promise.resolve();
 		}
-		// Viewing may revive the agent through `running`: the tray must not read that as work.
-		if (!this.#trayShown() || AgentRegistry.global().get(id)?.status === "running") {
+		// Viewing a parked agent can briefly report `running` during its revival.
+		// That is not work: neither the tray nor the workspace should auto-open.
+		if ((!this.#trayShown() && !this.#agentPanes) || AgentRegistry.global().get(id)?.status === "running") {
 			return this.#focusController.focusAgent(id);
 		}
 		this.#trayReviving.add(id);
@@ -1629,6 +1645,69 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	invalidatePendingFocus(): void {
 		this.#focusController.invalidatePendingFocus();
+	}
+
+	get nativeWorkspace(): NativeWorkspace | undefined {
+		return this.shell.native() ? this.#nativeWorkspace : undefined;
+	}
+
+	get #agentPanes(): NativeAgentPanes | undefined {
+		return this.nativeWorkspace ? this.#nativeAgentPanes : this.#ansiAgentPanes;
+	}
+
+	canOpenAgentWorkspacePane(): boolean {
+		return this.#agentPanes !== undefined;
+	}
+
+	async openAgentWorkspacePane(id: string): Promise<void> {
+		const panes = this.#agentPanes;
+		if (!panes) throw new Error("Agent panes require a workspace renderer");
+		if (!this.#agentPaneRef(id)) throw new Error(`Agent ${id} is not available in this session`);
+		await panes.open(id);
+	}
+
+	#agentPaneRef(id: string) {
+		if (id === MAIN_AGENT_ID) return undefined;
+		const registry = this.collabGuest?.agentRegistry ?? AgentRegistry.global();
+		const ref = registry.get(id);
+		if (ref && (this.collabGuest || isSessionTreeRef(ref, this.sessionManager.getSessionFile()))) return ref;
+		return undefined;
+	}
+
+	createAgentWorkspaceSurface(
+		agentId: string,
+		close: () => void,
+		rows: () => number,
+		writeRaw?: (data: string) => void,
+	): AgentWorkspaceSurface {
+		if (!this.#agentPaneRef(agentId)) throw new Error(`Agent ${agentId} is not available in this session`);
+		const owner = this.sessionManager.getSessionId();
+		const registry = this.collabGuest?.agentRegistry ?? AgentRegistry.global();
+		const remote = this.collabGuest?.hubRemote;
+		let draft = this.#agentPaneDrafts.get(agentId);
+		if (!draft) this.#agentPaneDrafts.set(agentId, (draft = new AgentPaneDraft()));
+		return mountAgentWorkspacePane({
+			agentId,
+			close,
+			rows,
+			writeRaw,
+			registry: { get: id => this.#agentPaneRef(id) },
+			remote,
+			lifecycle: this.collabGuest ? undefined : AgentLifecycleManager.global(),
+			draft,
+			isCurrent: () =>
+				this.sessionManager.getSessionId() === owner &&
+				(this.collabGuest?.agentRegistry ?? AgentRegistry.global()) === registry,
+			settings: this.settings,
+			knownCommand: text => this.isKnownSlashCommand(text),
+		});
+	}
+
+	#handleNativeAgentEvent(event: RegistryEvent): void {
+		if (event.ref.status === "running" && this.#trayReviving.has(event.ref.id) && event.type !== "removed") return;
+		if (event.type === "removed" || this.#agentPaneRef(event.ref.id)) {
+			this.#agentPanes?.handle(event);
+		}
 	}
 
 	/** Rebuild the pinned jump list for a `display.pinnedAgents` change (an explicit change wins over click state). */
@@ -1704,6 +1783,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	#agentRegistrySubscriptionTarget?: AgentHubRegistry;
 	/** MCP servers in first-seen order with their connection state. */
 	readonly #mcpStatus = new Map<string, "pending" | "connected" | McpConnectionFailure>();
+	#agentPaneOwner?: string;
+	readonly #agentPaneDrafts = new Map<string, AgentPaneDraft>();
+	#nativeWorkspace?: NativeWorkspace;
+	#nativeAgentPanes?: NativeAgentPanes;
+	#ansiAgentPanes?: NativeAgentPanes;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
 	get subagentEventBus(): EventBus | undefined {
 		return this.#subagentEventBus;
@@ -2225,6 +2309,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		const host = this.shell.host;
 		if (!host) return;
 		host.driver.images.setBudget(cfgTuiMaxInlineImages.get(this.settings));
+		const workspace = NativeWorkspace.fromEnvironment(this.sessionManager.getCwd(), host);
+		if (workspace) {
+			this.#nativeWorkspace = workspace;
+			this.#nativeAgentPanes = new NativeAgentPanes({
+				workspace,
+				create: (id, close, rows, writeRaw) => this.createAgentWorkspaceSurface(id, close, rows, writeRaw),
+				isRunning: id => this.#agentPaneRef(id)?.status === "running",
+				error: error =>
+					this.showError(`Native agent pane failed: ${error instanceof Error ? error.message : String(error)}`),
+			});
+		}
 		const updateFigureCell = (): void => {
 			const caps = host.driver.capabilities;
 			const next = caps.images ? layoutCell(caps.cell ?? DEFAULT_FIGURE_CELL, caps.cellAspect) : undefined;
@@ -2273,6 +2368,35 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A Tern that predates the job lines (or has such a window attached) leaves `jobs` out of its features.
 		this.#effect(() => {
 			this.hud.jobs.hosted.set(!this.shell.native() || this.shell.host?.feature("jobs") === true);
+		});
+		this.#effect(() => {
+			const ansi = host.ansiWorkspace;
+			if (!ansi) return;
+			ansi.active();
+			untrack(() => this.#inputController.enableEnhancedPaste());
+		});
+		this.#effect(() => {
+			const native = this.shell.native();
+			const ansi = host.ansiWorkspace;
+			untrack(() => {
+				if (!native) this.#nativeAgentPanes?.reset();
+				if (ansi !== this.#ansiAgentPanes?.options.workspace) {
+					this.#ansiAgentPanes?.reset();
+					this.#ansiAgentPanes = ansi
+						? new NativeAgentPanes({
+								workspace: ansi,
+								create: (id, close, rows) => this.createAgentWorkspaceSurface(id, close, rows),
+								isRunning: id => this.#agentPaneRef(id)?.status === "running",
+								error: error =>
+									this.showError(
+										`Agent pane failed: ${error instanceof Error ? error.message : String(error)}`,
+									),
+							})
+						: undefined;
+				}
+				const registry = this.collabGuest?.agentRegistry ?? AgentRegistry.global();
+				for (const ref of registry.list()) this.#handleNativeAgentEvent({ type: "registered", ref });
+			});
 		});
 		// Tern reads and shows this session's checkout itself: nothing to read here while it does.
 		this.#effect(() => {
@@ -2674,6 +2798,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					[draft, composer.richText()],
 					[...composer.pendingImages],
 					[...composer.pendingImageLinks],
+					[...composer.pendingAudios],
+					[...composer.pendingAudioLinks],
 				);
 				this.updateEditorBorderColor();
 			}
@@ -3576,6 +3702,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			audios?: AudioContent[];
+			audioLinks?: (string | undefined)[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
@@ -3590,6 +3717,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			images: input.images,
 			imageLinks: input.imageLinks,
 			audios: input.audios,
+			audioLinks: input.audioLinks,
 			customType: input.customType,
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
@@ -3643,10 +3771,16 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.rebuildChatFromMessages();
 			composer.setRichText(
 				later.length
-					? [restored.richText, "\n", shiftImageAtoms(later, restored.images.length)]
+					? [
+							restored.richText,
+							"\n",
+							shiftAudioAtoms(shiftImageAtoms(later, restored.images.length), restored.audios.length),
+						]
 					: restored.richText,
 				images,
 				links,
+				[...restored.audios, ...composer.pendingAudios],
+				[...restored.audioLinks, ...composer.pendingAudioLinks],
 			);
 		}
 		this.updateEditorBorderColor();
@@ -3706,7 +3840,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
 		if (!this.composer.text().trim()) {
 			const restored = recoveredPrompt(prompt);
-			this.composer.setRichText(restored.richText, restored.images, restored.links);
+			this.composer.setRichText(
+				restored.richText,
+				restored.images,
+				restored.links,
+				restored.audios,
+				restored.audioLinks,
+			);
 		}
 	}
 
@@ -4161,11 +4301,21 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Refresh the running-subagents badge and (locally) the subagent-tree spend; true when anything changed. */
 	syncRunningSubagentBadge(): boolean {
 		const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
-		if (this.#agentRegistrySubscriptionTarget !== registry) {
+		const owner = this.sessionManager.getSessionId();
+		if (this.#agentRegistrySubscriptionTarget !== registry || this.#agentPaneOwner !== owner) {
 			this.#agentRegistryUnsubscribe?.();
+			this.#nativeAgentPanes?.reset();
+			this.#ansiAgentPanes?.reset();
+			this.#agentPaneDrafts.clear();
+			this.#agentPaneOwner = owner;
 			this.#agentRegistrySubscriptionTarget = registry;
-			// A roster restore emits one event per agent: coalesce through the observer scheduler.
-			this.#agentRegistryUnsubscribe = registry.onChange(() => this.#scheduleObserverUiSync());
+			this.#agentRegistryUnsubscribe = registry.onChange(event => {
+				// Restoring a roster emits one event per agent. Rebuild the badge and
+				// lists once per burst through the observer scheduler.
+				this.#scheduleObserverUiSync();
+				this.#handleNativeAgentEvent(event);
+			});
+			for (const ref of registry.list()) this.#handleNativeAgentEvent({ type: "registered", ref });
 		}
 		const agentIds = getRunningSubagentBadgeAgentIds(registry);
 		if (this.#runningSubagentCount !== agentIds.length) {
@@ -4227,8 +4377,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	rebuildChatFromMessages(): void {
 		this.#uiHelpers.discardParkedView();
-		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
-		// their live blocks in place, the replay lands above them (#3656).
+		// Keep mounted live blocks across a rebuild. Replay committed tool calls at their original
+		// positions; uncommitted blocks stay after the replay (#3656).
 		const transcript = this.shell.transcript;
 		const live = new Set<TranscriptBlock>();
 		const livePendingTools = new Map<string, PendingTool>();
@@ -5621,6 +5771,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (isKnownSkillCommand(this, text)) {
 			await invokeSkillCommandFromText(this, text, "steer", {
 				images: input?.images,
+				audios: input?.audios,
 				richText: input?.richText,
 				propagateErrors: true,
 			});
@@ -5650,6 +5801,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.session.prompt(text, {
 					streamingBehavior: "steer",
 					images: input?.images?.length ? input.images : undefined,
+					...(input?.audios && { audios: input.audios }),
 					...(input?.richText ? { richText: input.richText } : {}),
 				}),
 			{ imageCount: input?.images?.length ?? 0, richText: input?.richText },
@@ -5686,6 +5838,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					await this.#waitForInFlightSubmission(true);
 					await invokeSkillCommandFromText(this, text, "steer", {
 						images: input?.images,
+						audios: input?.audios,
 						richText: input?.richText,
 						propagateErrors: true,
 					});
@@ -5896,7 +6049,11 @@ export class InteractiveMode implements InteractiveModeContext {
 					? flattenRichText([template.slice(0, at), initialRich, template.slice(at + 1)])
 					: undefined;
 			const images = input?.images?.length ? input.images : undefined;
-			const options = { synthetic: true, ...(richText ? { richText } : {}) };
+			const options = {
+				synthetic: true,
+				...(richText ? { richText } : {}),
+				...(input?.audios && { audios: input.audios }),
+			};
 			if (this.session.isStreaming) {
 				await this.session.followUp(kickoff, images, options);
 			} else {
@@ -6602,6 +6759,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#agentRegistryUnsubscribe = undefined;
 		this.#agentRegistrySubscriptionTarget = undefined;
 		this.#uiHelpers.discardParkedView();
+		this.#nativeAgentPanes?.reset();
+		this.#ansiAgentPanes?.reset();
+		this.#ansiAgentPanes = undefined;
+		this.#nativeWorkspace?.dispose();
+		this.#agentPaneDrafts.clear();
 		this.#eventController.dispose();
 		this.#fireworks?.close();
 		this.statusLine.dispose();
@@ -7408,7 +7570,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; imageLinks?: (string | undefined)[] },
+		options?: Omit<ModePromptInput, "images"> & { preserveDraft?: boolean },
 	): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}
@@ -7913,8 +8075,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#selectorController.showPluginSelector(mode);
 	}
 
-	showUserMessageSelector(options?: RewindOpen): Promise<void> {
-		return this.#selectorController.showUserMessageSelector(options);
+	showUserMessageSelector(options?: RewindOpen | string): Promise<void> {
+		return this.#selectorController.showUserMessageSelector(
+			typeof options === "string" ? { startAt: options } : options,
+		);
 	}
 
 	showCopySelector(): Promise<void> {
@@ -8006,7 +8170,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Queue slash-command input behind the active turn. */
 	handleQueueCommand(
 		message: string,
-		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		detached?: ModePromptInput & { text: string },
 		origin?: ConversationPosition,
 	): Promise<void> {
 		return this.#inputController.handleQueueCommand(message, detached, origin);
