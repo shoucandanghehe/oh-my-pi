@@ -416,8 +416,17 @@ describe("ModelBrowser native model metadata", () => {
 		});
 		const detail = detailLine([flagged]);
 		expect(detail).toContain("swe-2 · new · beta · recommended · 128k ctx · 1k out · free per M");
-		expect(detail).toMatch(/free per M · Fast {2,}agentic coder$/);
+		expect(detail).toMatch(/Fast {2,}agentic coder$/);
 		expect(detailLine([makeModel("openai/gpt-5")])).toContain("gpt-5 · 128k ctx · 1k out · free per M");
+	});
+
+	test("shows effective media separately for user messages and tool results", () => {
+		const model: Model = {
+			...makeModel("fixture/media-model"),
+			input: ["text", "image", "audio", "video"],
+			toolResultInput: ["text", "image"],
+		};
+		expect(detailLine([model])).toContain("user: text/image/audio/video · tools: text/image");
 	});
 
 	test("labels declared pricing states instead of calling the zero rate card free", () => {
@@ -543,9 +552,11 @@ describe("Factory Droid credits", () => {
 			const row = rows.find(line => line.includes("gpt-5.6-sol"));
 			expect(row).toContain("$1.25/10 1.6×");
 			expect(row).not.toContain("from 2099-11-22");
-			expect(rows.some(line => line.includes("reasoning · vision"))).toBe(true);
+			expect(rows.some(line => line.includes("reasoning"))).toBe(true);
 		}
-		expect(renderLines(makeBrowser([upcoming]), 160).some(line => line.includes("· 2× from 2099-11-22"))).toBe(true);
+		const wide = renderLines(makeBrowser([upcoming]), 160);
+		expect(wide.some(line => line.includes("user: text/image"))).toBe(true);
+		expect(wide.some(line => line.includes("· 2× from 2099-11-22"))).toBe(true);
 	});
 
 	const startsAt = Date.parse("2026-08-22T00:00:00Z");

@@ -772,7 +772,7 @@ export class RpcClient {
 
 	/**
 	 * Remove the first matching user message and its companions from one pending queue.
-	 * A removed message's images are returned for restoring it to an editor.
+	 * Returns images, audio and video for the editor, flagging any arrays omitted to fit the response.
 	 */
 	async removeQueuedMessage(message: string, queue: "steering" | "followUp"): Promise<RpcRemoveQueuedMessageResult> {
 		const response = await this.#send({ type: "remove_queued_message", message, queue });

@@ -19,6 +19,8 @@ import type {
 	ServiceTierByFamily,
 	SimpleStreamOptions,
 	ToolChoice,
+	VideoContent,
+	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
 import type { postmortem } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
@@ -524,10 +526,12 @@ export interface PromptOptions {
 	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
-	/** Image attachments. */
+	/** Image attachments, normalized for the active model. */
 	images?: ImageContent[];
 	/** Audio recording attachments. */
 	audios?: AudioContent[];
+	/** Audio or video attachments forwarded without image normalization. */
+	attachments?: (AudioContent | VideoContent | VideoReferenceContent)[];
 	/** Queue behavior while streaming. `"aside"` is non-interrupting — it does not steer/follow-up
 	 *  an in-flight tool batch, injecting at the next step boundary instead (see
 	 *  AgentSession.sendUserMessage's `deliverAs: "aside"`). */
@@ -734,6 +738,8 @@ export type RestoredQueuedMessage = {
 	richText?: RichText;
 	images?: ImageContent[];
 	audios?: AudioContent[];
+	audio?: AudioContent[];
+	video?: (VideoContent | VideoReferenceContent)[];
 };
 
 /** Queue labels for legacy RPC consumers and exact documents for the editor and dock. */

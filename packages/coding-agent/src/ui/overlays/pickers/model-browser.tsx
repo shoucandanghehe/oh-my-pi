@@ -220,6 +220,8 @@ export function modelPreview(
 		/>
 	) : null;
 	const held = heldRoles(model, browser.roles, browser.source);
+	const userInput = model.input.join(" · ") || "none";
+	const toolInput = (model.toolResultInput ?? model.input).join(" · ") || "none";
 	if (mode === "compact") {
 		const facts: { k: TspText; v: TspText }[] = [];
 		if (ctx > 0) facts.push({ k: "ctx", v: tokenCount(ctx) });
@@ -228,6 +230,7 @@ export function modelPreview(
 		const credits = nextCreditRateNote(model);
 		if (credits) facts.push({ k: "then", v: credits });
 		facts.push({ k: "reasoning", v: model.reasoning ? "yes" : "no" });
+		facts.push({ k: "user input", v: userInput }, { k: "tool results", v: toolInput });
 		const chips: JSXNode[] = [];
 		if (item.selector === current) chips.push(<badge text="current" tone="success" />);
 		for (const { role, assignment } of held) chips.push(roleBadge(browser, role, assignment));
@@ -247,7 +250,6 @@ export function modelPreview(
 	if (model.isBeta) badges.push(<badge text="beta" tone="warning" />);
 	if (model.isRecommended) badges.push(<badge text="recommended" tone="success" />);
 	if (model.reasoning) badges.push(<badge text="reasoning" />);
-	if (model.input.includes("image")) badges.push(<badge text="vision" />);
 	const measured = browser.measured(item);
 	const speed: string[] = [];
 	if (measured) {
@@ -280,7 +282,8 @@ export function modelPreview(
 	fact("Price", previewPrice(model));
 	fact("Speed", speed.length > 0 ? speed.join(" · ") : undefined);
 	fact("Intelligence", intelligenceOf(model) === undefined ? undefined : String(intelligenceOf(model)));
-	fact("Input", model.input.join(" · "));
+	fact("User input", userInput);
+	fact("Tool results", toolInput);
 	fact("Reasoning", model.reasoning ? "yes" : "no");
 	const heldBy = new Map(held.map(entry => [entry.role, entry.assignment]));
 	const roles: JSXNode[] = [];

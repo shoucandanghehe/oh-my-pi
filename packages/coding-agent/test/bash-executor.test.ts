@@ -22,7 +22,7 @@ import {
 	readShellPresentation,
 } from "@oh-my-pi/pi-coding-agent/tools/shell-viz";
 import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
-import { saveImagesToTemp } from "@oh-my-pi/pi-coding-agent/utils/image-temp";
+import { saveMediaToTemp } from "@oh-my-pi/pi-coding-agent/utils/image-temp";
 import * as shellSnapshot from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
 import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-graphics";
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
@@ -342,9 +342,9 @@ describe("executeBash", () => {
 	});
 
 	it("writes images to content-addressed temp paths", async () => {
-		const [first] = await saveImagesToTemp([IMAGE]);
-		const [again] = await saveImagesToTemp([IMAGE]);
-		const [different] = await saveImagesToTemp([
+		const [first] = await saveMediaToTemp([IMAGE]);
+		const [again] = await saveMediaToTemp([IMAGE]);
+		const [different] = await saveMediaToTemp([
 			PNG("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="),
 		]);
 		expect(again).toBe(first);

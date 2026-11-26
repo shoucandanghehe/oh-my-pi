@@ -73,7 +73,7 @@ describe("omp models kind filtering", () => {
 	});
 });
 
-describe("omp models image support column", () => {
+describe("omp models input support columns", () => {
 	const DEEPSEEK = "deepseek-v4-flash";
 	const NO_STRIP = { stripImageInput: false };
 	const previous = Bun.env.PI_OPENROUTER_RESPONSES;
@@ -81,31 +81,35 @@ describe("omp models image support column", () => {
 		if (previous === undefined) delete Bun.env.PI_OPENROUTER_RESPONSES;
 		else Bun.env.PI_OPENROUTER_RESPONSES = previous;
 	});
-	const rows: [name: string, images: string, spec: Partial<ModelSpec> & { id: string }, responses?: string][] = [
+	const rows: [name: string, userInput: string, spec: Partial<ModelSpec> & { id: string }, responses?: string][] = [
 		// The catalog strips images for the DeepSeek class on any provider, so the
 		// listing must not advertise the declared `input: [text, image]`.
-		["DeepSeek-class id on an image-accepting proxy", "no", { id: DEEPSEEK }],
-		["compat.stripImageInput opt-out", "yes", { id: DEEPSEEK, compat: NO_STRIP }],
-		["API without the text-only guard", "yes", { id: "claude-sonnet-4-6", api: "anthropic-messages" }],
-		["declared text-only model", "no", { id: "text-only-model", input: ["text"] }],
+		["DeepSeek-class id on an image-accepting proxy", "text", { id: DEEPSEEK }],
+		["compat.stripImageInput opt-out", "text,image", { id: DEEPSEEK, compat: NO_STRIP }],
+		["API without the text-only guard", "text,image", { id: "claude-sonnet-4-6", api: "anthropic-messages" }],
+		["declared text-only model", "text", { id: "text-only-model", input: ["text"] }],
 		// PI_OPENROUTER_RESPONSES=0 dispatches openrouter models through
 		// streamOpenAICompletions, so the Chat Completions guard applies.
-		["OpenRouter chat fallback", "no", { id: DEEPSEEK, api: "openrouter" }, "0"],
+		["OpenRouter chat fallback", "text", { id: DEEPSEEK, api: "openrouter" }, "0"],
 		[
 			"OpenRouter chat fallback with strip opt-out",
-			"yes",
+			"text,image",
 			{ id: DEEPSEEK, api: "openrouter", compat: NO_STRIP },
 			"0",
 		],
 		// The default Responses transport ignores stripImageInput (openai-shared
 		// derives supportsImages from the declared input), so the column must too.
-		["OpenRouter Responses path", "yes", { id: DEEPSEEK, api: "openrouter" }],
+		["OpenRouter Responses path", "text,image", { id: DEEPSEEK, api: "openrouter" }],
 		// pi-native short-circuits to streamPiNative before the Chat Completions
 		// encoder, so compat.stripImageInput never runs client-side.
-		["pi-native transport", "yes", { id: DEEPSEEK, transport: "pi-native" }],
-		["declared text-only pi-native model", "no", { id: "text-only-model", input: ["text"], transport: "pi-native" }],
+		["pi-native transport", "text,image", { id: DEEPSEEK, transport: "pi-native" }],
+		[
+			"declared text-only pi-native model",
+			"text",
+			{ id: "text-only-model", input: ["text"], transport: "pi-native" },
+		],
 	];
-	it.each(rows)("%s reports images=%s", async (_name, images, spec, responses) => {
+	it.each(rows)("%s reports user input %s", async (_name, userInput, spec, responses) => {
 		if (responses === undefined) delete Bun.env.PI_OPENROUTER_RESPONSES;
 		else Bun.env.PI_OPENROUTER_RESPONSES = responses;
 		const output = await render({ getAvailable: () => [proxyModel(spec)], getError: () => undefined });
@@ -115,7 +119,29 @@ describe("omp models image support column", () => {
 			.find(line => line.includes(spec.id))
 			?.split("│")
 			.map(cell => cell.trim());
-		expect(cells?.filter(Boolean).at(-1)).toBe(images);
+		expect(cells?.filter(Boolean).at(-2)).toBe(userInput);
+	});
+
+	it("distinguishes effective user and tool-result modalities in the table and JSON", async () => {
+		const model = proxyModel({
+			id: "media-model",
+			api: "openai-completions",
+			input: ["text", "audio", "video"],
+		});
+		const source = { getAvailable: () => [model], getError: () => undefined };
+		const table = await render(source);
+		const row = table.split("\n").find(line => line.includes(model.id));
+		expect(
+			row
+				?.split("│")
+				.map(cell => cell.trim())
+				.filter(Boolean)
+				.slice(-2),
+		).toEqual(["text,audio,video", "text"]);
+		const json = JSON.parse(await render(source, "chat", true)).models;
+		expect(json).toMatchObject([
+			{ input: ["text", "audio", "video"], vendorInput: ["text", "audio", "video"], toolResultInput: ["text"] },
+		]);
 	});
 });
 

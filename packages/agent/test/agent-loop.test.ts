@@ -3232,6 +3232,52 @@ describe("agentLoop passive additionalContext", () => {
 		expect(textOf(developer)).toBe("post-tool context survives the error override");
 	});
 
+	it("preserves declared audio and video returned by a tool", async () => {
+		const toolSchema = type({});
+		const tool: AgentTool<typeof toolSchema> = {
+			name: "record",
+			label: "Record",
+			description: "Record media",
+			parameters: toolSchema,
+			async execute() {
+				return {
+					content: [
+						{ type: "audio", data: "UklGRg==", mimeType: "audio/wav" },
+						{ type: "video", data: "AAAA", mimeType: "video/mp4" },
+						{ type: "video", videoId: "clip", sourcePath: "local://clip.mp4", mimeType: "video/mp4" },
+					],
+					details: {},
+				};
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-media", name: "record", arguments: {} }] },
+				{ content: ["done"] },
+			],
+		});
+		const events: AgentEvent[] = [];
+		for await (const event of agentLoop(
+			[createUserMessage("record")],
+			context,
+			{ model: mock.model, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		)) {
+			events.push(event);
+		}
+
+		const toolEnd = events.find(event => event.type === "tool_execution_end");
+		if (toolEnd?.type !== "tool_execution_end") throw new Error("Expected a completed tool result");
+		expect(toolEnd.isError).toBe(false);
+		expect(toolEnd.result.content).toMatchObject([
+			{ type: "audio", data: "UklGRg==" },
+			{ type: "video", data: "AAAA" },
+			{ type: "video", videoId: "clip", sourcePath: "local://clip.mp4" },
+		]);
+	});
+
 	it("fails closed when afterToolCall returns malformed computer provider metadata", async () => {
 		const { messages } = await runLoop({
 			tools: [tool({ name: "probe" })],

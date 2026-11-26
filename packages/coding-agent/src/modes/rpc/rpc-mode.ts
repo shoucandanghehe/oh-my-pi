@@ -749,9 +749,8 @@ function encodedBytes(value: unknown): number {
 }
 
 /**
- * Build the `remove_queued_message` response within `maxBytes`. The message is already removed,
- * so an oversized response must not become a transport-limit error that loses it: its images are
- * omitted instead (`imagesDropped`).
+ * The queue edit has already succeeded. Reserve space to report each omitted
+ * attachment type, then restore the arrays that fit, prioritizing legacy images.
  */
 export function fitRemoveQueuedMessageResponse(
 	id: string | undefined,
@@ -765,16 +764,32 @@ export function fitRemoveQueuedMessageResponse(
 		success: true,
 		data,
 	});
-	if (!removed?.images) return response({ removed: removed !== undefined });
-	const full = response({ removed: true, images: removed.images });
-	return encodedBytes(full) <= maxBytes ? full : response({ removed: true, imagesDropped: true });
+	if (!removed?.images && !removed?.audio && !removed?.video) return response({ removed: removed !== undefined });
+	const kinds = ["images", "audio", "video"] as const;
+	const data: RpcRemoveQueuedMessageResult = { removed: true };
+	for (const kind of kinds) {
+		if (removed[kind]) data[`${kind}Dropped`] = true;
+	}
+	const result = response(data);
+	let remaining = maxBytes - encodedBytes(result);
+	for (const kind of kinds) {
+		if (!removed[kind]) continue;
+		const field = { [kind]: removed[kind] };
+		const flag = `${kind}Dropped` as const;
+		// Replacing one property leaves the envelope and comma count unchanged.
+		const cost = encodedBytes(field) - encodedBytes({ [flag]: true });
+		if (cost > remaining) continue;
+		remaining -= cost;
+		delete data[flag];
+		Object.assign(data, field);
+	}
+	return result;
 }
 
 /**
  * Build the `abort_and_restore_queue` response within `maxBytes`. The queue is already withdrawn,
- * so an oversized response must not become a transport-limit error that loses it: images go first
- * (`imagesDropped`, keeping every text), then the newest entries (`truncated`, keeping an
- * oldest-first prefix of steering then follow-ups).
+ * so an oversized response falls back to text and audio/video. `imagesDropped`
+ * means image data was removed; `truncated` keeps the oldest entries that fit.
  */
 export function fitAbortAndRestoreQueueResponse(
 	id: string | undefined,
@@ -792,19 +807,19 @@ export function fitAbortAndRestoreQueueResponse(
 	if (encodedBytes(full) <= maxBytes) return full;
 	const imagesDropped = [...restored.steering, ...restored.followUp].some(entry => entry.images?.length);
 	const flags = imagesDropped ? { imagesDropped: true as const } : {};
-	const textOnly = {
-		steering: restored.steering.map(({ text }) => ({ text })),
-		followUp: restored.followUp.map(({ text }) => ({ text })),
+	const fallback = {
+		steering: restored.steering.map(({ images: _images, richText: _richText, ...entry }) => entry),
+		followUp: restored.followUp.map(({ images: _images, richText: _richText, ...entry }) => entry),
 	};
 	if (imagesDropped) {
-		const withoutImages = response({ ...textOnly, ...flags });
+		const withoutImages = response({ ...fallback, ...flags });
 		if (encodedBytes(withoutImages) <= maxBytes) return withoutImages;
 	}
 	const fitted: RpcAbortAndRestoreQueueResult = { steering: [], followUp: [], ...flags, truncated: true };
 	// Exact: each entry adds its own JSON plus a comma after the first in its array.
 	let remaining = maxBytes - encodedBytes(response(fitted));
 	for (const queue of ["steering", "followUp"] as const) {
-		for (const entry of textOnly[queue]) {
+		for (const entry of fallback[queue]) {
 			const cost = encodedBytes(entry) + (fitted[queue].length > 0 ? 1 : 0);
 			if (cost > remaining) return response(fitted);
 			fitted[queue].push(entry);

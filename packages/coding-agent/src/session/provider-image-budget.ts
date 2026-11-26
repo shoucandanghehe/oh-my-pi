@@ -1,7 +1,9 @@
 import type {
+	AssistantMessage,
 	Context,
 	DeveloperMessage,
 	ImageContent,
+	MediaContent,
 	Message,
 	Model,
 	ProviderPayload,
@@ -36,6 +38,12 @@ function omittedImages(count: number): TextContent {
 	return { type: "text", text: formatProviderImageOmission(count) };
 }
 
+function countsInputImages(message: Message, model: Model): boolean {
+	if (message.role === "assistant") return false;
+	const input = message.role === "toolResult" ? (model.toolResultInput ?? model.input) : model.input;
+	return input.includes("image");
+}
+
 /**
  * Body bytes added after the clamp sees the context: injected reminders, the provider's own system prompt, and
  * request fields (model, limits, thinking, stream). Reserved before protecting images against a body limit.
@@ -58,10 +66,10 @@ const REQUEST_ENVELOPE_BYTES = 64_000;
  * A computer result on a route that sends its metadata screenshot counts as
  * that one image, whatever its content holds ({@link sentScreenshotBytes}).
  */
-function countImages(context: Context, metadataWire: boolean): number {
+function countImages(context: Context, model: Model, metadataWire: boolean): number {
 	let count = 0;
 	for (const message of context.messages) {
-		if (message.role === "assistant") continue;
+		if (!countsInputImages(message, model)) continue;
 		if (sentScreenshotBytes(message, metadataWire) !== undefined) {
 			count++;
 			continue;
@@ -113,6 +121,7 @@ function sentScreenshotBytes(message: Message, metadataWire: boolean): number | 
 
 /** Inline image bytes a user, developer or tool-result message puts on the wire. */
 function sentImageBytes(message: Message, model: Model, metadataWire: boolean): number {
+	if (!countsInputImages(message, model)) return 0;
 	const screenshot = sentScreenshotBytes(message, metadataWire);
 	if (screenshot !== undefined) return screenshot;
 	if (!Array.isArray(message.content)) return 0;
@@ -219,7 +228,7 @@ function clampToolResultMessage(message: ToolResultMessage, state: ImageBudgetSt
 
 function clampImages(context: Context, state: ImageBudgetState): Context {
 	const messages = context.messages.map(message => {
-		if (state.kept?.has(message)) return message;
+		if (state.kept?.has(message) || !countsInputImages(message, state.model)) return message;
 		switch (message.role) {
 			case "user":
 				return clampUserMessage(message, state);
@@ -243,9 +252,9 @@ function clampImages(context: Context, state: ImageBudgetState): Context {
  * on behalf of a model output.
  */
 export function clampProviderContextImages(context: Context, model: Model): Context {
-	if (!model.input.includes("image")) return context;
+	if (!model.input.includes("image") && !model.toolResultInput?.includes("image")) return context;
 	const metadataWire = sendsComputerScreenshotMetadata(model);
-	const totalImages = countImages(context, metadataWire);
+	const totalImages = countImages(context, model, metadataWire);
 	const remainingDrops = totalImages - providerImageBudget(model);
 	if (remainingDrops <= 0) return context;
 	return clampImages(context, {
@@ -296,9 +305,9 @@ function newestImageMessages(
  * wire sends, whose quotes and backslashes the body escapes again. The Anthropic and Gemini wires send an object.
  */
 function measuredContent(
-	content: ReadonlyArray<{ type: string; data?: string; arguments?: unknown }>,
+	content: readonly (AssistantMessage["content"][number] | MediaContent)[],
 	stringArguments: boolean,
-): ReadonlyArray<{ type: string; data?: string; arguments?: unknown }> {
+) {
 	if (!content.some(part => part.type === "image" || (stringArguments && part.type === "toolCall"))) return content;
 	return content.map(part => {
 		if (part.type === "image") return { ...part, data: "" };
@@ -389,7 +398,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
  * Runs after URL/provider-file decoration: blocks the provider receives as references carry no inline bytes.
  */
 export function clampProviderContextImageBytes(context: Context, model: Model): Context {
-	if (!model.input.includes("image")) return context;
+	if (!model.input.includes("image") && !model.toolResultInput?.includes("image")) return context;
 	const budgetedHost = reachesBudgetedHost(model);
 	const byteBudget = resolveInlineImageByteBudget(model, budgetedHost);
 	if (byteBudget === undefined) return context;
@@ -397,7 +406,7 @@ export function clampProviderContextImageBytes(context: Context, model: Model): 
 	let inlineBytes = 0;
 	// Assistant images are model outputs no serializer replays (see countImages): never charged.
 	for (const message of context.messages) {
-		if (message.role !== "assistant") inlineBytes += sentImageBytes(message, model, metadataWire);
+		inlineBytes += sentImageBytes(message, model, metadataWire);
 	}
 	if (inlineBytes === 0) return context;
 	const bodyLimit = resolveRequestBodyByteLimit(model, budgetedHost);

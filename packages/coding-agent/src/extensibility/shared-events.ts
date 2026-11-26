@@ -381,7 +381,7 @@ interface ToolResultEventBase extends ToolEventIdentity {
 	type: "tool_result";
 	/** Tool input parameters */
 	input: Record<string, unknown>;
-	/** Full content array (text, images, audio, and video references) */
+	/** Full content array (text and media, including video references). */
 	content: UserContentBlock[];
 	/** Whether the tool execution was an error */
 	isError: boolean;
@@ -524,7 +524,7 @@ export function buildAggregatedToolCallResult(
  * Allows handlers to modify tool results and attach passive context.
  */
 export interface ToolResultEventResult {
-	/** Replacement content array (text, images, audio, and video references) */
+	/** Replacement content array (text and media, including video references). */
 	content?: UserContentBlock[];
 	/** Replacement details */
 	details?: unknown;

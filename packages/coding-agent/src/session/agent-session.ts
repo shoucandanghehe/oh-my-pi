@@ -68,6 +68,7 @@ import type {
 	MessageAttribution,
 	Model,
 	OAuthAccountIdentity,
+	MediaContent,
 	ProviderResponseMetadata,
 	ProviderSessionState,
 	ResetCreditAccountStatus,
@@ -340,7 +341,7 @@ import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
 import { currentThreadId, isMainThread } from "../thread/identity";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
-import { prewarmSubagentWorker } from "../thread/subagent-worker";
+import { existingSubagentWorkerPool, prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { AgentDefinition } from "../task/types";
@@ -353,7 +354,6 @@ import type { EditModeSetting } from "../edit/settings";
 import { getEditStore } from "../edit/store";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
-import { normalizeModelContextImages } from "../utils/image-loading";
 import { TokenRateMeter } from "../utils/token-rate";
 import { resumeCommand } from "../utils/resume-command";
 import {
@@ -572,7 +572,13 @@ import {
 	type SessionAdvisorsHost,
 } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import { buildSessionContext, getRestorableSessionModels, isTranscriptEntry } from "./session-context";
+import {
+	buildSessionContext,
+	getRestorableSessionModels,
+	isTranscriptEntry,
+	latestSleepModeEntry,
+	SLEEP_MODE_CONTEXT_MESSAGE_TYPE,
+} from "./session-context";
 import { SHAKE_DELTA_TYPE } from "./shake-delta";
 import {
 	type CacheBridgeEstimate,
@@ -591,7 +597,7 @@ import {
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
-import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft } from "./transcript/transcript-entry";
+import { isUserRequestEntry, textContent, transcriptEntryMessage, userTurnDraft } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
 import {
@@ -979,7 +985,11 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 			continue;
 		}
 		const observation = scan.observation;
-		if (entry.type === "compaction" || (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) {
+		if (
+			entry.type === "compaction" ||
+			entry.type === "context_revision" ||
+			(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)
+		) {
 			if (observation) observation.compacted = true;
 			continue;
 		}
@@ -3376,6 +3386,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			model: () => this.model,
+			activeRouteModel: () => this.#models.activeRouteModel,
 			localProtocolOptions: () => this.#localProtocolOptions(),
 			imageDescriptions: config.imageDescriptions,
 			transformContext: (messages, signal) => this.#transformContext(messages, signal),
@@ -5560,7 +5571,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #persistMessageEnd(message: AgentMessage, promptGeneration: number): Promise<void> {
+	#persistMessageEnd(message: AgentMessage, promptGeneration: number): void {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		if (this.#promptGeneration !== promptGeneration) {
@@ -9503,7 +9514,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				for (let j = message.content.length - 1; j >= 0; j--) {
 					const block = message.content[j];
-					if (block?.type === "video" && block.videoId === videoId) {
+					if (block?.type === "video" && "videoId" in block && block.videoId === videoId) {
 						const resolved = resolveCandidate(block.sourcePath);
 						if (resolved) return resolved;
 					}
@@ -10228,10 +10239,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#normalizeImagesForModel(images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, {
-			model: this.model,
-			autoResize: !cfgImagesNoAutoResize.get(this.settings),
-		});
+		return this.#providerBoundary.normalizeImagesForModel(images, !cfgImagesNoAutoResize.get(this.settings));
 	}
 
 	/**
@@ -10391,6 +10399,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async resume(options?: { onAdmitted?: () => void }): Promise<void> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
+		if (this.hasPausedAgents()) throw new Error("This session exited paused. Use /continue to resume its agents.");
 		const onAdmitted = options?.onAdmitted;
 		if (!this.isStreaming) return this.#resumeIdle(onAdmitted);
 		// waitForIdle() reads a pending unwind as busy. Hold one from the interrupt
@@ -10754,6 +10763,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
 				promptGeneration: queueGeneration,
+				attachments: options?.attachments,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10789,6 +10799,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const userContent: UserContentBlock[] = [
 			{ type: "text", text: options?.synthetic ? expandedText : input.display },
 		];
+		if (options?.attachments?.length) {
+			userContent.push(...options.attachments);
+		}
 		if (normalizedImages?.length) {
 			userContent.push(...normalizedImages);
 		}
@@ -10835,6 +10848,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				attachments: options?.attachments,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10891,6 +10905,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		let turnError: unknown;
 		let dispatchResult: boolean | CostCapRefusal;
+		// A cold replay must keep the prepared atoms and masked text, but rerun dispatch.
+		// The loop publishes user input only when the provider starts.
+		const prepared =
+			message.role === "user"
+				? {
+						message,
+						input: {
+							text: input.display,
+							richText: input.richText,
+							images: options?.images,
+							audios: options?.audios,
+							attachments: options?.attachments,
+							attribution: promptAttribution,
+						},
+						markerId: pausedMarkerId,
+					}
+				: undefined;
+		if (prepared) this.#preparedPausedPrompt = prepared;
 		try {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
@@ -11150,6 +11182,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!first) return undefined;
 		const text: string[] = [];
 		const images: ImageContent[] = [];
+		const attachments: MediaContent[] = [];
 		for (const message of userMessages) {
 			if (!("content" in message)) continue;
 			if (typeof message.content === "string") {
@@ -11160,16 +11193,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const part of message.content) {
 				if (part.type === "text") parts.push(part.text);
 				else if (part.type === "image") images.push(part);
+				else if (part.type === "audio" || part.type === "video") attachments.push(part);
 			}
 			text.push(parts.join(""));
 		}
 		const promptText = text.join("\n\n");
 		const preparationImages = images.length > 0 ? images : undefined;
+		const preparationAttachments = attachments.length > 0 ? attachments : undefined;
 		// Steering amends the running task; only a follow-up starts a new one worth routing.
 		const preparation =
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
-				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
-				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
+				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal, preparationAttachments)
+				: this.#prepareAgentStart(
+						first,
+						promptText,
+						preparationImages,
+						this.#promptGeneration,
+						signal,
+						"queued",
+						preparationAttachments,
+					);
 		return this.#commitOnDelivery(preparation, messages, promptText);
 	};
 
@@ -11228,6 +11271,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		prompt: string,
 		images: ImageContent[] | undefined,
 		signal: AbortSignal,
+		attachments?: MediaContent[],
 	): Promise<QueuedMessagePreparation> {
 		const generation = this.#promptGeneration;
 		const laps = new Laps();
@@ -11246,7 +11290,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					() => !signal.aborted && this.#promptGeneration === generation,
 				);
 		laps.lap("prewalkRouteMs");
-		const preparation = await this.#prepareAgentStart(message, prompt, images, generation, signal, "queued");
+		const preparation = await this.#prepareAgentStart(
+			message,
+			prompt,
+			images,
+			generation,
+			signal,
+			"queued",
+			attachments,
+		);
 		laps.lap("agentStartMs");
 		const decision = await autoPrewalk?.decision;
 		laps.lap("prewalkJudgeMs");
@@ -11285,8 +11337,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		generation: number,
 		signal: AbortSignal | undefined,
 		origin: "direct" | "queued",
+		attachments?: MediaContent[],
 	): Promise<QueuedMessagePreparation & { toolCommandDelivery: ToolCommandPromptDelivery }> {
 		const sessionGeneration = this.#sessionGeneration;
+		// Direct deliveries already carry SDK attachments and composer recordings
+		// in wire order. A queued batch collected these across all its messages.
+		if (
+			origin === "direct" &&
+			(message.role === "user" ||
+				message.role === "developer" ||
+				(message.role === "custom" && isUserAuthoredQueuedMessage(message))) &&
+			Array.isArray(message.content)
+		) {
+			const inline = message.content.filter(part => part.type === "audio" || part.type === "video");
+			if (inline.length) attachments = attachments ? [...inline, ...attachments] : inline;
+		}
 		const alreadyDisposing = this.#isDisposed && origin === "direct";
 		const isCurrent = () =>
 			this.#promptGeneration === generation &&
@@ -11320,7 +11385,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(recallText, isCurrent, signal);
 			laps.lap("systemPromptMs");
 			if (!isCurrent()) return cancelled;
-			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
+			const result = await this.#extensionRunner?.emitBeforeAgentStart(
+				prompt,
+				images,
+				basePreparation.systemPrompt,
+				"prompt",
+				attachments,
+			);
 			laps.lap("hooksMs");
 			if (!isCurrent()) return cancelled;
 			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
@@ -11539,10 +11610,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingNextTurnMessages = [];
 
 			// Auto-read @filepath mentions
+			let hookAttachments: MediaContent[] | undefined;
 			const fileMentions = extractFileMentions(expandedText);
 			if (fileMentions.length > 0) {
 				const autoResizeImages = !cfgImagesNoAutoResize.get(this.settings);
 				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
+					model: this.#models.activeRouteModel,
 					autoResizeImages,
 					useHashLines: resolveFileDisplayMode(this).hashLines,
 					// Mentions display tagged rows like `read`: record them where edit
@@ -11556,11 +11629,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Attached-file images follow images.noAutoResize for the WebP pass too; other payloads keep the cap.
 				for (const fileMentionMessage of fileMentionMessages) {
 					messages.push(await this.#normalizeAgentMessageImages(fileMentionMessage, autoResizeImages));
+					// The fileMention already sends these blocks. Only extend the hook's view.
+					for (const { audio, video, image } of fileMentionMessage.files) {
+						const media = audio ?? video ?? image;
+						if (media?.type === "audio" || media?.type === "video") (hookAttachments ??= []).push(media);
+					}
 				}
 			}
 
 			const preparation = await logger.time("prompt:prepareAgentStart", () =>
-				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
+				this.#prepareAgentStart(
+					message,
+					expandedText,
+					options?.images,
+					generation,
+					setupAbort.signal,
+					"direct",
+					hookAttachments,
+				),
 			);
 			const preparedMessages = preparation.commit();
 			if (!preparedMessages) return false;
@@ -12044,7 +12130,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// enqueues as a user-role message) and place the developer message
 		// directly on the follow-up queue.
 		const normalizedImages = await this.#normalizeImagesForModel(images);
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
+		const content: (TextContent | MediaContent)[] = [{ type: "text", text: expandedText }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
 		}
@@ -12221,6 +12307,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			attachments?: MediaContent[];
 		},
 	): Promise<boolean> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
@@ -12268,6 +12355,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? preprocessed.images
 			: await this.#normalizeImagesForModel(imagesWithKeptVideos);
 		const content: UserContentBlock[] = [{ type: "text", text: input.display }];
+		if (options?.attachments?.length) {
+			content.push(...options.attachments);
+		}
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
 		}
@@ -12388,11 +12478,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const timestamp = Date.now();
 			for (const item of released) {
 				const authorized = item.richText && this.#authorizeMentions(item.richText, this.sessionId);
-				const bound = this.#atomRefs.bindSubmission(authorized, item.images);
+				const bound = this.#atomRefs.bindSubmission(authorized, item.images, item.audios);
 				const rich = bound.richText;
 				const text = rich ? richTextToLlmText(rich, { obfuscator: this.#obfuscator }) : item.modelText;
 				const notice = this.#takeQueuedSessionAgentNotice(text, "followUp");
-				const attachments = this.#createAttachmentSourceNotices(item.images, timestamp, bound.imageRefs);
+				const attachments = this.#createAttachmentSourceNotices(
+					item.images,
+					timestamp,
+					bound.imageRefs,
+					item.audios,
+					bound.audioRefs,
+				);
 				this.#pushQueuedUserMessage(
 					"followUp",
 					notice ? [notice, ...attachments] : attachments,
@@ -12412,6 +12508,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await batch.prepare(async draft => {
 			const text = typeof draft === "string" ? draft : draft.text;
 			const images = typeof draft === "string" ? undefined : draft.images;
+			const audios = typeof draft === "string" ? undefined : draft.audios;
 			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
 			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
 			const input = await this.#prepareUserInput(templated, source, true, { deferMentions: true });
@@ -12421,8 +12518,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: this.#providerBoundary.obfuscateText(text) ?? text,
 				modelText: input.model,
 				richText: input.richText,
-				content: [{ type: "text", text: input.display }, ...(normalized ?? [])],
+				content: [{ type: "text", text: input.display }, ...(normalized ?? []), ...(audios ?? [])],
 				images,
+				audios,
 				attachments: [],
 			};
 		});
@@ -12442,7 +12540,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "audios" | "richText" | "synthetic"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
@@ -12452,6 +12550,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
 			...(options?.richText && { richText: options.richText }),
 			...(options?.images?.length && { images: options.images }),
+			...(options?.audios?.length && { audios: options.audios }),
 			...(reason !== undefined && { reason }),
 			...(unsent.length > 0 && { followUps: unsent }),
 		});
@@ -13244,27 +13343,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * idle. Idle `aside` starts a turn directly, since there is no live run to inject into.
 	 */
 	async sendUserMessage(
-		content: string | (TextContent | ImageContent)[],
+		content: string | (TextContent | MediaContent)[],
 		options?: SendUserMessageOptions,
 	): Promise<void> {
-		// Normalize content to text string + optional images
+		// Normalize content to text string + optional images and media attachments
 		let text: string;
 		let images: ImageContent[] | undefined;
+		let attachments: PromptOptions["attachments"];
 
 		if (typeof content === "string") {
 			text = content;
 		} else {
 			const textParts: string[] = [];
 			images = [];
+			attachments = [];
 			for (const part of content) {
 				if (part.type === "text") {
 					textParts.push(part.text);
-				} else {
+				} else if (part.type === "image") {
 					images.push(part);
+				} else {
+					attachments.push(part);
 				}
 			}
 			text = textParts.join("\n");
 			if (images.length === 0) images = undefined;
+			if (attachments.length === 0) attachments = undefined;
 		}
 
 		const queueMode = options?.deliverAs;
@@ -13272,6 +13376,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
+					attachments,
 					rawText: text,
 				}))
 			) {
@@ -13294,12 +13399,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: options?.attribution,
 			expandPromptTemplates: false,
 			images,
+			attachments,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",
 			throwOnDrop: true,
 		});
 	}
 
-	/** Clear queued messages and return the user-restorable ones (text plus any attached images).
+	/** Clear queued messages and return the user-restorable ones (structured text plus media).
 	 *  Only user-authored messages (plain user turns, `attribution:"user"` custom like `/skill`) are
 	 *  returned for editor restore; their hidden companions leave with them (submitting the restored
 	 *  text builds them again). Plain Alt+Up dequeue leaves every other message queued so a
@@ -13473,7 +13579,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * {@link removeQueuedMessage}, returning the removed message as editor-restorable
-	 * content (its chip text and images); undefined when nothing matched.
+	 * content (structured text and media); undefined when nothing matched.
 	 */
 	takeQueuedMessage(text: string, queue: "steering" | "followUp"): RestoredQueuedMessage | undefined {
 		const selected = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
@@ -16078,6 +16184,164 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return restored;
 	}
 
+	/** Continue one journaled turn on the thread that owns its transcript. */
+	continuePausedTurn(): Promise<PausedTurnContinuation> {
+		return this.#continuePausedTurn(true);
+	}
+
+	async #continuePausedTurn(clearChildMarker: boolean): Promise<PausedTurnContinuation> {
+		if (
+			agentPauseGate.paused ||
+			this.#isDisposed ||
+			this.#continuingPausedTurn ||
+			this.isStreaming ||
+			this.isCompacting ||
+			this.isRetrying
+		) {
+			return "busy";
+		}
+		const paused = readAgentsPaused(this.sessionManager.getBranch());
+		const pending = paused?.pendingPrompt;
+		const tail = lastContextMessage(this.agent.state.messages);
+		if (!tail && !pending) return "empty transcript";
+		if (!pending && collectPendingToolCalls(this.sessionManager.getBranch()).length > 0) {
+			throw new Error("The paused transcript contains a tool call without a recorded result");
+		}
+		if (
+			!pending &&
+			tail?.role === "assistant" &&
+			tail.stopReason !== "error" &&
+			tail.stopReason !== "aborted" &&
+			tail.stopDetails?.type !== "pause_turn" &&
+			!this.agent.hasQueuedMessages()
+		) {
+			if (clearChildMarker && this.#agentKind !== "main" && paused) {
+				recordAgentsContinued(this.sessionManager, paused.agentIds, 0);
+				this.sessionManager.flushSync();
+			}
+			return "already idle";
+		}
+
+		this.#continuingPausedTurn = true;
+		try {
+			if (paused && pending) {
+				const generation = this.#promptGeneration;
+				await this.#admitSubmission(() =>
+					this.#prompt(
+						generation,
+						pending.text,
+						{
+							richText: pending.richText,
+							images: pending.images,
+							audios: pending.audios,
+							attachments: pending.attachments,
+							attribution: pending.attribution,
+							expandPromptTemplates: false,
+							runCommands: false,
+							throwOnDrop: true,
+						},
+						paused.markerId,
+					),
+				);
+			} else if (tail?.role === "assistant" && (tail.stopReason === "error" || tail.stopReason === "aborted")) {
+				if (!(await this.retry())) throw new Error("Failed continuation is not retryable");
+			} else {
+				const observation = this.#startTurnObservation([]);
+				const inFlightEpoch = this.#beginInFlight();
+				let error: unknown;
+				try {
+					await this.agent.continue();
+				} catch (cause) {
+					error = cause;
+					throw cause;
+				} finally {
+					this.#endInFlight(inFlightEpoch);
+					void this.#finishTurnObservation(observation, error);
+				}
+			}
+			await this.waitForIdle();
+			const current = readAgentsPaused(this.sessionManager.getBranch());
+			if (pending && current?.pendingPrompt) throw new Error("Paused prompt was not persisted");
+			if (this.agent.state.error) throw new Error(this.agent.state.error);
+			const last = lastContextMessage(this.agent.state.messages);
+			if (last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
+				throw new Error(last.errorMessage || `Continuation ${last.stopReason}`);
+			}
+			if (clearChildMarker && this.#agentKind !== "main" && current) {
+				recordAgentsContinued(this.sessionManager, current.agentIds, 1);
+				this.sessionManager.flushSync();
+			}
+			return "continued";
+		} finally {
+			this.#continuingPausedTurn = false;
+		}
+	}
+
+	/** Resume the recorded roster once; keep the latch when any target cannot continue. */
+	continuePausedAgents(participants: readonly PausedExitParticipant[] = []): Promise<ContinuePausedAgentsResult> {
+		return (this.#pausedContinuation ??= this.#continuePausedAgents(participants).finally(() => {
+			this.#pausedContinuation = undefined;
+		}));
+	}
+
+	async #continuePausedAgents(participants: readonly PausedExitParticipant[]): Promise<ContinuePausedAgentsResult> {
+		const paused = readAgentsPaused(this.sessionManager.getBranch());
+		if (!paused) return { continued: 0, skipped: ["no paused turn on this branch"], complete: false };
+		await registerPersistedSubagents(AgentRegistry.global(), this.sessionManager.getSessionFile(), {
+			storage: customSessionStorage(this.sessionManager.getStorage()),
+		});
+		if (this.#abortInProgress || readAgentsPaused(this.sessionManager.getBranch())?.markerId !== paused.markerId)
+			return { continued: 0, skipped: ["the paused branch changed"], complete: false };
+
+		const lifecycle = AgentLifecycleManager.global();
+		const targets = [...new Set(paused.agentIds)].map(id => ({
+			label: id,
+			run: async (): Promise<ContinuePausedAgentsResult> => {
+				let result: PausedTurnContinuation;
+				if (id === MAIN_AGENT_ID || id === this.#agentId) {
+					// This coordinator owns the marker, including on a worker-homed pane.
+					result = await this.#continuePausedTurn(false);
+				} else {
+					const target = await lifecycle.ensureLive(id);
+					result = await target.continuePausedTurn();
+				}
+				return result === "continued"
+					? { continued: 1, skipped: [], complete: true }
+					: { continued: 0, skipped: [result], complete: result === "already idle" };
+			},
+		}));
+		for (const participant of participants) {
+			targets.push({ label: participant.label, run: () => participant.continuePaused() });
+		}
+		const results = await Promise.all(
+			targets.map(async ({ label, run }): Promise<ContinuePausedAgentsResult> => {
+				try {
+					const result = await run();
+					return {
+						...result,
+						skipped: (result.complete || result.skipped.length > 0 ? result.skipped : ["incomplete"]).map(
+							detail => `${label}: ${detail}`,
+						),
+					};
+				} catch (error) {
+					return { continued: 0, skipped: [`${label}: ${toError(error).message}`], complete: false };
+				}
+			}),
+		);
+		const continued = results.reduce((total, result) => total + result.continued, 0);
+		const skipped = results.flatMap(result => result.skipped);
+		const complete = results.every(result => result.complete);
+		if (complete) {
+			const current = readAgentsPaused(this.sessionManager.getBranch());
+			if (current?.pausedAt !== paused.pausedAt) {
+				return { continued, skipped: [...skipped, "the paused branch changed"], complete: false };
+			}
+			recordAgentsContinued(this.sessionManager, current.agentIds, continued);
+			this.sessionManager.flushSync();
+		}
+		return { continued, skipped, complete };
+	}
+
 	// =========================================================================
 	// Bash Execution
 	// =========================================================================
@@ -17736,8 +18000,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
-		this.#promptGeneration++;
-		this.#maintenance.cancelSpeculation();
+		this.#invalidateBranch();
 		this.#maintenance.resetColdCompactionState();
 
 		// Determine the new leaf position based on target type

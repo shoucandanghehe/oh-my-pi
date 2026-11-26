@@ -79,6 +79,9 @@ function toModelJson(model: Model<Api>) {
 		reasoning: model.reasoning,
 		thinking: model.thinking ? getSupportedEfforts(model) : null,
 		input: model.input,
+		vendorInput: model.vendorInput ?? model.input,
+		toolResultInput: model.toolResultInput ?? model.input,
+		...(model.vendorInputByWireModel ? { vendorInputByWireModel: model.vendorInputByWireModel } : {}),
 		cost: { ...model.cost, input, output, cacheRead, cacheWrite },
 		pricingStatus: getModelPricingStatus(model),
 		compat: compatOverridesJson(model.compatConfig),
@@ -106,7 +109,8 @@ const MODEL_COLUMNS: readonly { header: string; right?: boolean }[] = [
 	{ header: "context", right: true },
 	{ header: "max-out", right: true },
 	{ header: "thinking" },
-	{ header: "images" },
+	{ header: "user" },
+	{ header: "tools" },
 ];
 
 /** Box-drawing table of plain-text (ANSI-free) cells; bold header and dim borders are no-ops off a TTY. */
@@ -202,9 +206,10 @@ export function renderProviderModels(
 			formatLimit(model.contextWindow),
 			formatLimit(model.maxTokens),
 			model.thinking ? getSupportedEfforts(model).join(",") : model.reasoning ? "yes" : "-",
-			// Wire truth, not the declared `input`: the transport drops image parts for
-			// models the catalog marks text-only (`compat.stripImageInput`, #9697).
-			sendsImageInputOnWire(model) ? "yes" : "no",
+			model.input.filter(modality => modality !== "image" || sendsImageInputOnWire(model)).join(",") || "-",
+			(model.toolResultInput ?? model.input)
+				.filter(modality => modality !== "image" || sendsImageInputOnWire(model))
+				.join(",") || "-",
 		]);
 		for (const line of boxTable(rows)) writeLine(line);
 	}

@@ -53,7 +53,6 @@ import {
 	type Message,
 	type MessageAttribution,
 	type Model,
-	type ProviderInputTransformation,
 	type ReasoningSummary,
 	OPENAI_MAX_OUTPUT_TOKENS,
 	getPremiumServiceTierRequests,
@@ -134,6 +133,7 @@ import type {
 	ResponseContentPartAddedEvent,
 	ResponseCreateParamsStreaming,
 	ResponseCustomToolCall,
+	ResponseFunctionCallOutputItemList,
 	ResponseFunctionToolCall,
 	ResponseInput,
 	ResponseInputAudioFormat,
@@ -2070,7 +2070,10 @@ function clampResponsesImageDetail(
 	return resolved === "original" && !supportsImageDetailOriginal ? "auto" : resolved;
 }
 
-function convertResponsesInputImage(image: ImageContent, supportsImageDetailOriginal: boolean): ResponseInputContent {
+function convertResponsesInputImage(
+	image: ImageContent,
+	supportsImageDetailOriginal: boolean,
+): ResponseInputImage | ResponseInputText {
 	const detail = clampResponsesImageDetail(image.detail, supportsImageDetailOriginal);
 	if (image.providerFile?.provider === "openai" && image.providerFile.id) {
 		return { type: "input_image", detail, file_id: image.providerFile.id };
@@ -2092,15 +2095,37 @@ function convertResponsesInputImage(image: ImageContent, supportsImageDetailOrig
 		image_url: `data:${image.mimeType};base64,${image.data}`,
 	};
 }
+export function openAIAudioFormat(mimeType: string): "wav" | "mp3" | undefined {
+	const normalized = mimeType.trim().toLowerCase();
+	if (normalized === "audio/wav" || normalized === "audio/x-wav") return "wav";
+	if (normalized === "audio/mp3" || normalized === "audio/mpeg") return "mp3";
+	return undefined;
+}
+
+function responsesAudioMimeType(type: string): string {
+	const mimeType = type.toLowerCase();
+	if (mimeType === "audio/mp3") return "audio/mpeg";
+	if (mimeType === "audio/x-wav") return "audio/wav";
+	return mimeType;
+}
 
 /** Encode an `AudioContent` block as an OpenAI Responses `input_audio` data URL item. */
 export function convertResponsesInputAudio(item: AudioContent): ResponseInputAudioURL {
-	const audioUrl = `data:${item.mimeType};base64,${item.data}`;
+	const mimeType = responsesAudioMimeType(item.mimeType);
+	if (mimeType === "audio/pcm" && item.format?.type !== "audio/pcm") {
+		throw new AIError.ValidationError("Responses PCM input requires an audio/pcm format");
+	}
+	const audioUrl = `data:${mimeType};base64,${item.data}`;
 	if (!item.format) return { type: "input_audio", audio_url: audioUrl };
 	const format: ResponseInputAudioFormat =
 		item.format.type === "audio/pcm"
 			? { type: "audio/pcm", sample_rate: item.format.sampleRate ?? 16_000 }
-			: { type: item.format.type as Exclude<ResponseInputAudioFormat, { type: "audio/pcm" }>["type"] };
+			: {
+					type: responsesAudioMimeType(item.format.type) as Exclude<
+						ResponseInputAudioFormat,
+						{ type: "audio/pcm" }
+					>["type"],
+				};
 	return { type: "input_audio", audio_url: audioUrl, format };
 }
 
@@ -2133,8 +2158,6 @@ export function convertResponsesInputContent(
 	}
 
 	const normalizedContent: ResponseInputContent[] = [];
-	const imageBlocks: ImageContent[] = [];
-	const mediaBlocks: ResponseInputContent[] = [];
 	let omittedImages = false;
 	for (const item of content) {
 		if (item.type === "text") {
@@ -2146,11 +2169,11 @@ export function convertResponsesInputContent(
 				text,
 			} satisfies ResponseInputText);
 		} else if (item.type === "image") {
-			if (supportsImages) imageBlocks.push(item);
+			if (supportsImages) normalizedContent.push(convertResponsesInputImage(item, supportsImageDetailOriginal));
 			else omittedImages = true;
 		} else if (item.type === "audio") {
 			if (supportsAudio) {
-				mediaBlocks.push(convertResponsesInputAudio(item));
+				normalizedContent.push(convertResponsesInputAudio(item));
 			} else {
 				normalizedContent.push({
 					type: "input_text",
@@ -2158,10 +2181,12 @@ export function convertResponsesInputContent(
 				} satisfies ResponseInputText);
 			}
 		} else if (item.type === "video") {
+			if ("data" in item) throw new AIError.ValidationError("Responses has no inline video input encoder");
 			if (supportsVideoRead) {
-				mediaBlocks.push(convertResponsesInputVideoReference(item));
+				normalizedContent.push(convertResponsesInputVideoReference(item));
 			} else if (item.preview) {
-				if (supportsImages) imageBlocks.push(item.preview);
+				if (supportsImages)
+					normalizedContent.push(convertResponsesInputImage(item.preview, supportsImageDetailOriginal));
 				else omittedImages = true;
 			} else {
 				normalizedContent.push({
@@ -2171,17 +2196,8 @@ export function convertResponsesInputContent(
 			}
 		}
 	}
-	for (const item of imageBlocks) {
-		normalizedContent.push(convertResponsesInputImage(item, supportsImageDetailOriginal));
-	}
-	for (const item of mediaBlocks) {
-		normalizedContent.push(item);
-	}
 	if (omittedImages) {
-		normalizedContent.push({
-			type: "input_text",
-			text: NON_VISION_IMAGE_PLACEHOLDER,
-		} satisfies ResponseInputText);
+		normalizedContent.push({ type: "input_text", text: NON_VISION_IMAGE_PLACEHOLDER } satisfies ResponseInputText);
 	}
 	return normalizedContent.length > 0 ? normalizedContent : undefined;
 }
@@ -3241,7 +3257,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
  * cannot carry the native output array.
  */
 export interface ResponsesToolResultOutputEncoding {
-	output: string | Array<ResponseInputText | ResponseInputImage>;
+	output: string | ResponseFunctionCallOutputItemList;
 	outputText: string;
 }
 
@@ -3267,8 +3283,9 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 	supportsImageDetailOriginal: boolean,
 	hoistedUserMedia?: ResponseInputContent[],
 ): ResponsesToolResultOutputEncoding {
-	const supportsImages = model.input.includes("image");
-	const supportsAudio = model.input.includes("audio");
+	const toolInput = model.toolResultInput ?? model.input;
+	const supportsImages = toolInput.includes("image");
+	const supportsAudio = model.input.includes("audio") && toolInput.includes("audio");
 	const supportsVideoRead = modelSupportsVideoRead(model);
 	const escapeControlTokens = isHarmonyDialectModel(model);
 	const wrapJson =
@@ -3296,6 +3313,7 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 				effectiveBlocks.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
 			}
 		} else if (block.type === "video") {
+			if ("data" in block) throw new AIError.ValidationError("Responses has no inline video input encoder");
 			if (supportsVideoRead && hoistedUserMedia) {
 				hoistedUserMedia.push(
 					{
@@ -3335,20 +3353,14 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 	// data; escape the transport copy so a grep/read result cannot poison the
 	// session (#6913). Covers every downstream branch that consumes `output`.
 	const outputText = escapeControlTokens ? escapeHarmonyControlTokens(rawOutput) : rawOutput;
-	const output: string | Array<ResponseInputText | ResponseInputImage> =
+	const output: string | ResponseFunctionCallOutputItemList =
 		hasImages && supportsImages
-			? effectiveBlocks.map((block): ResponseInputText | ResponseInputImage => {
-					if (block.type === "image") {
-						return convertResponsesInputImage(block, supportsImageDetailOriginal) as
-							| ResponseInputText
-							| ResponseInputImage;
-					}
+			? effectiveBlocks.flatMap((block): ResponseFunctionCallOutputItemList => {
+					if (block.type === "image") return [convertResponsesInputImage(block, supportsImageDetailOriginal)];
+					if (block.text.trim().length === 0) return [];
 					const rawText = block.text.toWellFormed();
 					const text = escapeControlTokens ? escapeHarmonyControlTokens(rawText) : rawText;
-					return {
-						type: "input_text",
-						text: wrapJson ? wrapToolResultAsJson(text, toolResult.isError) : text,
-					};
+					return [{ type: "input_text", text: wrapJson ? wrapToolResultAsJson(text, toolResult.isError) : text }];
 				})
 			: wrapJson
 				? wrapToolResultAsJson(outputText, toolResult.isError)

@@ -69,6 +69,29 @@ const toolResult = (content: Block[], details?: unknown) =>
 	});
 
 describe("session image persistence", () => {
+	it("externalizes and resolves file mention media", async () => {
+		const store = newStore();
+		const data = b64(1500, 7);
+		const media = { type: "audio", mimeType: "audio/wav", data } as const;
+		const original = messageEntry({
+			role: "fileMention",
+			files: [{ path: "voice.wav", content: "", image: media }],
+			timestamp: 1,
+		});
+
+		const persisted = prepareEntryForPersistence(original, store);
+		if (persisted.type !== "message" || persisted.message.role !== "fileMention") {
+			throw new Error("expected persisted file mention");
+		}
+		expect(isBlobRef(persisted.message.files[0]?.image?.data ?? "")).toBe(true);
+
+		const loaded = [structuredClone(persisted)];
+		await resolveBlobRefsInEntries(loaded, store);
+		const resolved = loaded[0];
+		if (resolved?.message.role !== "fileMention") throw new Error("expected resolved file mention");
+		expect(resolved.message.files[0]?.image).toEqual(media);
+	});
+
 	it("externalizes tool and native Responses images, resolving only entries that hold blob refs", async () => {
 		const store = newStore();
 		const [contentData, untypedData, typedData, nativeData] = [1, 2, 3, 4].map(fill => b64(1500, fill));

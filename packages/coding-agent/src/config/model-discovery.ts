@@ -28,18 +28,19 @@ import {
 	perTokenPricingCost,
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { Effort, STANDARD_EFFORTS, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	type AdvertisedReasoning,
 	withAdvertisedEfforts,
 } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
 import {
+	type InputModality,
 	type KindApiKind,
 	type ModelKind,
 	type ModelSpec,
 	type OpenAICompat,
 	runnerApiKind,
 } from "@oh-my-pi/pi-catalog/types";
-import { Effort, STANDARD_EFFORTS, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
@@ -317,7 +318,7 @@ type LlamaCppDiscoveredServerMetadata = {
 type DiscoveredModelRuntimeMetadata = {
 	contextWindow?: number;
 	maxTokens?: number;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 };
 
 type LlamaCppModelListEntry = {
@@ -1016,7 +1017,7 @@ function collectModalities(values: readonly unknown[]): Set<string> {
 }
 
 /**
- * Read image-input support from an OpenAI-compatible `/v1/models` row. Handles
+ * Read input modalities from an OpenAI-compatible `/v1/models` row. Handles
  * direct `input` arrays, Synthetic-style top-level `input_modalities`, and
  * OpenRouter-style `architecture.input_modalities`; returns undefined when none
  * is present so the bundled reference (or the `["text"]` default) can take over.
@@ -1026,7 +1027,7 @@ function extractOpenAIModelsListInputCapabilities(item: {
 	input_modalities?: unknown;
 	architecture?: unknown;
 	metadata?: unknown;
-}): ("text" | "image")[] | undefined {
+}): InputModality[] | undefined {
 	const architecture = isRecord(item.architecture) ? item.architecture : undefined;
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
 	const modalities = collectModalities([
@@ -1036,7 +1037,7 @@ function extractOpenAIModelsListInputCapabilities(item: {
 		metadata?.input_modalities,
 	]);
 	if (modalities.size === 0) return undefined;
-	return modalities.has("image") ? ["text", "image"] : ["text"];
+	return (["text", "image", "audio", "video"] as const).filter(modality => modalities.has(modality));
 }
 
 /**

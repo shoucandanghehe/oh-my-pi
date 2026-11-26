@@ -477,7 +477,7 @@ function mapToolResultBlock(block: UserContentBlock, transform: (text: string) =
 		}
 		return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
 	}
-	if (block.type === "video" && block.preview) {
+	if (block.type === "video" && "videoId" in block && block.preview) {
 		const preview = mapToolResultBlock(block.preview, transform);
 		return preview === block.preview
 			? block
@@ -508,7 +508,10 @@ function mapToolResultDetails(value: unknown, transform: (text: string) => strin
 		const mappedKey = transform(key);
 		const child = value[key];
 		const binaryField =
-			(key === "data" && (value.type === "image" || value.type === "audio")) ||
+			(key === "data" &&
+				(value.type === "image" ||
+					value.type === "audio" ||
+					(value.type === "video" && typeof value.mimeType === "string" && typeof child === "string"))) ||
 			(key === "blob" && typeof value.mimeType === "string");
 		const next = binaryField ? child : mapToolResultDetails(child, transform);
 		if (mappedKey === key && next === child) continue;
@@ -553,7 +556,7 @@ function mapToolResultMetadata(
 }
 
 /**
- * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
+ * Obfuscate `text` blocks of a content array; media blocks pass through. Returns `content`
  * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
  */
 export function obfuscateTextBlocks<C extends readonly UserContentBlock[]>(
@@ -710,7 +713,7 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
  * notices (background job results, hook and extension messages) carry command
  * text and output just like tool results do.
  * Assistant replay is also scanned for plaintext (including in legacy history).
- * Inline image bytes are never walked.
+ * Inline media bytes are never walked.
  */
 export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
 	if (!obfuscator.obfuscates()) return messages;

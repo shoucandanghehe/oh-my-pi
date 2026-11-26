@@ -72,6 +72,7 @@ import {
 	transformMessages,
 } from "./transform-messages";
 import { failStream, finishStream } from "./assistant-stream";
+import { flattenFallbackMediaBlocks } from "./vision-guard";
 
 /** Base host for Codeium/Windsurf's Cascade chat API (Connect protocol over HTTP/1.1). */
 export const DEVIN_API_URL = DEVIN_DEFAULT_BASE_URL;
@@ -770,10 +771,10 @@ function buildUserPrompt(msg: UserMessage | DeveloperMessage, messageId: string)
 	if (typeof msg.content === "string") {
 		prompt = msg.content;
 	} else {
-		for (const part of msg.content) {
+		for (const part of flattenFallbackMediaBlocks(msg.content)) {
 			if (part.type === "text") {
 				prompt += part.text;
-			} else if (part.type === "image") {
+			} else {
 				images.push(create(ImageDataSchema, { base64Data: part.data, mimeType: part.mimeType }));
 			}
 		}
@@ -870,11 +871,11 @@ function buildChatMessagePrompts(
 			);
 		} else {
 			let resultText = "";
-			const images = [];
-			for (const part of msg.content) {
+			const images: ImageData[] = [];
+			for (const part of flattenFallbackMediaBlocks(msg.content)) {
 				if (part.type === "text") {
 					resultText += part.text;
-				} else if (part.type === "image") {
+				} else {
 					images.push(create(ImageDataSchema, { base64Data: part.data, mimeType: part.mimeType }));
 				}
 			}

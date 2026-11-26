@@ -703,11 +703,12 @@ describe("Agent", () => {
 				agent.setModel(codexModel);
 				return { content: [{ type: "text", text: "switched" }], details: {} };
 			});
+			const requests: Model[] = [];
 			const agent: Agent = new Agent({
 				initialState: { model: mock.model, systemPrompt: ["Test"], tools: [switchTool], messages: [] },
 				streamFn: (requestedModel, context, options) => {
-					if (mock.calls.length === 1) {
-						expect(requestedModel).toEqual(codexModel);
+					requests.push(requestedModel);
+					if (requests.length === 2) {
 						if (switchBackInFlight) agent.setModel(mock.model);
 					}
 					return mock.stream(requestedModel, context, options);
@@ -715,6 +716,13 @@ describe("Agent", () => {
 			});
 
 			await agent.prompt("switch and fail");
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).toMatchObject({
+				id: codexModel.id,
+				provider: codexModel.provider,
+				api: codexModel.api,
+				requestModelId: codexModel.id,
+			});
 
 			expect(lastAssistant(agent)).toMatchObject({
 				stopReason: "error",
@@ -1216,6 +1224,16 @@ describe("Agent", () => {
 	])("re-reads $label for each model call within a run", async ({ run, pick, expected }) => {
 		const calls = await runAcrossToolTurn(run());
 		expect(calls.map(call => pick(call.options))).toEqual(expected);
+	});
+
+	it("uses the continuation effort override for the first request only, not just for route selection", async () => {
+		const { agent, mock } = mockAgent([callsTo("alpha", "one"), { content: ["done"] }], {
+			tools: [valueTool("alpha")],
+			messages: [createUserMessage("retry")],
+			thinkingLevel: ThinkingLevel.Low,
+		});
+		await agent.continue(undefined, { firstRequestEffort: { model: agent.state.model, effort: ThinkingLevel.High } });
+		expect(mock.calls.map(call => call.options?.reasoning)).toEqual([ThinkingLevel.High, ThinkingLevel.Low]);
 	});
 
 	it.each<{ label: string; options: AgentOptions; expected: SimpleStreamOptions }>([

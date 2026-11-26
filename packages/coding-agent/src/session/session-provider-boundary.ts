@@ -46,6 +46,7 @@ export interface SessionProviderBoundaryHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	model(): Model | undefined;
+	activeRouteModel(): Model | undefined;
 	localProtocolOptions(): LocalProtocolOptions;
 	/** Input-image descriptions for models that cannot see images; side requests carrying history as text use them. */
 	imageDescriptions: ImageDescriptions | undefined;
@@ -313,11 +314,14 @@ export class SessionProviderBoundary {
 	}
 
 	/**
-	 * Normalizes image payloads for the active model. `autoResize` is the inverse of `images.noAutoResize`; only
-	 * attached-file messages pass it, so every other caller keeps the default cap.
+	 * Normalizes image payloads for the active route. Attached-file callers pass the inverse of
+	 * `images.noAutoResize`; other callers keep the default cap.
 	 */
 	normalizeImagesForModel(images: ImageContent[] | undefined, autoResize = true): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, { model: this.#host.model(), autoResize });
+		return normalizeModelContextImages(images, {
+			model: this.#host.activeRouteModel() ?? this.#host.model(),
+			autoResize,
+		});
 	}
 
 	/**

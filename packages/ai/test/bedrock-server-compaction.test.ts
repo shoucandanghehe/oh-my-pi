@@ -269,7 +269,11 @@ describe("Bedrock native compaction transport", () => {
 		expect(request?.url).toBe(
 			"https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/invoke-with-response-stream",
 		);
-		expect(hookModel).toBe(model);
+		expect(hookModel).toMatchObject({
+			id: model.id,
+			api: model.api,
+			requestModelId: "anthropic.claude-3-5-sonnet-20241022-v2:0",
+		});
 		expect(hookPayload).toMatchObject({ anthropic_version: "bedrock-2023-05-31", messages: [{ role: "user" }] });
 		expect(Object.fromEntries(request!.headers)).toMatchObject({
 			authorization: "Bearer bedrock-test-token",

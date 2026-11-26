@@ -164,7 +164,7 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 					? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
 					: "";
 			blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-			if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
+			if (message.role !== "assistant") blocks.push(...contentBlocks(message.content));
 			else
 				for (const part of message.content) {
 					switch (part.type) {

@@ -237,16 +237,34 @@ class ImageContent(TypedDict):
     providerFile: NotRequired[JsonObject]
 
 
+class AudioFormat(TypedDict):
+    type: str
+    sampleRate: NotRequired[float]
+
+
 class AudioContent(TypedDict):
     """Inline audio attachment carried in user or tool-result messages."""
     type: Literal["audio"]
     data: str
     """Base64-encoded audio bytes."""
     mimeType: str
-    format: NotRequired[str]
+    format: NotRequired[AudioFormat | str]
     sampleRate: NotRequired[float]
     durationSeconds: NotRequired[float]
     sourcePath: NotRequired[str]
+
+
+class VideoContent(TypedDict):
+    """Video attachment: inline `data` or a client reference with `videoId` and `sourcePath`."""
+    type: Literal["video"]
+    mimeType: str
+    data: NotRequired[str]
+    """Base64-encoded video bytes for inline video."""
+    videoId: NotRequired[str]
+    """Client identifier for a video_read reference."""
+    sourcePath: NotRequired[str]
+    preview: NotRequired[ImageContent]
+    metadata: NotRequired[JsonObject]
 
 
 class ToolCall(TypedDict):
@@ -432,6 +450,8 @@ class FileMentionItem(TypedDict):
     byteSize: NotRequired[int]
     skippedReason: NotRequired[Literal["tooLarge", "binary"]]
     image: NotRequired[ImageContent]
+    audio: NotRequired[AudioContent]
+    video: NotRequired[VideoContent]
 
 
 class FileMentionMessage(TypedDict):
@@ -867,8 +887,14 @@ class RemoveQueuedMessageResult:
     removed: bool
     images: tuple[ImageContent, ...] | None = None
     """The removed message's images, so the client can restore them with its text."""
+    audio: tuple[AudioContent, ...] | None = None
+    video: tuple[VideoContent, ...] | None = None
     images_dropped: bool | None = None
     """Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened."""
+    audio_dropped: bool | None = None
+    """Only ever `true`: the audio exceeded the transport limit and was omitted; the removal still happened."""
+    video_dropped: bool | None = None
+    """Only ever `true`: the video exceeded the transport limit and was omitted; the removal still happened."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -882,7 +908,10 @@ class RestoredQueuedMessage:
     text: str
     rich_text: JsonValue | None = None
     images: tuple[ImageContent, ...] | None = None
+    audio: tuple[AudioContent, ...] | None = None
     audios: tuple[AudioContent, ...] | None = None
+    """Legacy spelling of `audio` on restored queue entries."""
+    video: tuple[VideoContent, ...] | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -893,7 +922,7 @@ class AbortAndRestoreQueueResult:
     images_dropped: bool | None = None
     """Only ever `true`: the full result exceeded the transport limit and every `images` was omitted."""
     truncated: bool | None = None
-    """Only ever `true`: even the text-only result exceeded the limit, so only an oldest-first prefix is listed."""
+    """Only ever `true`: the remaining result exceeded the limit, so only an oldest-first prefix is listed."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1881,7 +1910,7 @@ class LogoutResult:
     sign_out_error: str | None = None
 
 
-UserContent: TypeAlias = TextContent | ImageContent | AudioContent
+UserContent: TypeAlias = TextContent | ImageContent | AudioContent | VideoContent
 
 
 AssistantContent: TypeAlias = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall
@@ -1927,8 +1956,16 @@ parse_image_content = cast("Decoder[ImageContent]", open_record("type", frozense
 """Decodes a `ImageContent` open record: checks the discriminator and keeps every key."""
 
 
+parse_audio_format = cast("Decoder[AudioFormat]", open_record(None, None))
+"""Decodes a `AudioFormat` open record: checks the discriminator and keeps every key."""
+
+
 parse_audio_content = cast("Decoder[AudioContent]", open_record("type", frozenset({"audio"})))
 """Decodes a `AudioContent` open record: checks the discriminator and keeps every key."""
+
+
+parse_video_content = cast("Decoder[VideoContent]", open_record("type", frozenset({"video"})))
+"""Decodes a `VideoContent` open record: checks the discriminator and keeps every key."""
 
 
 parse_tool_call = cast("Decoder[ToolCall]", open_record("type", frozenset({"toolCall"})))
@@ -2059,7 +2096,7 @@ parse_select_option_detail = cast("Decoder[SelectOptionDetail]", open_record(Non
 """Decodes a `SelectOptionDetail` open record: checks the discriminator and keeps every key."""
 
 
-parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio"})))
+parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio", "video"})))
 """Decodes a `UserContent` open record: checks the discriminator and keeps every key."""
 
 
@@ -2412,7 +2449,11 @@ def parse_remove_queued_message_result(value: object, path: str = "RemoveQueuedM
     return RemoveQueuedMessageResult(
         removed=required(payload, "removed", decode_bool, path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audio=optional(payload, "audio", array(parse_audio_content), path),
+        video=optional(payload, "video", array(parse_video_content), path),
         images_dropped=optional(payload, "imagesDropped", decode_bool, path),
+        audio_dropped=optional(payload, "audioDropped", decode_bool, path),
+        video_dropped=optional(payload, "videoDropped", decode_bool, path),
     )
 
 
@@ -2429,7 +2470,9 @@ def parse_restored_queued_message(value: object, path: str = "RestoredQueuedMess
         text=required(payload, "text", decode_str, path),
         rich_text=optional(payload, "richText", decode_json, path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audio=optional(payload, "audio", array(parse_audio_content), path),
         audios=optional(payload, "audios", array(parse_audio_content), path),
+        video=optional(payload, "video", array(parse_video_content), path),
     )
 
 
@@ -4421,6 +4464,7 @@ __all__ = [
     "AssistantToolCallStartEvent",
     "Attribution",
     "AudioContent",
+    "AudioFormat",
     "AutoCompactionAction",
     "AutoCompactionEndEvent",
     "AutoCompactionReason",
@@ -4604,6 +4648,7 @@ __all__ = [
     "UsageLimitWrapUp",
     "UserContent",
     "UserMessage",
+    "VideoContent",
     "WidgetPlacement",
     "parse_abort_and_deliver_queue_result",
     "parse_abort_and_restore_queue_result",
@@ -4636,6 +4681,7 @@ __all__ = [
     "parse_assistant_tool_call_end_event",
     "parse_assistant_tool_call_start_event",
     "parse_audio_content",
+    "parse_audio_format",
     "parse_auto_compaction_end_event",
     "parse_auto_compaction_start_event",
     "parse_auto_retry_end_event",
@@ -4788,4 +4834,5 @@ __all__ = [
     "parse_usage_limit_wrap_up",
     "parse_user_content",
     "parse_user_message",
+    "parse_video_content",
 ]

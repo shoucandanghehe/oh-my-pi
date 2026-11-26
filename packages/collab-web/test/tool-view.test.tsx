@@ -48,7 +48,7 @@ it("counts sloppy edit operations and files without mistaking raw body rows for 
 
 it("summarizes colon edits by decoded file and action, not lookalikes in raw source", () => {
 	const input = [
-		"@@:open \"main\\u0020file.ts\"",
+		'@@:open "main\\u0020file.ts"',
 		"@@:find",
 		"*** Edit File: ghost.ts",
 		"*** ReplaceN",
@@ -76,6 +76,19 @@ it("summarizes colon edits by decoded file and action, not lookalikes in raw sou
 	expect(html).toContain('class="tv-path">main file.ts</span>');
 	expect(html).toContain("+1 more");
 	expect(html).toContain("4 ops");
+});
+
+it("renders tool audio and video in the shared browser and HTML export card", () => {
+	const html = render("read", {
+		result: {
+			content: [
+				{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
+				{ type: "video", mimeType: "video/mp4", data: "AAAA" },
+			],
+		},
+	});
+	expect(html).toMatch(/<audio[^>]*src="data:audio\/wav;base64,UklGRg=="/);
+	expect(html).toMatch(/<video[^>]*src="data:video\/mp4;base64,AAAA"/);
 });
 
 const image = { data: "aW1hZ2U=", mimeType: "image/png" };

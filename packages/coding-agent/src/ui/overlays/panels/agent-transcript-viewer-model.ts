@@ -19,7 +19,7 @@ import {
 	isIdleCompactionMarkerInfo,
 } from "../../../session/compaction/labels";
 import type { CompactionSummary } from "../../transcript/messages/summaries";
-import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, batch, computed, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration, logger } from "@oh-my-pi/pi-utils";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../../atoms";
@@ -33,7 +33,11 @@ import type {
 	AgentTranscriptSource,
 } from "../../../modes/view-model/overlays/agent-transcript-viewer";
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
-import { imageContent, textContent } from "../../../session/transcript/transcript-entry";
+import {
+	imageContent,
+	type SessionMessageEntryLike,
+	userMessageDisplayText,
+} from "../../../session/transcript/transcript-entry";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
 import { jobFrameResult, type JobResultData, jobResultOf } from "../../../session/transcript/tool-execution";
@@ -153,6 +157,7 @@ export type ViewerBlock =
 			readonly usage: TurnUsageSummary | undefined;
 	  }
 	| { readonly kind: "tool"; readonly id: string; readonly call: ToolCall }
+	| { readonly kind: "message"; readonly id: string; readonly message: AgentMessage }
 	| (CompactionSummary & { readonly kind: "compaction"; readonly id: string; readonly frameCount: number })
 	| { readonly kind: "handoff"; readonly id: string; readonly content: CustomMessageContent }
 	| { readonly kind: "compactionMarker"; readonly id: string; readonly info: IdleCompactionMarkerInfo }
@@ -530,9 +535,21 @@ export class AgentTranscriptViewerModel {
 			if (entry.type === "message") {
 				messages.push(entry);
 				if (!this.model && entry.message.role === "assistant") this.model = entry.message.model;
-			} else if (entry.type === "compaction") messages.push(entry);
-			else if (entry.type === "model_change") this.model = entry.model;
-			else {
+			} else if (entry.type === "compaction") {
+				messages.push(entry);
+			} else if (entry.type === "model_change") {
+				this.model = entry.model;
+			} else if (entry.type === "custom_message") {
+				const message = customMessageEntryMessage(entry);
+				if (message)
+					messages.push({
+						type: "message",
+						id: entry.id,
+						parentId: entry.parentId,
+						timestamp: entry.timestamp,
+						message,
+					});
+			} else if (entry.type === "custom") {
 				const data = jobResultOf(entry);
 				if (data) messages.push({ type: "jobResult", at: Date.parse(entry.timestamp), data });
 			}
@@ -599,7 +616,7 @@ export class AgentTranscriptViewerModel {
 						});
 						break;
 					}
-					const richText = message.richText ?? legacyTextToRichText(textContent(message.content));
+					const richText = message.richText ?? legacyTextToRichText(userMessageDisplayText(message.content));
 					const images = imageContent(message.content);
 					if (richText.length === 0 && images.length === 0) break;
 					added.push({
@@ -663,10 +680,19 @@ export class AgentTranscriptViewerModel {
 						isIdleCompactionMarkerInfo(message.details)
 					) {
 						added.push({ kind: "compactionMarker", id: entry.id, info: message.details });
+					} else if (message.display) {
+						added.push({ kind: "message", id: entry.id, message });
 					}
 					break;
 				case "branchSummary":
 					added.push({ kind: "branch", id: entry.id, summary: message.summary });
+					break;
+				case "hookMessage":
+					if (!message.display) break;
+					added.push({ kind: "message", id: entry.id, message });
+					break;
+				case "fileMention":
+					added.push({ kind: "message", id: entry.id, message });
 					break;
 			}
 		}

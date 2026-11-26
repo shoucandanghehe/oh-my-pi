@@ -6,7 +6,8 @@
  * - `omp --mode json "prompt"` - JSON event stream
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
+import type { ProcessedFiles } from "../cli/file-processor";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
@@ -60,8 +61,8 @@ export interface PrintModeOptions {
 	messages?: string[];
 	/** First message to send (may contain @file content) */
 	initialMessage?: string;
-	/** Images to attach to the initial message */
-	initialImages?: ImageContent[];
+	/** Images and inline media to attach to the initial message. */
+	initialImages?: ProcessedFiles["images"];
 	/** Audio recordings to attach to the initial message */
 	initialAudios?: AudioContent[];
 	/** Offset in `initialMessage` where the positional prompt starts, after stdin and `@file` text. */

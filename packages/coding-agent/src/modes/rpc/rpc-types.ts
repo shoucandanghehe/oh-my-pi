@@ -391,12 +391,12 @@ export interface RpcNavigateTreeResult {
 }
 
 /** `remove_queued_message` result. */
-export interface RpcRemoveQueuedMessageResult {
+export interface RpcRemoveQueuedMessageResult extends Pick<RestoredQueuedMessage, "images" | "audio" | "video"> {
 	removed: boolean;
-	/** The removed message's images, so the client can restore them with its text. */
-	images?: ImageContent[];
-	/** Set when the images exceeded the transport limit and were omitted; the removal still happened. */
+	/** A dropped flag means that attachment type exceeded the transport limit; the removal still happened. */
 	imagesDropped?: true;
+	audioDropped?: true;
+	videoDropped?: true;
 }
 
 /** `abort_and_restore_queue` result: the user-authored queued input withdrawn before the abort, oldest first. */
@@ -405,7 +405,7 @@ export interface RpcAbortAndRestoreQueueResult {
 	followUp: RestoredQueuedMessage[];
 	/** Set when the full result exceeded the transport limit and every entry's `images` was omitted. */
 	imagesDropped?: true;
-	/** Set when even the text-only result exceeded the limit: only an oldest-first prefix is listed. */
+	/** Set when the remaining entries exceeded the limit: only an oldest-first prefix is listed. */
 	truncated?: true;
 }
 

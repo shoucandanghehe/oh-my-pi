@@ -31,9 +31,8 @@ function opaqueSize(name: string, value: string): string {
 /** One content block as readable text, without retaining binary data. */
 function summarizeBlockForView(block: UserContentBlock): string {
 	if (block.type === "text") return block.text;
-	if (block.type === "image") return `[image · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
-	if (block.type === "audio") return `[audio · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
-	return `[video · ${block.videoId}]`;
+	if ("videoId" in block) return `[video · ${block.videoId}]`;
+	return `[${block.type} · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
 }
 
 function summarizeContentForView(content: string | readonly UserContentBlock[]): string {

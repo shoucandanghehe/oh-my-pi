@@ -582,6 +582,7 @@ function convertContentBlocks(
 			blocks.push({ type: "text", text });
 			continue;
 		}
+
 		if (!supportsImages) {
 			blocks.push({ type: "text", text: NON_VISION_IMAGE_PLACEHOLDER });
 			continue;

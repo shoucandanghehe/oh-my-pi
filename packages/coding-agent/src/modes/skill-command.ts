@@ -1,11 +1,12 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AudioContent, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, MediaContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { ProcessedFiles } from "../cli/file-processor";
 import { flattenRichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "../atoms/format";
 import { type BuiltSkillPromptMessage, getSkillSlashCommandName, parseSkillInvocation } from "../extensibility/skills";
-import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
 import type { AgentSession } from "../session/agent-session";
-import type { DroppedPrompt } from "../session/agent-session-types";
+import type { DroppedPrompt, PromptOptions } from "../session/agent-session-types";
+import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
 import type { InteractiveModeContext } from "./types";
 
 type SkillCommandHost = Pick<
@@ -25,7 +26,7 @@ type SkillPromptMessage = Pick<
 	"customType" | "content" | "display" | "details" | "attribution"
 > & {
 	customType: typeof SKILL_PROMPT_MESSAGE_TYPE;
-	content: string | (TextContent | ImageContent)[];
+	content: string | (TextContent | MediaContent)[];
 	display: true;
 	details: SkillPromptDetails;
 	attribution: "user";
@@ -40,6 +41,7 @@ interface InvokeSkillCommandOptions {
 	propagateErrors?: boolean;
 	queueOnly?: boolean;
 	images?: ImageContent[];
+	audios?: AudioContent[];
 	imageLinks?: (string | undefined)[];
 	richText?: readonly RichTextPart[];
 	/**
@@ -64,9 +66,14 @@ export interface BuiltSkillCommandPrompt {
 }
 
 /** Keep attachment atoms in the draft even when images arrived through an out-of-band input. */
-export function createSkillPromptMessage(built: BuiltSkillPromptMessage, images?: ImageContent[]): SkillPromptMessage {
+export function createSkillPromptMessage(
+	built: BuiltSkillPromptMessage,
+	media?: readonly MediaContent[],
+): SkillPromptMessage {
 	let details = built.details;
-	if (images?.length && details.richText) {
+	// Chip slots index image blocks (including video contact sheets), not native audio/video.
+	const imageCount = media?.filter(part => part.type === "image").length ?? 0;
+	if (imageCount > 0 && details.richText) {
 		const slots = new Set<number>();
 		const collect = (parts: readonly RichTextPart[]): void => {
 			for (const part of parts) {
@@ -77,7 +84,7 @@ export function createSkillPromptMessage(built: BuiltSkillPromptMessage, images?
 		};
 		collect(details.richText);
 		let richText: RichTextPart[] | undefined;
-		for (let n = 1; n <= images.length; n++) {
+		for (let n = 1; n <= imageCount; n++) {
 			if (slots.has(n)) continue;
 			richText ??= [...details.richText];
 			if (richText.length) richText.push(" ");
@@ -85,10 +92,10 @@ export function createSkillPromptMessage(built: BuiltSkillPromptMessage, images?
 		}
 		if (richText) details = { ...details, richText };
 	}
-	const content: SkillPromptMessage["content"] = images?.length
+	const content: SkillPromptMessage["content"] = media?.length
 		? built.message
-			? [{ type: "text", text: built.message }, ...images]
-			: images
+			? [{ type: "text", text: built.message }, ...media]
+			: [...media]
 		: built.message;
 	return { customType: SKILL_PROMPT_MESSAGE_TYPE, content, display: true, details, attribution: "user" };
 }
@@ -109,9 +116,10 @@ export async function buildSkillCommandPrompt(
 	},
 	text: string,
 	streamingBehavior: "steer" | "followUp",
-	images?: ImageContent[],
+	media?: readonly MediaContent[],
 	context?: string,
 	richText?: readonly RichTextPart[],
+	audios?: readonly AudioContent[],
 ): Promise<BuiltSkillCommandPrompt | undefined> {
 	const parsed = parseSkillInvocation(text, richText ?? [text]);
 	if (!parsed) return undefined;
@@ -129,7 +137,7 @@ export async function buildSkillCommandPrompt(
 			}
 		: parsed;
 	const built = await ctx.session.buildUserSkillPrompt(skill, input);
-	const message = createSkillPromptMessage(built, images);
+	const message = createSkillPromptMessage(built, audios?.length ? [...(media ?? []), ...audios] : media);
 	return {
 		message,
 		options: {
@@ -149,23 +157,31 @@ export async function submitCliPrompt(
 		session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage">;
 	},
 	text: string,
-	options: {
-		images?: ImageContent[];
-		audios?: AudioContent[];
+	options: Pick<PromptOptions, "audios" | "attachments"> & {
+		images?: ProcessedFiles["images"];
 		streamingBehavior?: "steer" | "followUp";
 		commandStart?: number;
 	} = {},
 ): Promise<void> {
-	const { commandStart = 0, ...promptOptions } = options;
+	const { commandStart = 0, images: content, ...promptOptions } = options;
 	const built = await buildSkillCommandPrompt(
 		ctx,
 		text.slice(commandStart),
 		options.streamingBehavior ?? "steer",
-		options.images,
+		options.attachments?.length ? [...options.attachments, ...(content ?? [])] : content,
 		text.slice(0, commandStart),
+		undefined,
+		options.audios,
 	);
-	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
-	else await ctx.session.prompt(text, promptOptions);
+	if (built) {
+		await ctx.session.promptCustomMessage(built.message, built.options);
+		return;
+	}
+	const images = content?.filter(part => part.type === "image");
+	const inline = content?.filter(part => part.type !== "image");
+	if (inline?.length)
+		promptOptions.attachments = options.attachments?.length ? [...options.attachments, ...inline] : inline;
+	await ctx.session.prompt(text, { ...promptOptions, images });
 }
 
 /** Invoke a registered `/skill:<name>` command as a user-attributed custom message. */
@@ -185,6 +201,7 @@ export async function invokeSkillCommandFromText(
 			options?.images,
 			undefined,
 			options?.richText,
+			options?.audios,
 		);
 		if (!built) {
 			restoreUndeliveredList(ctx, text, options);
@@ -231,6 +248,7 @@ function restoreUndeliveredList(
 		text: options.richText ? richTextToPlainCopy(options.richText) : text,
 		...(options.richText && { richText: options.richText }),
 		...(options.images?.length && { images: options.images }),
+		...(options.audios?.length && { audios: options.audios }),
 		followUps: options.followUps,
 	});
 }

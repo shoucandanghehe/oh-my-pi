@@ -942,7 +942,12 @@ interface TelemetryToolCallSummary {
 type OtelMessagePart =
 	| { readonly type: "text"; readonly content: string }
 	| { readonly type: "reasoning"; readonly content: string }
-	| { readonly type: "blob"; readonly modality: "image"; readonly mime_type: string; readonly content: string }
+	| {
+			readonly type: "blob";
+			readonly modality: "image" | "audio" | "video";
+			readonly mime_type: string;
+			readonly content: string;
+	  }
 	| { readonly type: "tool_call"; readonly id?: string; readonly name: string; readonly arguments?: unknown }
 	| { readonly type: "tool_call_response"; readonly id?: string; readonly response: unknown }
 	| { readonly type: string; readonly [key: string]: unknown };
@@ -1015,7 +1020,13 @@ function messageContentToOtelParts(content: Message["content"]): OtelMessagePart
 				parts.push({ type: "text", content: part.text });
 				break;
 			case "image":
-				parts.push({ type: "blob", modality: "image", mime_type: part.mimeType, content: part.data });
+			case "audio":
+			case "video":
+				if ("data" in part) {
+					parts.push({ type: "blob", modality: part.type, mime_type: part.mimeType, content: part.data });
+				} else {
+					parts.push({ type: "file", modality: "video", mime_type: part.mimeType, file_id: part.videoId });
+				}
 				break;
 			case "thinking":
 				parts.push({ type: "reasoning", content: part.thinking });

@@ -163,6 +163,7 @@ import {
 	getOpenAIPromptCacheKey,
 	hasExecutableIncompleteResponsesToolCalls,
 	hasResponsesVideoItems,
+	logOpenAIResponsesReasoningRemovals,
 	mapOpenAIResponsesStopReason,
 	modelSupportsVideoRead,
 	normalizeOpenAIPromptCacheKey,
@@ -1440,13 +1441,15 @@ export async function buildTransformedCodexRequestBody(
 	// everything from `StreamOptions` rather than forwarding any of them.
 	// (#3117 — codex-rs sends none of these either.)
 	applyOpenAIServiceTier(params, options?.serviceTier, model);
-	const hasDeclaredTools = (context.tools?.length ?? 0) > 0;
-	if (hasDeclaredTools) {
-		params.tools = convertOpenAICodexResponsesTools(
-			context.tools ?? [],
-			model,
-			hasResponsesVideoItems(params.input as ResponseInput | undefined),
-		);
+	const declaredTools = context.tools?.length
+		? convertOpenAICodexResponsesTools(
+				context.tools,
+				model,
+				hasResponsesVideoItems(params.input as ResponseInput | undefined),
+			)
+		: undefined;
+	if (declaredTools) {
+		params.tools = declaredTools;
 	}
 	// Native `additional_tools` items never land in `context.tools`, but they still
 	// reach the upstream. A caller constraint has to travel with them.

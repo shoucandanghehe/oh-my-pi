@@ -11,6 +11,7 @@ import type {
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
+import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import {
 	BINARY_SNIFF_BYTES,
 	type ImageMetadata,
@@ -142,6 +143,7 @@ import {
 	splitPdfImageReadPath,
 } from "./read-pdf";
 import { ternShowsMedia } from "./tern-media";
+import { supportsVideoRead } from "./video-read";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import {
 	VideoError,
@@ -1749,11 +1751,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		return videoSplit;
 	}
 
-	/**
-	 * Read a video file as a contact-sheet preview grid (bare read) or a single
-	 * frame (`:412` frame index, `:1h5m42s`/`:90s` timestamp). Both ride the
-	 * image pipeline so model context sees real pixels plus a metadata block.
-	 */
 	async #readAudioFile(
 		absolutePath: string,
 		fileSize: number,
@@ -1773,7 +1770,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		const detailsLine = formatAudioDetails(resolvedDisplayPath, meta, fileSize, mimeType);
 		const activeModel = this.session.getActiveModel?.();
-		const supportsAudio = activeModel?.input.includes("audio") === true;
+		const supportsAudio = activeModel?.toolResultInput?.includes("audio") === true;
 		if (!supportsAudio) {
 			return toolResult<ReadToolDetails>({
 				resolvedPath: absolutePath,
@@ -1809,6 +1806,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 	}
 
+	/** Bare videos use a client reference or a contact sheet. A frame selector always requests pixels. */
 	async #readVideoFile(
 		absolutePath: string,
 		sel: string | undefined,
@@ -1840,11 +1838,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, signal);
 		}
 		const activeModel = this.session.getActiveModel?.();
-		const supportsVideoRead =
-			activeModel?.compat !== undefined &&
-			"supportsVideoRead" in activeModel.compat &&
-			activeModel.compat.supportsVideoRead === true;
-		if (supportsVideoRead && selector === null) {
+		if (supportsVideoRead(activeModel) && selector === null) {
 			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
 			const sourcePath = kept?.url ?? absolutePath;
 			const videoId = `vid_r_${Bun.hash(sourcePath).toString(36).slice(0, 12)}`;
@@ -1884,7 +1878,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				.sourcePath(absolutePath)
 				.done();
 		}
-		if (!(activeModel?.input.includes("image") ?? true)) {
+		if (activeModel && !sendsImageInputOnWire(activeModel, activeModel.toolResultInput)) {
 			const hint =
 				"\n\nIf you want to see the video, read a frame with " +
 				`${resolvedDisplayPath}:<timestamp> (e.g. :0:05) or ${resolvedDisplayPath}:<frame> (e.g. :412).`;
@@ -1997,7 +1991,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}): Promise<{ content: Array<TextContent | ImageContent>; details: ReadToolDetails; sourcePath: string }> {
 		const { readPath, absolutePath, mimeType, imageMetadata, fileSize, imageKind, question, questionPath, signal } =
 			options;
-		if (!question && !(this.session.getActiveModel?.()?.input.includes("image") ?? true)) {
+		const activeModel = this.session.getActiveModel?.();
+		const canSee = activeModel && sendsImageInputOnWire(activeModel, activeModel.toolResultInput);
+		const questionRouting = cfgImagesQuestionRouting.get(this.session.settings);
+		if (!question && canSee === false) {
 			const outputMime = imageMetadata?.mimeType ?? mimeType;
 			const imageQuestionPath = questionPath ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
 			const metadataLines = [

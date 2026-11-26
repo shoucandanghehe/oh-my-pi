@@ -5226,21 +5226,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (cfgImagesBlockImages.get(settings)) {
 				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
 			}
-			const activeModel = agent?.state.model ?? model;
-			// Leave images in place when `images.describeForTextModels` will replace them in
-			// `transformProviderContext`. Stripping first leaves only the omitted placeholder,
-			// so this turn (and later ones) never see the vision description.
-			if (
-				activeModel &&
-				!sendsImageInputOnWire(activeModel) &&
-				!shouldDescribeImagesForTextModel(activeModel, settings)
-			) {
-				return replaceLlmImagesWithText(
-					converted,
-					"[image omitted: the active model does not support image input]",
-				);
-			}
-			return converted;
+			const activeModel = reader ?? agent?.state.model ?? model;
+			if (!activeModel) return converted;
+			// Only prompt images may be described in transformProviderContext.
+			// Tool results have a separate input contract on the same wire.
+			const omitToolImages = !sendsImageInputOnWire(activeModel, activeModel.toolResultInput);
+			const omitPromptImages =
+				!sendsImageInputOnWire(activeModel) && !shouldDescribeImagesForTextModel(activeModel, settings);
+			if (!omitPromptImages && !omitToolImages) return converted;
+			return replaceLlmImagesWithText(converted, "[image omitted: the active model does not support image input]", {
+				prompt: omitPromptImages,
+				toolResult: omitToolImages,
+			});
 		};
 
 		// Final convertToLlm: live provider replay drops API-level refusal errors,

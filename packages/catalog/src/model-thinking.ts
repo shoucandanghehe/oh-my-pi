@@ -190,7 +190,19 @@ export function mapEffortToAnthropicAdaptiveEffort<TApi extends Api>(
  * `requestModelId ?? id`.
  */
 export function resolveWireModelId<TApi extends Api>(model: ApiModel<TApi>, effort: Effort | undefined): string {
-	return model.thinking?.effortRouting?.[effort ?? "off"] ?? model.requestModelId ?? model.id;
+	// Chat accepts aliases for unserved effort levels. Select their backing
+	// member here so media preflight and serialization cannot choose different IDs.
+	const thinking = model.thinking;
+	if (model.api === "openai-completions" && effort && thinking?.effortRouting && !thinking.efforts.includes(effort)) {
+		const compat = model.compat;
+		const mapped = (compat && "reasoningEffortMap" in compat ? compat.reasoningEffortMap?.[effort] : undefined) as
+			| Effort
+			| undefined;
+		const alias = thinking.effortMap?.[effort] as Effort | undefined;
+		if (mapped && thinking.efforts.includes(mapped)) effort = mapped;
+		else if (alias && thinking.efforts.includes(alias)) effort = alias;
+	}
+	return thinking?.effortRouting?.[effort ?? "off"] ?? model.requestModelId ?? model.id;
 }
 
 /**

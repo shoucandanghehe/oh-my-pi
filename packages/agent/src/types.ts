@@ -1013,7 +1013,6 @@ export interface AgentState {
 }
 
 export interface AgentToolResult<T = any, _TInput = unknown> {
-	// Content blocks supporting text, images, audio, and video references
 	content: UserContentBlock[];
 	// Details to be displayed in a UI or logged
 	details?: T;

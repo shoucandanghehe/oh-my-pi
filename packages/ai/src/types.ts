@@ -952,6 +952,9 @@ export interface LiveSteerClaim {
 /** Reasoning summary detail level (Responses/Converse `reasoning.summary`); provider options use `null` to suppress it. */
 export type ReasoningSummary = "auto" | "concise" | "detailed";
 
+/** `"only"` requires WebSocket transport without an SSE fallback. */
+export type OpenAIWebSocketPreference = boolean | "only";
+
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	/**
@@ -980,8 +983,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * Useful when the UI hides thinking blocks anyway and the summary is wasted bandwidth.
 	 */
 	hideThinkingSummary?: boolean;
-	/** Request a visible reasoning summary at this level, with or without an effort; `hideThinkingSummary` wins. */
-	reasoningSummary?: ReasoningSummary;
+	/** Request a summary with or without effort. `null` omits it; `hideThinkingSummary` wins. */
+	reasoningSummary?: ReasoningSummary | null;
 	/**
 	 * Show the progress updates a model writes between tool calls instead of
 	 * reasoning summaries, where it writes them (Anthropic `thinking.display:
@@ -1229,8 +1232,17 @@ export interface VideoReferenceContent {
 	};
 }
 
+/** Inline video bytes, distinct from a client-backed `video_read` reference. */
+export interface VideoContent {
+	type: "video";
+	data: string; // base64 encoded video data
+	mimeType: string;
+}
+
+export type MediaContent = ImageContent | AudioContent | VideoContent | VideoReferenceContent;
+
 /** Content blocks permitted inside user, developer, and tool-result messages. */
-export type UserContentBlock = TextContent | ImageContent | AudioContent | VideoReferenceContent;
+export type UserContentBlock = TextContent | MediaContent;
 
 export type ComputerAction =
 	| {

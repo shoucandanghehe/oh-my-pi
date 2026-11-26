@@ -10,8 +10,12 @@ const model = responsesModel({ id: "test-vision", reasoning: false, input: ["tex
 it.each([
 	["keeps an empty text result empty", [{ type: "text", text: "" }], ""],
 	[
-		"encodes an image-only result as native output content",
-		[{ type: "image", data: "ZmFrZQ==", mimeType: "image/png" }],
+		"encodes an image-only result without sending blank text blocks",
+		[
+			{ type: "text", text: "" },
+			{ type: "image", data: "ZmFrZQ==", mimeType: "image/png" },
+			{ type: "text", text: " \t\n" },
+		],
 		[{ type: "input_image", detail: "auto", image_url: "data:image/png;base64,ZmFrZQ==" }],
 	],
 ] as Array<[string, (TextContent | ImageContent)[], unknown]>)("%s", (_label, content, expected) => {

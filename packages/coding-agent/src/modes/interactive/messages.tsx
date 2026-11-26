@@ -31,7 +31,7 @@ import {
 	type AsyncNotifyDetails,
 	type CustomMessage,
 } from "../../session/transcript/messages";
-import { imageContent, textContent } from "../../session/transcript/transcript-entry";
+import { imageContent, userMessageDisplayText } from "../../session/transcript/transcript-entry";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
 import { CollabPrompt } from "../../ui/transcript/figures/collab";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
@@ -323,7 +323,7 @@ function promptFace(
 	let skillPaths: Map<string, string | undefined> | undefined;
 	const richText =
 		message.richText ??
-		legacyTextToRichText(textContent(message.content), {
+		legacyTextToRichText(userMessageDisplayText(message.content), {
 			skillPath(name) {
 				const path = env.skillPath(name);
 				(skillPaths ??= new Map()).set(name, path);

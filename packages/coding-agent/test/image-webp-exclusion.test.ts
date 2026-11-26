@@ -141,30 +141,35 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 		expect(result).toEqual([corrupt]);
 	});
 
-	test("keeps custom-message image slots aligned when one WebP is undecodable", async () => {
-		const validPng = {
+	test("keeps custom-message image slots aligned when the routed model cannot decode WebP", async () => {
+		const validWebp = {
 			type: "image" as const,
-			data: RED_1X1_PNG_BASE64,
-			mimeType: "image/png",
+			data: await makeRedWebP(200, 200),
+			mimeType: "image/webp",
 		};
 		const message: CustomMessage = {
 			role: "custom",
 			customType: "image-audit",
-			content: [corrupt, { type: "text", text: "between images" }, validPng],
+			content: [corrupt, { type: "text", text: "between images" }, validWebp],
 			display: false,
 			timestamp: 1,
 		};
 		const boundary = new SessionProviderBoundary({
-			model: () => stb,
+			model: () => buildLocalVisionModel("openai", "openai-responses"),
+			activeRouteModel: () => stb,
 			settings: Settings.isolated(),
 		} as never);
 
-		const normalized = await boundary.normalizeAgentMessageImages(message);
+		const normalized = await boundary.normalizeAgentMessageImages(message, false);
 
 		expect(normalized.content).not.toBeString();
 		if (typeof normalized.content === "string") throw new Error("Expected block content");
 		expect(normalized.content.map(part => part?.type)).toEqual(["image", "text", "image"]);
 		expect(normalized.content[0]).toBe(corrupt);
+		expect(normalized.content[1]).toEqual({ type: "text", text: "between images" });
+		const second = normalized.content[2];
+		if (second?.type !== "image") throw new Error("Expected image after the text block");
+		expect(["image/png", "image/jpeg"]).toContain(second.mimeType);
 	});
 
 	test("rewrites resumed tool-result WebP blocks at the STB provider boundary", async () => {

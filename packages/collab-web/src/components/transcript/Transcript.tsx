@@ -1,4 +1,4 @@
-import type { AssistantMessage, ImageContent, SessionEntry, TextContent, ToolResultMessage } from "@oh-my-pi/pi-wire";
+import type { AssistantMessage, MessageContentBlock, SessionEntry, ToolResultMessage } from "@oh-my-pi/pi-wire";
 import type { ReactNode } from "react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { portableCompactionSymbols } from "../../../../coding-agent/src/session/compaction/portable-symbols";
@@ -6,6 +6,7 @@ import { compactionEntryLabel } from "../../../../coding-agent/src/session/compa
 import type { ActiveTool, ConnectionPhase } from "../../lib/client";
 import { fmtTokens } from "../../lib/format";
 import type { ToolRenderHost } from "../../tool-render";
+import { MediaAttachment } from "../MediaAttachment";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCard } from "./ToolCard";
@@ -66,8 +67,8 @@ function Row({
 	);
 }
 
-/** Markdown + image thumbnails for user / custom message content. */
-function MsgContent({ content }: { content: string | readonly (TextContent | ImageContent)[] }): ReactNode {
+/** Markdown, image thumbnails and playback controls for message attachments. */
+function MsgContent({ content }: { content: string | readonly MessageContentBlock[] }): ReactNode {
 	if (typeof content === "string") return <Markdown text={content} />;
 	return (
 		<>
@@ -84,6 +85,9 @@ function MsgContent({ content }: { content: string | readonly (TextContent | Ima
 								alt="attachment"
 							/>
 						);
+					case "audio":
+					case "video":
+						return <MediaAttachment key={i} block={block} />;
 					default:
 						return null;
 				}

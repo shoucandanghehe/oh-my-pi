@@ -176,7 +176,7 @@ function userContent(content: string | readonly UserContentBlock[], supportsImag
 	}
 	const parts: InteractionContent[] = [];
 	let omittedImages = false;
-	for (const item of flattenFallbackMediaBlocks(content)) {
+	for (const item of flattenFallbackMediaBlocks(content, type => `Google Interactions cannot encode ${type} input`)) {
 		if (item.type === "text") {
 			const text = item.text.toWellFormed();
 			if (text.trim()) parts.push({ type: "text", text });
@@ -191,7 +191,10 @@ function userContent(content: string | readonly UserContentBlock[], supportsImag
 }
 
 function toolResultValue(content: readonly UserContentBlock[], supportsImages: boolean): string | InteractionContent[] {
-	const flattened = flattenFallbackMediaBlocks(content);
+	const flattened = flattenFallbackMediaBlocks(
+		content,
+		type => `Google Interactions cannot encode ${type} tool results`,
+	);
 	const text = flattened
 		.filter((item): item is TextContent => item.type === "text")
 		.map(item => item.text)
@@ -228,7 +231,7 @@ export function convertInteractionSteps(model: Model<"google-interactions">, con
 				type: "function_result",
 				call_id: msg.toolCallId,
 				name: msg.toolName,
-				result: toolResultValue(msg.content, supportsImages),
+				result: toolResultValue(msg.content, (model.toolResultInput ?? model.input).includes("image")),
 				is_error: msg.isError,
 			});
 			continue;
