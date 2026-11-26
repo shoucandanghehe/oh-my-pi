@@ -81,7 +81,12 @@ const ids = (sequences: string, action: string) =>
 describe("TerminalImages: kitty", () => {
 	it("transmits once by id and draws rows of per-row placements", () => {
 		const { images } = rig();
-		const block = paint(images, image("a"), { maxColumns: 4, maxRows: 2, fallback: "[a]" });
+		const source = image("a");
+		const request = { maxColumns: 4, maxRows: 2, fallback: "[a]" };
+		const measured = images.measure(source, request);
+		expect(measured).toEqual({ rows: [RESERVED_ROW, RESERVED_ROW], columns: 2, state: "pending" });
+		expect(take(images, "main", measured.rows)).toBe("");
+		const block = paint(images, source, request);
 		const first = frame(images, [block]);
 		const [id] = ids(first.sequences, "t");
 		expect(first.sequences).toBe(kittyTransmit(PNG_1PX, id!));
@@ -337,6 +342,32 @@ describe("TerminalImages: fallback and SIXEL", () => {
 		expect(block.block()).toEqual({ rows: ["[Image:…"], columns: 8, state: "fallback" });
 		caps.set(capabilities());
 		expect(block.block().state).toBe("image");
+	});
+
+	it("reserves rows while encoding, then draws the SIXEL at the fitted pixel size", async () => {
+		const requests: [number, number, number][] = [];
+		const { images } = rig(
+			{ images: "sixel", cell: { w: 10, h: 20 } },
+			{
+				encodeSixel: async (_bytes, w, h, bg) => {
+					requests.push([w, h, bg]);
+					return "\x1bPq#0~\x1b\\";
+				},
+			},
+		);
+		const source = { ...image("s"), widthPx: 900, heightPx: 220 };
+		const request = { maxColumns: 90, maxRows: 11, fallback: "[s]" };
+		const measured = images.measure(source, request);
+		expect(measured).toEqual({ state: "pending", columns: 90, rows: Array.from({ length: 11 }, () => RESERVED_ROW) });
+		expect(requests).toEqual([]);
+		const block = paint(images, source, request);
+		expect(block.block()).toEqual(measured);
+		await images.whenEncoded();
+		const drawn = block.block();
+		expect(drawn.state).toBe("image");
+		expect(drawn.rows.at(-1)).toBe("\x1b7\x1b[10A\x1bPq#0~\x1b\\\x1b8");
+		expect(requests).toEqual([[900, 220, 0]]);
+		expect(take(images, "main", drawn.rows)).toBe("");
 	});
 
 	it("fits a SIXEL image taller than the screen within the screen's rows, at its natural size once it fits", async () => {
