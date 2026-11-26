@@ -66,6 +66,7 @@ function Block(props: {
 						hour12: model.deps.hour12,
 						actions: actions !== undefined,
 						onAction: act => actions?.prompt(act, block),
+						allowAction: actions?.allowAction,
 					}}
 				/>
 			);
@@ -78,22 +79,28 @@ function Block(props: {
 					obfuscator={model.deps.obfuscator}
 				/>
 			);
-		case "assistant":
+		case "assistant": {
+			const message = block.actionMessage ?? block.message;
+			const allowAction = actions?.allowAction;
 			return (
 				<SideAssistantBlock
 					display={display}
 					model={{
 						message: block.message,
 						obfuscator: model.deps.obfuscator,
+						actionMessage: block.actionMessage,
+						linkTargets: model.linkTargets,
 						finalized: true,
 						contentOffset: block.contentOffset,
 						turnUsage: block.usage,
 						usageItems: model.deps.settings ? usageItems(model.deps.settings) : undefined,
-						actions: actions !== undefined,
-						onAction: (act, copyText) => actions?.reply(act, block.message, copyText),
+						actions: actions !== undefined && block.actionMessage !== undefined,
+						allowAction: allowAction ? act => allowAction(act, message) : undefined,
+						onAction: (act, copyText) => actions?.reply(act, message, copyText),
 					}}
 				/>
 			);
+		}
 		case "tool":
 			return <SideToolCard call={block.call} display={display} />;
 		case "message":
@@ -165,7 +172,13 @@ function ViewerTranscript(props: {
 	return (
 		<>
 			{props.workspace ? blocks : <TranscriptBlocks>{blocks}</TranscriptBlocks>}
-			<SideReply message={model.streaming} tools={model.tools} display={display} live />
+			<SideReply
+				message={model.streaming}
+				tools={model.tools}
+				display={display}
+				linkTargets={model.linkTargets}
+				live
+			/>
 		</>
 	);
 }
@@ -202,7 +215,12 @@ export function AgentWorkspaceStatus(props: { readonly model: AgentTranscriptVie
 				{() => {
 					model.rev();
 					const status = model.ref()?.status;
-					return status && <badge text={status} tone={STATUS_TONE[status]} />;
+					return (
+						<>
+							{!model.live() && model.model && <text text={model.model} tone="muted" truncate="end" />}
+							{status && <badge text={status} tone={STATUS_TONE[status]} />}
+						</>
+					);
 				}}
 				<EscCloseButton />
 			</row>
