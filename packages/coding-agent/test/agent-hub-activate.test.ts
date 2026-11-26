@@ -185,6 +185,34 @@ describe("Agent hub Enter activation", () => {
 		},
 	);
 
+	it("p opens the independent pane while Enter still selects the Main focus view", async () => {
+		for (const [key, expected] of [
+			["p", "pane"],
+			["enter", "focus"],
+		] as const) {
+			const calls: string[] = [];
+			const agents = new AgentRegistry();
+			agents.register(subAgent(AGENT_ID));
+			const done = Promise.withResolvers<void>();
+			const hub = mount(agents, {
+				focusAgent: async id => {
+					calls.push(`focus:${id}`);
+				},
+				openAgentPane: async id => {
+					calls.push(`pane:${id}`);
+				},
+				onDone: () => done.resolve(),
+			});
+			try {
+				hub.press(key);
+				await done.promise;
+				expect(calls).toEqual([`${expected}:${AGENT_ID}`]);
+			} finally {
+				hub.dispose();
+			}
+		}
+	});
+
 	it("a focus failure keeps the hub open and shows the error as a notice", async () => {
 		const message = 'Agent "X" is aborted and cannot be revived';
 		const agents = new AgentRegistry();
