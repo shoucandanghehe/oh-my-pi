@@ -799,8 +799,8 @@ export interface SummaryOptions {
 	cacheAffinitySessionId?: string;
 	/** Mutable provider state used to keep Codex compaction on the live session identity. */
 	providerSessionState?: Map<string, ProviderSessionState>;
-	/** Whether Codex remote compaction should prefer the provider WebSocket transport. */
-	preferWebsockets?: boolean;
+	/** Codex remote compaction WebSocket preference, including WS-only mode. */
+	preferWebsockets?: SimpleStreamOptions["preferWebsockets"];
 	/**
 	 * The `text.verbosity` the session's normal turns send. V2 remote compaction
 	 * re-issues the normal turn's body, and the backend keys its prompt cache on
@@ -1120,7 +1120,10 @@ function completeSummaryPrompt(
 			cacheAffinitySessionId: options?.cacheAffinitySessionId,
 			providerSessionState: options?.providerSessionState,
 			cursorRole: "fork",
-			...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
+			preferWebsockets:
+				options?.isolateCompactionTransport && options.preferWebsockets !== "only"
+					? false
+					: options?.preferWebsockets,
 			codexCompaction: localCodexCompaction(options),
 		},
 		{
@@ -1419,7 +1422,10 @@ async function generateShortSummary(
 					cacheAffinitySessionId: options?.cacheAffinitySessionId,
 					providerSessionState: options?.providerSessionState,
 					cursorRole: "fork",
-					...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
+					preferWebsockets:
+						options?.isolateCompactionTransport && options.preferWebsockets !== "only"
+							? false
+							: options?.preferWebsockets,
 					codexCompaction: localCodexCompaction(options),
 				},
 				{
@@ -2420,6 +2426,7 @@ export async function compact(
 						cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
+						isolateCompactionTransport: summaryOptions.isolateCompactionTransport,
 						rewriteOutputs,
 					}),
 				{ signal },

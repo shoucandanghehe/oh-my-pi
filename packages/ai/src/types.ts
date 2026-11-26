@@ -622,8 +622,8 @@ export interface CodexCompactionMetadata {
 }
 
 /** Dispatch context combining canonical metadata with its local operation identity. */
-export interface CodexCompactionRequestContext extends CodexCompactionMetadata {
-	operationId: string;
+export interface CodexCompactionRequestContext extends CodexCompactionContext {
+	implementation: CodexCompactionMetadata["implementation"];
 }
 
 /** On-demand compaction request (`compact-2026-09-04` beta). */
@@ -1209,8 +1209,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	kimiApiFormat?: "openai" | "anthropic";
 	/** API format for Synthetic provider: "openai" or "anthropic" (default: "openai") */
 	syntheticApiFormat?: "openai" | "anthropic";
-	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
-	preferWebsockets?: boolean;
+	/** Standard Responses is opt-in and catalog-gated; false vetoes true. Codex additionally supports "only" without SSE fallback. */
+	preferWebsockets?: OpenAIWebSocketPreference;
 	/**
 	 * Send the request through the provider's WebSocket delta tunnel, which uploads only what changed
 	 * since the session's previous request. Applies to providers whose catalog rule sets

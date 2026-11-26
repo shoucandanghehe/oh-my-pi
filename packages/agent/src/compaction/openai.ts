@@ -1148,6 +1148,7 @@ export async function requestOpenAiRemoteCompaction(
 		cacheAffinitySessionId?: string;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		codexCompaction?: CodexCompactionContext;
+		isolateCompactionTransport?: boolean;
 		/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
 		rewriteOutputs?: boolean;
 	},
@@ -1244,6 +1245,7 @@ export async function requestOpenAiRemoteCompaction(
 			createOpenAICodexCompatibilityMetadata({
 				sessionId: opts?.sessionId,
 				cacheAffinitySessionId: opts?.cacheAffinitySessionId,
+				isolateCompactionTransport: opts?.isolateCompactionTransport,
 				providerSessionState: opts?.providerSessionState,
 				requestKind: "compaction",
 				compaction: createOpenAICodexCompactionRequestContext({
