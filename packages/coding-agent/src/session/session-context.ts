@@ -251,6 +251,10 @@ export interface BuildSessionContextOptions {
 	 * mid-turn rebuild keeps the in-flight assistant turn; the loop appends their results.
 	 */
 	inFlightToolCallIds?: ReadonlySet<string>;
+	/** A BTW child can restore its own interrupted text without changing Main replay. */
+	preserveInterruptedMessages?: boolean;
+	/** In a BTW transcript, hide inherited entries without changing the selected branch or compaction. */
+	excludeEntryIds?: ReadonlySet<string>;
 	/** Price and resolve persisted snapcompact frame payloads on demand. */
 	resolveFrameData?: (data: string) => snapcompact.LazyFrameData | undefined;
 	/** Archive frame bytes the LLM context attaches: the active model's {@link snapcompact.frameDataBytesBudget}
@@ -287,7 +291,7 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
 export interface TranscriptSessionContextOptions extends Pick<
 	BuildSessionContextOptions,
-	"collapseCompactedHistory" | "includeLiveTranscript"
+	"collapseCompactedHistory" | "includeLiveTranscript" | "excludeEntryIds"
 > {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
@@ -670,6 +674,7 @@ export function buildBranchContext(
 	const sleep = options?.transcript ? undefined : latestSleepModeEntry(path);
 
 	const appendMessage = (entry: SessionEntry) => {
+		if (options?.excludeEntryIds?.has(entry.id)) return;
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
@@ -1080,7 +1085,7 @@ export function buildBranchContext(
 	// Keep the interrupted-thinking continuity pair: convertToLlm strips the
 	// unsafe trailing thinking from that assistant and sends the hidden
 	// continuity note instead.
-	if (!options?.transcript) {
+	if (!options?.transcript && !options?.preserveInterruptedMessages) {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
 			if (message?.role !== "assistant") continue;
