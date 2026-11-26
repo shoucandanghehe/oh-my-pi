@@ -1,7 +1,7 @@
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { Settings } from "../config/settings";
 import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
-import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
+import type { InteractiveModeContext, ModePromptInput } from "../modes/types";
 import type { ShowStatusOptions } from "../modes/view-model/chrome/status-notice";
 import type { ConversationPosition } from "../modes/utils/conversation-position";
 import type { MCPManager } from "../mcp/manager";
@@ -113,13 +113,13 @@ export interface SlashCommandRuntime {
  */
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
-	/** Post-extension-hook attachments belonging to the submitted slash draft. */
-	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+	/** Post-extension-hook content and attachments belonging to the submitted slash draft. */
+	input?: ModePromptInput;
 	/** An autocomplete action: no submitted draft, text or attachments to clear or restore. */
 	inline?: true;
-	/** The editor snapshot was cleared before asynchronous input hooks ran. */
+	/** The submitted draft is no longer the live editor draft. */
 	draftDetached?: boolean;
-	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
+	/** Conversation bound at submission by the follow-up key or an explicit queue command. */
 	followUp?: ConversationPosition;
 }
 

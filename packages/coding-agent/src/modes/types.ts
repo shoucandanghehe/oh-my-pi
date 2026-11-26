@@ -93,6 +93,7 @@ import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
 import type { EventController } from "./controllers/event-controller";
+import type { CompactionQueuedMessage, YieldCompaction } from "../session/session-command-queue";
 import type { TerminalActivityController } from "./controllers/terminal-activity-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { ConversationPosition } from "./utils/conversation-position";
@@ -102,27 +103,7 @@ import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import type { ContextUsage } from "./view-model/status-line/types";
 
-export type CompactionQueuedMessage = {
-	text: string;
-	richText?: readonly RichTextPart[];
-	mode: "steer" | "followUp";
-	images?: ImageContent[];
-};
-
-/**
- * `/compact` sent with the follow-up key during a run: it runs once the run settles, while the
- * session's branch still continues from the position it was queued at. A switch or tree
- * navigation hands it back to the editor instead.
- */
-export type YieldCompaction = ConversationPosition & {
-	/** The submitted command, restored to the editor when the request is dequeued. */
-	text: string;
-	richText?: readonly RichTextPart[];
-	images?: ImageContent[];
-	imageLinks?: (string | undefined)[];
-	instructions?: string;
-	mode?: CompactMode;
-};
+export type { CompactionQueuedMessage, YieldCompaction } from "../session/session-command-queue";
 
 export type SubmittedUserInput = {
 	text: string;
@@ -132,6 +113,7 @@ export type SubmittedUserInput = {
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
 	audios?: AudioContent[];
+	audioLinks?: (string | undefined)[];
 	customType?: string;
 	/** The `.`/`c` continue shortcut: dispatch through `session.resume()` instead of
 	 *  prompting with `text`, so no visible user turn is added. */
@@ -149,6 +131,9 @@ export type SubmittedUserInput = {
 	cancelled: boolean;
 	started: boolean;
 };
+
+/** The submitted rich document and its two independent attachment slot tables. */
+export type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "audios" | "audioLinks">;
 
 /** A dialog that hands typing to the composer: registered by the ExtensionUiController approval, form and ask presenters, read by InputController's image and HTML paste routing. */
 export interface ComposerOwner {
@@ -872,7 +857,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: Omit<ModePromptInput, "images"> & { preserveDraft?: boolean },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -914,6 +899,7 @@ export interface InteractiveModeContext {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			audios?: AudioContent[];
+			audioLinks?: (string | undefined)[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
@@ -1141,7 +1127,8 @@ export interface InteractiveModeContext {
 	 */
 	handleQueueCommand(
 		message: string,
-		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		detached?: ModePromptInput & { text: string },
+		origin?: ConversationPosition,
 	): Promise<void>;
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
@@ -1209,22 +1196,10 @@ export interface InteractiveModeContext {
 	toggleToolOutputExpansion(): void;
 	setToolsExpanded(expanded: boolean): void;
 	toggleThinkingBlockVisibility(): void;
-	handlePlanModeCommand(
-		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
-	): Promise<boolean>;
-	handleVibeModeCommand(
-		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
-	): Promise<boolean>;
-	handleGoalModeCommand(
-		rest?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
-	): Promise<boolean>;
-	handleGuidedGoalCommand(
-		rest?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
-	): Promise<boolean>;
+	handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean>;
+	handleVibeModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean>;
+	handleGoalModeCommand(rest?: string, input?: ModePromptInput): Promise<boolean>;
+	handleGuidedGoalCommand(rest?: string, input?: ModePromptInput): Promise<boolean>;
 	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
 	isGuidedGoalInterviewActive(): boolean;
 	handleLoopCommand(args?: string): Promise<string | undefined>;

@@ -154,11 +154,8 @@ describe("EventController run status at turn end", () => {
 });
 
 describe("EventController settle with a queued compaction", () => {
-	it.each([
-		["runs it when the run yields", assistant("stop"), true],
-		["hands it back when the user stopped the run", assistant("aborted", USER_INTERRUPT_LABEL), false],
-	])("%s", async (_name, last, runs) => {
-		const ctx = createInteractiveModeContext();
+	function queuedCompactionContext(focused = false) {
+		const ctx = createInteractiveModeContext(focused ? { viewSession: {} } : undefined);
 		const runYieldCompaction = vi.fn();
 		const restoreCompactionQueueToEditor = vi.fn();
 		Object.assign(ctx, {
@@ -166,11 +163,28 @@ describe("EventController settle with a queued compaction", () => {
 			runYieldCompaction,
 			restoreCompactionQueueToEditor,
 		});
+		return { ctx, runYieldCompaction, restoreCompactionQueueToEditor };
+	}
+
+	it.each([
+		["runs it when the run yields", assistant("stop"), true],
+		["hands it back when the user stopped the run", assistant("aborted", USER_INTERRUPT_LABEL), false],
+	])("%s", async (_name, last, runs) => {
+		const { ctx, runYieldCompaction, restoreCompactionQueueToEditor } = queuedCompactionContext();
 		const controller = new EventController(ctx);
 		await controller.handleEvent(AGENT_START);
 		await controller.handleEvent(agentEnd([last]));
 		expect(runYieldCompaction).toHaveBeenCalledTimes(runs ? 1 : 0);
 		expect(restoreCompactionQueueToEditor).toHaveBeenCalledTimes(runs ? 0 : 1);
+	});
+
+	it("does not return Main's queued compaction when the focused worker is interrupted", async () => {
+		const { ctx, runYieldCompaction, restoreCompactionQueueToEditor } = queuedCompactionContext(true);
+		const controller = new EventController(ctx);
+		await controller.handleEvent(agentEnd([assistant("aborted", USER_INTERRUPT_LABEL)]));
+
+		expect(runYieldCompaction).not.toHaveBeenCalled();
+		expect(restoreCompactionQueueToEditor).not.toHaveBeenCalled();
 	});
 });
 

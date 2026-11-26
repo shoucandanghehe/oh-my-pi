@@ -3310,7 +3310,7 @@ export class EventController {
 			if (this.ctx.session.isRunActive) {
 				// A focused worker's run ended while main's run goes on: tear down
 				// what the viewed worker owns while preserving main's OSC 9;4/7501 `working` status.
-				await this.#finishAgentEnd(event, { focusedWorkerEnd: true });
+				await this.#finishAgentEnd(event, { main: false, focusedWorkerEnd: true });
 				return;
 			}
 			// Main is idle: the worker's run was the program's work, and its end settles the status.
@@ -3319,7 +3319,7 @@ export class EventController {
 			setRunStatus(this.#settledRunStatus(event, this.#retryPending));
 		}
 		if (stoppedWaiting) {
-			await this.#finishAgentEnd(event, { interrupted: true });
+			await this.#finishAgentEnd(event, { main: viewIsMain, interrupted: true });
 			const running = this.ctx.session.getAsyncJobSnapshot()?.running.length ?? 0;
 			if (running > 0) {
 				this.ctx.showStatus(
@@ -3327,7 +3327,7 @@ export class EventController {
 				);
 			}
 		} else {
-			await this.#finishAgentEnd(event);
+			await this.#finishAgentEnd(event, { main: viewIsMain });
 		}
 		reportProgramResume();
 		// This run may be extension-started while the main input loop remains
@@ -3455,7 +3455,7 @@ export class EventController {
 
 	async #finishAgentEnd(
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
-		options?: { interrupted?: boolean; focusedWorkerEnd?: boolean },
+		options: { main: boolean; interrupted?: boolean; focusedWorkerEnd?: boolean },
 	): Promise<void> {
 		this.#waitPhase = undefined;
 		this.#syncTerminalProgress();
@@ -3464,7 +3464,7 @@ export class EventController {
 		this.#streamingReveal.stop();
 		this.#toolArgsReveal.flushAll();
 		this.ctx.clearWorking("turn");
-		if (!options?.focusedWorkerEnd) await this.ctx.flushPendingModelSwitch();
+		if (!options.focusedWorkerEnd) await this.ctx.flushPendingModelSwitch();
 		this.#sealAbandonedForegroundTools();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
@@ -3476,23 +3476,23 @@ export class EventController {
 		// final history — seal it instead of letting its spinner tick while idle.
 		this.#resolveDisplaceablePoll();
 		this.#resolveDisplaceableTodo();
-		if (!options?.focusedWorkerEnd) this.ctx.flushPendingCommandOutput();
+		if (!options.focusedWorkerEnd) this.ctx.flushPendingCommandOutput();
 		this.#lastAssistantComponent = undefined;
 		// When the interrupted/failed turn died on a tool call, this replaces the
 		// torn-down "Working…" row with the "F5 to Retry" affordance.
 		this.ctx.syncRetryHintRow();
-		if (options?.focusedWorkerEnd) return;
+		if (options.focusedWorkerEnd) return;
 		// The run yielded: a `/compact` queued behind it runs now. A run the user stopped (Esc, including
 		// the loop-mode pause) did not yield: the request goes back to the editor like other queued input.
-		if (this.ctx.yieldCompaction) {
+		if (options.main && this.ctx.yieldCompaction) {
 			const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
-			const userStopped = options?.interrupted || (last?.stopReason === "aborted" && isUserInterruptAbort(last));
+			const userStopped = options.interrupted || (last?.stopReason === "aborted" && isUserInterruptAbort(last));
 			if (userStopped)
 				this.ctx.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
 			else this.ctx.runYieldCompaction();
 		}
 		// The user stopped the run themselves: no prediction or toast for it.
-		if (options?.interrupted) return;
+		if (options.interrupted) return;
 		if (this.#settledRunStatus(event, this.#retryPending).state === "done") this.composerPrediction.request();
 		this.sendErrorNotification(event);
 		this.sendCompletionNotification(event);
@@ -3620,7 +3620,8 @@ export class EventController {
 	}
 
 	async #handleAutoCompactionEnd(event: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>): Promise<void> {
-		if (this.ctx.viewSession !== this.ctx.session) {
+		const main = this.ctx.viewSession === this.ctx.session;
+		if (!main) {
 			this.#viewCompacting = false;
 			this.#syncTerminalProgress();
 		}
