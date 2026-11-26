@@ -16,6 +16,7 @@
  */
 
 import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { validateContextMedia } from "@oh-my-pi/pi-ai/media-input";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
@@ -29,6 +30,7 @@ import {
 	applySessionHeader,
 	resolveOpenCodeGoCacheAffinity,
 } from "@oh-my-pi/pi-ai/providers/inference-headers";
+import type { ResponseInputContent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import {
 	convertResponsesInputAudio,
 	convertResponsesInputVideoReference,
@@ -40,6 +42,7 @@ import {
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -692,8 +695,17 @@ export function buildOpenAiNativeHistory(
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 	supportsImageDetailOriginal = false,
 ): Array<Record<string, unknown>> {
-	const supportsAudio = model.input.includes("audio");
-	const supportsVideoRead = modelSupportsVideoRead(model);
+	const compactionApi = model.remoteCompaction?.api ?? model.api;
+	const compactionWireModel = model.remoteCompaction?.model ?? model.requestModelId ?? model.id;
+	// Check the compaction route without changing the API that produced the saved reasoning.
+	const compactionModel = validateContextMedia(
+		{ ...model, api: compactionApi },
+		{ messages },
+		undefined,
+		compactionWireModel,
+	);
+	const supportsAudio = compactionModel.input.includes("audio");
+	const supportsVideoRead = modelSupportsVideoRead(compactionModel);
 	const input: Array<Record<string, unknown>> = previousReplacementHistory
 		? adaptComputerHistoryForCompaction(
 				[...degradeUnresolvedBlobHistoryItems(previousReplacementHistory)],
@@ -711,7 +723,14 @@ export function buildOpenAiNativeHistory(
 	const videoReadCallIds = new Set<string>();
 	const demotedComputerCallIds = new Set<string>();
 	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds, videoMetadataCallIds, videoReadCallIds);
+	// Native function outputs can't contain audio or video references. Keep them
+	// together after all the outputs in their batch, just like a live turn.
+	const pendingToolMedia: ResponseInputContent[] = [];
+	const flushToolMedia = (): void => {
+		if (pendingToolMedia.length) input.push({ type: "message", role: "user", content: pendingToolMedia.splice(0) });
+	};
 	for (const message of transformedMessages) {
+		if (message.role !== "toolResult") flushToolMedia();
 		if (message.role === "user" || message.role === "developer") {
 			const providerPayload = (message as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const rawHistoryItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider);
@@ -741,7 +760,7 @@ export function buildOpenAiNativeHistory(
 				continue;
 			}
 
-			const contentBlocks: Array<Record<string, unknown>> = [];
+			const contentBlocks: ResponseInputContent[] = [];
 			if (typeof message.content === "string") {
 				if (message.content.trim().length > 0) {
 					contentBlocks.push({ type: "input_text", text: message.content.toWellFormed() });
@@ -770,23 +789,33 @@ export function buildOpenAiNativeHistory(
 						});
 						continue;
 					}
-					if (block.type === "audio" && supportsAudio) {
-						contentBlocks.push(convertResponsesInputAudio(block) as unknown as Record<string, unknown>);
+					if (block.type === "audio") {
+						contentBlocks.push(
+							supportsAudio
+								? convertResponsesInputAudio(block)
+								: { type: "input_text", text: NON_AUDIO_PLACEHOLDER },
+						);
 						continue;
 					}
-					if (block.type === "video") {
+					if (block.type === "video" && "videoId" in block) {
 						if (supportsVideoRead) {
-							contentBlocks.push(
-								convertResponsesInputVideoReference(block) as unknown as Record<string, unknown>,
-							);
-						} else if (block.preview && !isUnresolvedBlobRef(block.preview.data)) {
+							contentBlocks.push(convertResponsesInputVideoReference(block));
+						} else if (
+							compactionModel.input.includes("image") &&
+							block.preview &&
+							(block.preview.url || !isUnresolvedBlobRef(block.preview.data))
+						) {
 							contentBlocks.push({
 								type: "input_image",
 								detail: "auto",
 								image_url: block.preview.url ?? `data:${block.preview.mimeType};base64,${block.preview.data}`,
 							});
+						} else {
+							contentBlocks.push({ type: "input_text", text: NON_VIDEO_PLACEHOLDER });
 						}
+						continue;
 					}
+					throw new Error(`OpenAI remote compaction cannot encode ${block.type} input`);
 				}
 			}
 			if (contentBlocks.length > 0) {
@@ -992,7 +1021,17 @@ export function buildOpenAiNativeHistory(
 
 		if (message.role === "toolResult") {
 			const normalized = normalizeResponsesToolCallId(message.toolCallId);
-			const { output, outputText } = encodeResponsesToolResultOutput(message, model, supportsImageDetailOriginal);
+			const hoistMedia =
+				knownCallIds.has(normalized.callId) &&
+				!computerCallIds.has(normalized.callId) &&
+				!videoMetadataCallIds.has(normalized.callId) &&
+				!videoReadCallIds.has(normalized.callId);
+			const { output, outputText } = encodeResponsesToolResultOutput(
+				message,
+				compactionModel,
+				supportsImageDetailOriginal,
+				hoistMedia ? pendingToolMedia : undefined,
+			);
 			if (demotedComputerCallIds.has(normalized.callId)) {
 				const resultItem =
 					message.providerMetadata?.type === "computer"
@@ -1077,6 +1116,7 @@ export function buildOpenAiNativeHistory(
 
 		msgIndex++;
 	}
+	flushToolMedia();
 
 	for (let index = 0; index < input.length; index++) {
 		input[index] = stripOpenAIResponsesInternalMetadataForReplay(input[index]!);

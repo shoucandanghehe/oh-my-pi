@@ -1,8 +1,25 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { findSupportedMediaForm } from "@oh-my-pi/pi-catalog/media-capabilities";
+import type { ResolvedModelRoute } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls";
+
+/**
+ * File arguments and mentions can attach these formats verbatim. Without a selected
+ * route, preserve the original bytes. Responses audio needs duration/size validation
+ * and video_read uses a kept source and preview instead of a video byte payload.
+ */
+export function inlineFileMediaMimeType(ext: string, route?: ResolvedModelRoute): string | undefined {
+	const mimeType =
+		ext === ".wav" ? "audio/wav" : ext === ".mp3" ? "audio/mpeg" : ext === ".mp4" ? "video/mp4" : undefined;
+	if (!route || !mimeType) return mimeType;
+	const modality = ext === ".mp4" ? "video" : "audio";
+	if (!route.input.includes(modality)) return undefined;
+	const form = findSupportedMediaForm(route.userMediaForms, modality, mimeType);
+	return form && form.wireShape !== "audio_url" ? mimeType : undefined;
+}
 
 /** Minimal session contract needed to keep and locate session-owned media files under `local://`. */
 export interface MediaFileSession {

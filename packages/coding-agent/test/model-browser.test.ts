@@ -421,7 +421,7 @@ describe("ModelBrowser native model metadata", () => {
 		});
 		const detail = detailLine([flagged]);
 		expect(detail).toContain("swe-2 · new · beta · recommended · 128k ctx · 1k out · free per M");
-		expect(detail).toMatch(/free per M · Fast {2,}agentic coder$/);
+		expect(detail).toMatch(/Fast {2,}agentic coder$/);
 		expect(detailLine([makeModel("openai/gpt-5")])).toContain("gpt-5 · 128k ctx · 1k out · free per M");
 	});
 
@@ -456,6 +456,15 @@ describe("ModelBrowser native model metadata", () => {
 		const [covered, paid] = browser.pickerItems(buildBrowserItems([pass, metered])).items;
 		expect(covered?.facts?.price).toEqual([{ s: "strike", t: "$1.25·10" }]);
 		expect(paid?.facts?.price).toBe("$1.25·10");
+	});
+
+	test("shows effective media separately for user messages and tool results", () => {
+		const model: Model = {
+			...makeModel("fixture/media-model"),
+			input: ["text", "image", "audio", "video"],
+			toolResultInput: ["text", "image"],
+		};
+		expect(detailLine([model])).toContain("user: text/image/audio/video · tools: text/image");
 	});
 
 	test("labels declared pricing states instead of calling the zero rate card free", () => {

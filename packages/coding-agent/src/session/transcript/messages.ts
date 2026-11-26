@@ -3,8 +3,10 @@ import type {
 	AssistantMessage,
 	AudioContent,
 	ImageContent,
+	MediaContent,
 	MessageAttribution,
 	TextContent,
+	VideoContent,
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -107,7 +109,7 @@ export const LIVE_CALL_ENTRY_TYPE = "live-call";
 export const LIVE_ENDED_MESSAGE_TYPE = "live-ended";
 
 /** Content shape accepted for extension-injected messages. */
-export type CustomMessageContent = string | (TextContent | ImageContent)[];
+export type CustomMessageContent = string | (TextContent | MediaContent)[];
 
 /** Custom-message fields an extension may set; `role` and `timestamp` are the session's. */
 type CustomMessagePayloadField =
@@ -387,7 +389,8 @@ export interface FileMentionMessage {
 		byteSize?: number;
 		/** Why the file contents were omitted from auto-read. */
 		skippedReason?: "tooLarge" | "binary";
-		image?: ImageContent;
+		/** Legacy file mentions store all inline media in this slot. */
+		image?: ImageContent | AudioContent | VideoContent;
 		audio?: AudioContent;
 		video?: VideoReferenceContent;
 	}>;

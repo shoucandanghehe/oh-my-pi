@@ -57,6 +57,7 @@ import { transformMessages } from "./transform-messages";
 import {
 	flattenFallbackMediaBlocks,
 	type InlineVideo,
+	joinTextWithImagePlaceholder,
 	NON_VISION_IMAGE_PLACEHOLDER,
 	sendsAudioInputOnWire,
 	sendsVideoInputOnWire,
@@ -235,6 +236,10 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 	const emittedToolCallNames = new Map<string, string>();
 	const callOrder = new FunctionCallOrder();
 	const inlineMedia = { audio: sendsAudioInputOnWire(model), video: sendsVideoInputOnWire(model) };
+	const toolMedia = {
+		audio: sendsAudioInputOnWire(model, model.toolResultInput),
+		video: sendsVideoInputOnWire(model, model.toolResultInput),
+	};
 
 	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
 
@@ -277,9 +282,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 						omittedImages = true;
 					}
 				}
-				if (omittedImages) {
-					parts.push({ text: NON_VISION_IMAGE_PLACEHOLDER });
-				}
+				if (omittedImages) parts.push({ text: NON_VISION_IMAGE_PLACEHOLDER });
 				if (parts.length === 0) continue;
 				contents.push({
 					role: "user",
@@ -357,8 +360,8 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				parts,
 			});
 		} else if (msg.role === "toolResult") {
-			const supportsImages = model.input.includes("image");
-			const content = flattenFallbackMediaBlocks(msg.content, inlineMedia);
+			const supportsImages = (model.toolResultInput ?? model.input).includes("image");
+			const content = flattenFallbackMediaBlocks(msg.content, toolMedia);
 			const textContent = content.filter((c): c is TextContent => c.type === "text");
 			const textResult = textContent.map(c => c.text).join("\n");
 			const imageContent = supportsImages ? content.filter((c): c is ImageContent => c.type === "image") : [];
@@ -371,10 +374,8 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 			// Gemini 3+ models support multimodal function responses with images nested inside
 			// functionResponse.parts. Gemini < 3 still needs a separate user image turn.
 			const modelSupportsMultimodalFunctionResponse = model.compat.multimodalFunctionResponse;
-
-			// Use "output" key for success, "error" key for errors as per SDK documentation
 			const responseValue = omittedImages
-				? [hasText ? textResult.toWellFormed() : "", NON_VISION_IMAGE_PLACEHOLDER].filter(Boolean).join("\n")
+				? joinTextWithImagePlaceholder(textResult.toWellFormed(), true)
 				: hasText
 					? textResult.toWellFormed()
 					: hasImages
@@ -409,7 +410,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				});
 			}
 
-			// For Gemini < 3, buffer images for a separate user message after the functionResponse turn
+			// For Gemini < 3, buffer media for a separate user message after the functionResponse turn.
 			if (hasImages && !modelSupportsMultimodalFunctionResponse) {
 				pendingToolImages.push({
 					ordinal: callOrder.ordinal(msg.toolCallId),
@@ -1202,7 +1203,7 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 	}
 
 	return {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		contents,
 		config,
 	};

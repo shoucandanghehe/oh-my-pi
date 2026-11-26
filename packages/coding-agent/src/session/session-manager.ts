@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import type {
 	ImageContent,
+	MediaContent,
 	Message,
 	MessageAttribution,
 	ServiceTierByFamily,
@@ -5115,7 +5116,7 @@ export class SessionManager {
 	 */
 	appendCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
-		content: string | (TextContent | ImageContent)[] | undefined,
+		content: string | (TextContent | MediaContent)[] | undefined,
 		display: boolean | undefined,
 		details?: T,
 		attribution: MessageAttribution | undefined = "agent",

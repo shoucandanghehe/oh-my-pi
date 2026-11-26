@@ -1,8 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { ImageContent, Message, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { bodyFetch, chatSse } from "./helpers/tai12";
 import { assistantMessage, completionsModel, genericCompat, gpt4oMini, toolResult } from "./helpers/tai8";
 
 const vision: Model<"openai-completions"> = { ...gpt4oMini, input: ["text", "image"] };
@@ -67,6 +69,33 @@ describe("openai-completions convertMessages", () => {
 		);
 		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "tool", "tool", "user"]);
 		expect(imageParts(messages.at(-1)?.content)).toEqual([dataUri, dataUri]);
+	});
+
+	it("keeps independent user and tool image support through request preflight", async () => {
+		const { fetch, bodies } = bodyFetch(() => chatSse());
+		const messages = [
+			userWithImage("Take a screenshot"),
+			callTurn({}),
+			toolResult("tool-1", "", { content: [png()] }),
+		];
+		const textOnly = completionsModel({ id: "text", provider: "test", baseUrl: "https://example.test" });
+		await streamSimple({ ...vision, toolResultInput: ["text"] }, { messages }, { apiKey: "test", fetch }).result();
+		await streamSimple(
+			{ ...textOnly, toolResultInput: ["text", "image"] },
+			{ messages },
+			{ apiKey: "test", fetch },
+		).result();
+		expect(bodies[0]?.messages).toMatchObject([
+			{ role: "user", content: [{ type: "text" }, dataUri] },
+			{ role: "assistant" },
+			{ role: "tool", content: expect.stringContaining(NON_VISION_IMAGE_PLACEHOLDER) },
+		]);
+		expect(bodies[1]?.messages).toMatchObject([
+			{ role: "user", content: [{ type: "text" }, { text: NON_VISION_IMAGE_PLACEHOLDER }] },
+			{ role: "assistant" },
+			{ role: "tool", content: "" },
+			{ role: "user", content: [{ type: "text" }, dataUri] },
+		]);
 	});
 
 	it("serializes assistant tool-call turns with string content for strict OpenAI-compatible backends", () => {

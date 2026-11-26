@@ -84,6 +84,7 @@ export interface ChatCompletionContentPartInputAudioInputAudio {
 export interface ChatCompletionContentPartVideoUrl {
 	video_url: { url: string };
 	type: "video_url";
+	prompt_cache_breakpoint?: { mode: "explicit" };
 }
 
 export interface ChatCompletionContentPartFile {

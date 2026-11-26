@@ -578,7 +578,7 @@ function mapToolResultBlock(block: UserContentBlock, transform: (text: string) =
 		}
 		return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
 	}
-	if (block.type === "video" && block.preview) {
+	if (block.type === "video" && "videoId" in block && block.preview) {
 		const preview = mapToolResultBlock(block.preview, transform);
 		return preview === block.preview
 			? block
@@ -593,7 +593,10 @@ function isDetailRecord(value: object): value is Record<string, unknown> {
 
 function isBinaryDetail(record: Record<string, unknown>, key: string): boolean {
 	return (
-		(key === "data" && (record.type === "image" || record.type === "audio")) ||
+		(key === "data" &&
+			(record.type === "image" ||
+				record.type === "audio" ||
+				(record.type === "video" && typeof record.mimeType === "string" && typeof record.data === "string"))) ||
 		(key === "blob" && typeof record.mimeType === "string")
 	);
 }
@@ -694,7 +697,7 @@ function mapToolResultMetadata(
 }
 
 /**
- * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
+ * Obfuscate `text` blocks of a content array; media blocks pass through. Returns `content`
  * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
  */
 export function obfuscateTextBlocks<C extends readonly UserContentBlock[]>(
@@ -938,7 +941,7 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
  * notices (background job results, hook and extension messages) carry command
  * text and output just like tool results do.
  * Assistant replay is also scanned for plaintext (including in legacy history).
- * Inline image bytes are never walked.
+ * Inline media bytes are never walked.
  */
 export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
 	if (!obfuscator.obfuscates()) return messages;

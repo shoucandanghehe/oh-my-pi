@@ -1,13 +1,6 @@
 import { $env } from "@oh-my-pi/pi-utils";
-import type {
-	Api,
-	AudioContent,
-	ImageContent,
-	Model,
-	TextContent,
-	UserContentBlock,
-	VideoReferenceContent,
-} from "../types";
+import { ValidationError } from "../error/validation";
+import type { Api, AudioContent, ImageContent, Model, TextContent, UserContentBlock, VideoContent } from "../types";
 import { isUnresolvedBlobRef } from "../utils/blob-ref";
 import { reachesBudgetedHost } from "./anthropic-state";
 import { resolveInlineMediaByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
@@ -16,20 +9,15 @@ export const NON_VISION_IMAGE_PLACEHOLDER = "[image omitted: model does not supp
 export const NON_AUDIO_PLACEHOLDER = "[audio omitted: model does not support audio]";
 export const NON_VIDEO_PLACEHOLDER = "[video omitted: model does not support video]";
 
-/** A video whose bytes this request carries. */
-export type InlineVideo = VideoReferenceContent & { data: string };
+/** Inline bytes, including a request-local copy loaded from a retained video. */
+export type InlineVideo = VideoContent;
 
-/** Which inline media a request carries besides images. */
 export interface InlineMedia {
 	audio?: boolean;
 	video?: boolean;
 }
 
-/**
- * Replace media the request does not carry with fallbacks: a video becomes its
- * contact sheet, or a note without one, and audio becomes a note. Returns the
- * original array if no blocks need replacing.
- */
+/** Only retained recordings and client video handles have a fallback. */
 export function flattenFallbackMediaBlocks(
 	content: ReadonlyArray<UserContentBlock>,
 ): ReadonlyArray<TextContent | ImageContent>;
@@ -42,10 +30,15 @@ export function flattenFallbackMediaBlocks(
 	keep: InlineMedia = {},
 ): ReadonlyArray<UserContentBlock> {
 	const fallback = (block: UserContentBlock): UserContentBlock => {
-		if (block.type === "video" && !(keep.video && block.data)) {
-			return block.preview ?? { type: "text", text: NON_VIDEO_PLACEHOLDER };
+		if (block.type === "video") {
+			if (keep.video && block.data) return block;
+			if ("videoId" in block) return block.preview ?? { type: "text", text: NON_VIDEO_PLACEHOLDER };
+			throw new ValidationError("Model does not support video input");
 		}
 		if (block.type === "audio" && !(keep.audio && !isUnresolvedBlobRef(block.data))) {
+			if (!block.sourcePath && !isUnresolvedBlobRef(block.data)) {
+				throw new ValidationError("Model does not support audio input");
+			}
 			return { type: "text", text: NON_AUDIO_PLACEHOLDER };
 		}
 		return block;
@@ -88,10 +81,11 @@ export function joinTextWithImagePlaceholder(text: string, omittedImages: boolea
  * misconfigured provider descriptors or user model entries (e.g. text-only
  * DashScope Qwen SKUs, DeepSeek models) whose endpoints reject `image_url`.
  */
-export function isOpenAICompletionsVisionSupported(model: Model<"openai-completions" | "openrouter">): boolean {
-	if (!model.input.includes("image")) return false;
-	if (model.compat.stripImageInput) return false;
-	return true;
+export function isOpenAICompletionsVisionSupported(
+	model: Model<"openai-completions" | "openrouter">,
+	input = model.input,
+): boolean {
+	return input.includes("image") && !model.compat.stripImageInput;
 }
 
 /**
@@ -107,10 +101,11 @@ export function isOpenAICompletionsVisionSupported(model: Model<"openai-completi
  * or gate on the wire (for example the `omp models` table) read this
  * predicate; declared capability reads `model.input`.
  */
-export function sendsImageInputOnWire(model: Model<Api>): boolean {
-	if (model.transport === "pi-native") return model.input.includes("image");
-	if (isGuardedCompletionsTransport(model)) return isOpenAICompletionsVisionSupported(model);
-	return model.input.includes("image");
+export function sendsImageInputOnWire(model: Model<Api>, input = model.input): boolean {
+	if (model.transport !== "pi-native" && isGuardedCompletionsTransport(model)) {
+		return isOpenAICompletionsVisionSupported(model, input);
+	}
+	return input.includes("image");
 }
 
 /** True for the transports that encode through the Chat Completions guard. */
@@ -127,8 +122,12 @@ const INLINE_MEDIA_APIS: Partial<Record<Api, true>> = {
 };
 
 /** Whether the transport carrying `model` sends inline audio. */
-export function sendsAudioInputOnWire(model: Model<Api>): boolean {
-	return model.input.includes("audio") && (INLINE_MEDIA_APIS[model.api] ?? takesResponsesAudio(model.api));
+export function sendsAudioInputOnWire(model: Model<Api>, input = model.input): boolean {
+	return (
+		input.includes("audio") &&
+		model.input.includes("audio") &&
+		(INLINE_MEDIA_APIS[model.api] ?? takesResponsesAudio(model.api))
+	);
 }
 
 /** Whether `api` is an OpenAI Responses API, which takes M4A, Ogg and WebM audio besides MP3 and WAV. */
@@ -137,8 +136,8 @@ export function takesResponsesAudio(api: Api): boolean {
 }
 
 /** Whether the transport carrying `model` sends inline video. */
-export function sendsVideoInputOnWire(model: Model<Api>): boolean {
-	return model.input.includes("video") && INLINE_MEDIA_APIS[model.api] === true;
+export function sendsVideoInputOnWire(model: Model<Api>, input = model.input): boolean {
+	return input.includes("video") && model.input.includes("video") && INLINE_MEDIA_APIS[model.api] === true;
 }
 
 /** Inline audio and video one request carries when no rule names a limit; Gemini takes 20 MiB requests. */

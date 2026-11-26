@@ -46,6 +46,7 @@ export * from "./env-api-key";
 export * from "./stream";
 export * from "./tool-effects";
 export * from "./types";
+export type { VideoContent } from "./types";
 export * from "./usage";
 export * from "./usage/claude";
 export * from "./usage/claude-reset";

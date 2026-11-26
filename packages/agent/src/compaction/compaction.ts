@@ -27,6 +27,7 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { validateContextMedia } from "@oh-my-pi/pi-ai/media-input";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import { getOpenAIResponsesLivePrefix } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -609,7 +610,8 @@ export function findCutPoint(
 		const message = getMessageFromEntry(entry);
 		if (message) {
 			accumulatedTokens +=
-				i === latestTurnIndex ? tokenizer.countLatestTurn(message) : tokenizer.countMessage(message);
+				(i === latestTurnIndex ? tokenizer.countLatestTurn(message) : tokenizer.countMessage(message)) +
+				tokenizer.unpricedMediaTokens(message);
 		}
 		if (i !== cutPoints[cutPointIndex]) continue;
 		if (accumulatedTokens > keepRecentTokens) break;
@@ -2160,6 +2162,15 @@ export async function compact(
 					]),
 				tools: requestTools,
 			});
+			const { input, toolResultInput } = validateContextMedia(
+				{ ...model, api: compactionV2Api(model) },
+				{ messages },
+				nativeCompactionEffort(model, summaryOptions),
+				model.remoteCompaction?.model ?? model.requestModelId ?? model.id,
+			);
+			// Apply only the target route's media capabilities; the original model
+			// still owns the history, cached prefix and provider session state.
+			const turnModel = { ...model, input, toolResultInput };
 			const hasHistory = messages.length > 0 || (historyBase?.length ?? 0) > 0;
 			const userMessages = convertToLlm(
 				[...messagesToSummarize, ...turnPrefixMessages, ...(includeTail ? recentMessages : [])].filter(
@@ -2167,7 +2178,7 @@ export async function compact(
 				),
 			);
 			const retainedUserItems: unknown[] = [...(previousReplacementHistory ?? [])];
-			if (isCodex) {
+			if (isCodexResponsesModel(turnModel)) {
 				// Load the serializer only when building a Codex compaction request, not session policy setup.
 				const { buildTransformedCodexRequestBody, getOpenAICodexLivePrefix } =
 					await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
@@ -2179,11 +2190,11 @@ export async function compact(
 					previousCodexInput.push(item);
 				}
 				const liveCodex = !model.remoteCompaction?.model
-					? getOpenAICodexLivePrefix(model, summaryOptions.sessionId, summaryOptions.providerSessionState)
+					? getOpenAICodexLivePrefix(turnModel, summaryOptions.sessionId, summaryOptions.providerSessionState)
 					: undefined;
 				const responsesLite = liveCodex?.responsesLite ?? compactionUsesResponsesLite(model);
 				const codexBody = await buildTransformedCodexRequestBody(
-					model,
+					turnModel,
 					{
 						systemPrompt,
 						messages,
@@ -2223,7 +2234,7 @@ export async function compact(
 				}
 				for (const message of userMessages) {
 					const userBody = await buildTransformedCodexRequestBody(
-						model,
+						turnModel,
 						{ messages: [message] },
 						{ responsesLite },
 					);
@@ -2246,7 +2257,7 @@ export async function compact(
 				textVerbosity: summaryOptions.textVerbosity,
 			};
 			const turnBody = await buildCompactionV2TurnBody(
-				model,
+				turnModel,
 				{
 					systemPrompt,
 					messages,
@@ -2304,7 +2315,7 @@ export async function compact(
 				resolvedBody = { ...turnBody, input: nativeInput };
 			}
 			for (const message of userMessages) {
-				const userBody = await buildCompactionV2TurnBody(model, { messages: [message] }, turnOptions);
+				const userBody = await buildCompactionV2TurnBody(turnModel, { messages: [message] }, turnOptions);
 				retainedUserItems.push(...(Array.isArray(userBody.input) ? userBody.input : []));
 			}
 			return {
@@ -2373,15 +2384,15 @@ export async function compact(
 				usedRemoteCompaction = true;
 			}
 		} catch (err) {
-			// A user/session abort is a cancellation, not a remote failure —
-			// swallowing it here would downgrade Esc into "fall back to local
-			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
-			// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
-			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
-				error: err,
-				transportRetried: true,
-			});
+			// Unsupported media disqualifies this native encoder without a transport attempt.
+			if (!(err instanceof AIError.UnsupportedMediaError)) {
+				// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
+				nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+					error: err,
+					transportRetried: true,
+				});
+			}
 			// Claim the V1 fallback only when the V1 block below will run.
 			logger.warn(
 				shouldUseOpenAiRemoteCompaction(model)
@@ -2449,7 +2460,6 @@ export async function compact(
 			);
 			return { history, instructions: systemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT };
 		};
-		// The input build awaits the host's live context: a failure there falls back too.
 		try {
 			const whole = await buildV1Input(true);
 			if (whole.history.length > 0) {
@@ -2469,16 +2479,24 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
-			// V1 `/responses/compact` is a single fetch with no retry of its own.
-			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
-				error: err,
-				transportRetried: false,
-			});
-			logger.warn("OpenAI remote compaction failed", {
-				error: err instanceof Error ? err.message : String(err),
-				model: model.id,
-				provider: model.provider,
-			});
+			const unsupportedMedia = err instanceof AIError.UnsupportedMediaError;
+			if (!unsupportedMedia) {
+				// V1 `/responses/compact` is a single fetch with no retry of its own.
+				nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+					error: err,
+					transportRetried: false,
+				});
+			}
+			logger.warn(
+				unsupportedMedia
+					? "OpenAI remote compaction does not support the history's media, falling back to local summarization"
+					: "OpenAI remote compaction failed",
+				{
+					error: err instanceof Error ? err.message : String(err),
+					model: model.id,
+					provider: model.provider,
+				},
+			);
 		}
 	}
 

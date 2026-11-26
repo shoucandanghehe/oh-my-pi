@@ -120,6 +120,23 @@ describe("formatSessionHistoryMarkdown", () => {
 		expect(watched).not.toContain("## assistant");
 	});
 
+	it("distinguishes audio and video attachments", () => {
+		const output = formatSessionHistoryMarkdown([
+			{
+				role: "user",
+				content: [
+					{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
+					{ type: "video", mimeType: "video/mp4", data: "AAAA" },
+				],
+				timestamp: 1,
+			},
+		]);
+
+		expect(output).toContain("[audio]");
+		expect(output).toContain("[video]");
+		expect(output).not.toContain("[image]");
+	});
+
 	it("renders an orphan toolResult (truncated history) as its own line", () => {
 		const orphan = toolPair("grep", {}, "one match").slice(1);
 		expect(formatSessionHistoryMarkdown(orphan)).toContain("→ grep() ⇒ ok · 1 line");

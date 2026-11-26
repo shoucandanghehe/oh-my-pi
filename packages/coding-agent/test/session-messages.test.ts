@@ -5,7 +5,7 @@ import {
 	filterProviderReplayMessages,
 	PROVIDER_ERROR_NOT_EXECUTED_TEXT,
 } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Message, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, MediaContent, Message, TextContent } from "@oh-my-pi/pi-ai";
 import { inferCopilotInitiator } from "@oh-my-pi/pi-ai/providers/github-copilot-headers";
 import {
 	convertToLlm,
@@ -15,7 +15,7 @@ import {
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { assistantMsg } from "./utilities";
 
-type Block = TextContent | ImageContent;
+type Block = TextContent | MediaContent;
 const png = (data: string): ImageContent => ({ type: "image", data, mimeType: "image/png" });
 const IMAGE = png("aGVsbG8=");
 
@@ -151,17 +151,21 @@ describe("convertToLlm custom message mapping", () => {
 		expect(attributionOf(converted[0])).toBe("user");
 		expect(textOf(converted[0])).toContain(`<file path="${file.path}">`);
 		expect(textOf(converted[0])).toContain(file.content);
-		expect(imagesOf(converted[0])).toEqual(file.image ? [file.image] : []);
+		if (file.image) expect(imagesOf(converted[0])).toEqual([file.image]);
+		else expect(typeof converted[0]?.content).toBe("string");
 	});
 
-	it("splits mixed text + image file mentions into developer + user messages (#3443)", () => {
-		// Responses `developer` messages reject `input_image`; only the image file may ride as `user`.
+	it("splits mixed text and media file mentions into developer and user messages (#3443)", () => {
+		const video: MediaContent = { type: "video", data: "dmlkZW8=", mimeType: "video/mp4" };
+		const audio: MediaContent = { type: "audio", data: "YXVkaW8=", mimeType: "audio/mpeg" };
 		const converted = convertToLlm([
 			{
 				role: "fileMention",
 				files: [
 					{ path: "notes/log.txt", content: "alpha\n", lineCount: 1 },
+					{ path: "clip.mp4", content: "", image: video },
 					{ path: "diagram.png", content: "", image: IMAGE },
+					{ path: "voice.mp3", content: "", image: audio },
 				],
 				timestamp: 1,
 			},
@@ -171,11 +175,34 @@ describe("convertToLlm custom message mapping", () => {
 		const [dev, user] = converted;
 		expect(textOf(dev)).toContain('<file path="notes/log.txt">');
 		expect(textOf(dev)).toContain("alpha");
-		expect(textOf(dev)).not.toContain('<file path="diagram.png">');
-		expect(imagesOf(dev)).toEqual([]);
+		expect(textOf(dev)).not.toContain('<file path="clip.mp4">');
+		expect(typeof dev?.content).toBe("string");
+		expect(textOf(user)).toContain('<file path="clip.mp4">');
 		expect(textOf(user)).toContain('<file path="diagram.png">');
+		expect(textOf(user)).toContain('<file path="voice.mp3">');
 		expect(textOf(user)).not.toContain('<file path="notes/log.txt">');
-		expect(imagesOf(user)).toEqual([IMAGE]);
+		expect(blocks(user).filter(block => block.type !== "text")).toEqual([video, IMAGE, audio]);
+	});
+
+	it("keeps sibling audio in image-bearing custom messages", () => {
+		const image: ImageContent = { type: "image", data: "YWR2aXNvcg==", mimeType: "image/png" };
+		const audio = { type: "audio" as const, data: "UklGRg==", mimeType: "audio/wav" };
+		const converted = convertToLlm([
+			{
+				role: "custom",
+				customType: "advisor",
+				content: [{ type: "text", text: "Advisor body" }, image, audio],
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			},
+		]);
+
+		if (converted[1]?.role !== "user" || !Array.isArray(converted[1].content)) {
+			throw new Error("Expected user custom media");
+		}
+		expect(converted[1].content).toContainEqual(image);
+		expect(converted[1].content).toContainEqual(audio);
 	});
 });
 

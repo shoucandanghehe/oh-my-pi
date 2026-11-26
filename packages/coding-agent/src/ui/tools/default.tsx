@@ -59,9 +59,14 @@ export const defaultPresenter: ToolPresenter = {
 	call: (args, state) => ({ head: defaultHead(args, state), term: { look: "default" } }),
 	result: (result, state, args) => {
 		const output = resultText(result).trimEnd();
+		const hasMedia = result.content.some(block => block.type === "audio" || block.type === "video");
 		return {
 			...defaultResultChrome(result, state, args),
-			body: output ? <ansi text={output} /> : <text spans={[{ t: "(no output)", s: "muted" }]} wrap="word" />,
+			body: output ? (
+				<ansi text={output} />
+			) : hasMedia ? undefined : (
+				<text spans={[{ t: "(no output)", s: "muted" }]} wrap="word" />
+			),
 		};
 	},
 };

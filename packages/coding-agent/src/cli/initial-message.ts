@@ -1,17 +1,18 @@
-import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
+import type { ProcessedFiles } from "./file-processor";
 import type { Args } from "./args";
 
 export interface InitialMessageInput {
 	parsed: Args;
 	fileText?: string;
-	fileImages?: ImageContent[];
+	fileImages?: ProcessedFiles["images"];
 	fileAudios?: AudioContent[];
 	stdinContent?: string;
 }
 
 export interface InitialMessageResult {
 	initialMessage?: string;
-	initialImages?: ImageContent[];
+	initialImages?: ProcessedFiles["images"];
 	initialAudios?: AudioContent[];
 	/** Offset where the first positional message begins; preceding text is attachment or stdin data. */
 	commandStart?: number;

@@ -19,7 +19,7 @@ describe("RPC queued-message editing", () => {
 
 	/** Selects the fixture's first model call (QUEUED_RPC_SCRIPT). */
 	type FirstCallScript = "hold" | "until-steer" | "internal-steer" | "live-steer" | "paused-job";
-	function createClient(script?: FirstCallScript): RpcClient {
+	function createClient(script?: FirstCallScript | "queued-media"): RpcClient {
 		return new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "fixtures", "queued-message-rpc-agent.ts")],
 			cwd: directory,
@@ -123,6 +123,44 @@ describe("RPC queued-message editing", () => {
 		expect(await client.removeQueuedMessage("with image", "followUp")).toEqual({ removed: true, images: [image] });
 		expect((await client.getState()).queuedMessageCount).toBe(0);
 	}, 30_000);
+
+	test("returns a locally queued message's audio and video to the RPC client", async () => {
+		client = createClient("queued-media");
+		await client.start();
+		expect(await client.removeQueuedMessage("recordings", "followUp")).toEqual({
+			removed: true,
+			audio: [{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" }],
+			video: [{ type: "video", mimeType: "video/mp4", data: "AAAA" }],
+		});
+		expect(await client.removeQueuedMessage("recordings", "followUp")).toEqual({ removed: false });
+	}, 30_000);
+
+	test("reports omitted attachment types and keeps the ones that fit after a removal", () => {
+		const images = [{ type: "image" as const, mimeType: "image/png", data: "AAAA" }];
+		const audio = [{ type: "audio" as const, mimeType: "audio/wav", data: "UklGRg==" }];
+		const video = [{ type: "video" as const, mimeType: "video/mp4", data: "BBBB" }];
+		const removed = { text: "draft", images, audio, video };
+		const frame = { id: "取回", type: "response", command: "remove_queued_message", success: true } as const;
+		const full = { ...frame, data: { removed: true, images, audio, video } };
+		const bytes = Buffer.byteLength(JSON.stringify(full));
+		expect(fitRemoveQueuedMessageResponse(frame.id, removed, bytes)).toEqual(full);
+		expect(fitRemoveQueuedMessageResponse(frame.id, removed, bytes - 1)).toEqual({
+			...frame,
+			data: { removed: true, images, audio, videoDropped: true },
+		});
+		const large = { ...removed, audio: [{ ...audio[0], data: "AAAA".repeat(bytes) }] };
+		expect(fitRemoveQueuedMessageResponse(frame.id, large, bytes)).toEqual({
+			...frame,
+			data: { removed: true, images, audioDropped: true, video },
+		});
+		const flags: RpcResponse = {
+			...frame,
+			data: { removed: true, imagesDropped: true, audioDropped: true, videoDropped: true },
+		};
+		expect(fitRemoveQueuedMessageResponse(frame.id, removed, Buffer.byteLength(JSON.stringify(flags)))).toEqual(
+			flags,
+		);
+	});
 
 	test("drops a removed message's images over the transport limit but still reports the removal", () => {
 		const removed = { text: "draft", images: [{ type: "image" as const, mimeType: "image/png", data: "AAAA" }] };
@@ -395,8 +433,12 @@ describe("RPC queued-message editing", () => {
 			}
 		}, 30_000);
 
-		test("keeps an oldest-first prefix flagged truncated when even the texts exceed the limit", () => {
-			const first = { text: "a".repeat(100) };
+		test("drops images before trimming the queue, keeping audio/video on the remaining oldest entry", () => {
+			const first = {
+				text: "a".repeat(100),
+				audio: [{ type: "audio" as const, mimeType: "audio/wav", data: "UklGRg==" }],
+				video: [{ type: "video" as const, mimeType: "video/mp4", data: "AAAA" }],
+			};
 			const restored = {
 				steering: [{ ...first, images: [{ type: "image" as const, mimeType: "image/png", data: "AAAA" }] }],
 				followUp: [{ text: "b".repeat(100) }, { text: "c" }],

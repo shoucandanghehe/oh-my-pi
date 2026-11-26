@@ -64,11 +64,14 @@ const BORDER_TONE: Readonly<Record<string, TspTone>> = {
 	warning: "warning",
 };
 
-/** The text parts of a message's content, one per line. */
+/** Text and attachment markers, one per line. */
 export function messageText(content: FramedMessage["content"]): string {
 	if (typeof content === "string") return content;
 	return content
-		.flatMap(part => (part.type === "text" && "text" in part && typeof part.text === "string" ? [part.text] : []))
+		.flatMap(part => {
+			if (part.type === "audio" || part.type === "video") return [`[${part.type} attachment]`];
+			return part.type === "text" && "text" in part && typeof part.text === "string" ? [part.text] : [];
+		})
 		.join("\n");
 }
 

@@ -83,4 +83,16 @@ const session = new AgentSession({
 	skillsSettings: { enableSkillCommands: true },
 });
 jobs?.register("bash", "wake the run", ({ signal }) => delay(600_000, "job finished", { signal }), { ownerId: "Main" });
+// RPC input commands accept images only. A local caller can queue other media.
+if (Bun.env.QUEUED_RPC_SCRIPT === "queued-media") {
+	agent.followUp({
+		role: "user",
+		content: [
+			{ type: "text", text: "recordings" },
+			{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
+			{ type: "video", mimeType: "video/mp4", data: "AAAA" },
+		],
+		timestamp: 1,
+	});
+}
 await runRpcMode(session);

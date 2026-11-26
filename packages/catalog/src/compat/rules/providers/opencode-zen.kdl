@@ -7,6 +7,11 @@ provider "opencode-zen" {
 	// Replaces the provider check that disabled forced tool choice on Responses.
 	on-api "openai-responses" {
 		supports-forced-tool-choice #false
+		// Apply the Responses decoded PCM budget to Muse audio on this gateway too.
+		models "muse-*" {
+			decoded-audio-byte-budget 62914560
+			decoded-audio-bytes-per-second 48000
+		}
 	}
 
 	// The proxy is not known to forward inline audio or video, which the Gemini class declares.

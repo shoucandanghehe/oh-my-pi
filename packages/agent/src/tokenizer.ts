@@ -68,6 +68,7 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		reasoning?: boolean;
 		requestModelId?: string;
 		input?: Model["input"];
+		toolResultInput?: Model["toolResultInput"];
 	};
 
 function sendsAudio(model: TokenizerModel | null | undefined): boolean {
@@ -394,6 +395,8 @@ export class Tokenizer {
 	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
 	readonly #model: ModelIdentity | undefined;
 	readonly #sendsAudio: boolean;
+	readonly #sendsToolAudio: boolean;
+	readonly #sendsToolVideo: boolean;
 	/** Most base64 characters of video the reader is sent in one request; 0 when it takes none. */
 	readonly #videoBudget: number;
 	/** Whether the reader strips native reasoning items out of its Responses requests. */
@@ -446,6 +449,8 @@ export class Tokenizer {
 		this.#model = modelIdentity(model);
 		this.#sendsAudio = sendsAudio(model);
 		this.#videoBudget = videoBudget(model);
+		this.#sendsToolAudio = this.#sendsAudio && model?.toolResultInput?.includes("audio") !== false;
+		this.#sendsToolVideo = this.#videoBudget > 0 && model?.toolResultInput?.includes("video") !== false;
 		this.#filtersReasoningHistory = filtersReasoningHistory(model);
 		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
 		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
@@ -599,16 +604,33 @@ export class Tokenizer {
 		return total;
 	}
 
+	/** Bounded cut-point charges for inline media not already priced by #clipTokens. */
+	unpricedMediaTokens(message: AgentMessage): number {
+		if (!("content" in message) || !Array.isArray(message.content)) return 0;
+		const sendsAudio = message.role === "toolResult" ? this.#sendsToolAudio : this.#sendsAudio;
+		let total = 0;
+		for (const block of message.content) {
+			if (block.type === "audio" && !sendsAudio && !block.sourcePath) total += 8_000;
+			else if (block.type === "video" && !("videoId" in block)) total += 24_000;
+		}
+		return total;
+	}
+
 	/** Audio and video the reader is sent, priced by length; the native counter knows only text and images. */
 	#clipTokens(message: AgentMessage): number {
 		if (!(this.#sendsAudio || this.#videoBudget) || !("content" in message) || !Array.isArray(message.content))
 			return 0;
 		let tokens = 0;
 		for (const block of message.content) {
-			if (block.type === "audio" && this.#sendsAudio) {
+			if (block.type === "audio" && (message.role === "toolResult" ? this.#sendsToolAudio : this.#sendsAudio)) {
 				const seconds = block.durationSeconds ?? (block.data.length * 3) / 4 / AUDIO_BYTES_PER_SECOND;
 				tokens += seconds * AUDIO_TOKENS_PER_SECOND;
-			} else if (block.type === "video" && base64Length(block.metadata?.fileSize ?? 0) < this.#videoBudget) {
+			} else if (
+				block.type === "video" &&
+				"videoId" in block &&
+				(message.role !== "toolResult" || this.#sendsToolVideo) &&
+				base64Length(block.metadata?.fileSize ?? 0) < this.#videoBudget
+			) {
 				tokens += (block.metadata?.durationSeconds ?? 0) * (VIDEO_TOKENS_PER_SECOND + AUDIO_TOKENS_PER_SECOND);
 			}
 		}
@@ -836,6 +858,8 @@ export class Tokenizer {
 			tokenizerEncodingForModel(model) === this.#encoding &&
 			sendsAudio(model) === this.#sendsAudio &&
 			videoBudget(model) === this.#videoBudget &&
+			(this.#sendsAudio && model?.toolResultInput?.includes("audio") !== false) === this.#sendsToolAudio &&
+			(this.#videoBudget > 0 && model?.toolResultInput?.includes("video") !== false) === this.#sendsToolVideo &&
 			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
 			reasoningReplayKey(model) === this.reasoningReplayKey &&
 			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&

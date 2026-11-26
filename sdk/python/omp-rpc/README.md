@@ -245,6 +245,11 @@ prompt. Native rejection, including an older server that does not support the
 command, raises `RpcCommandError`. Missing or non-boolean `removed` values raise
 `ValueError` rather than being treated as successful cancellation.
 
+Restore attachments from `result.images`, `result.audio` and `result.video`.
+If an entire attachment type would exceed the response limit, the server omits
+it and sets `result.images_dropped`, `result.audio_dropped` or
+`result.video_dropped` to `True`. The removal still succeeded.
+
 `promote_queued_message(message)` moves one matching follow-up, with its hidden
 attachment context, to the end of the steering queue without resending it.
 Check `result.promoted` on the returned `PromoteQueuedMessageResult`; `False`

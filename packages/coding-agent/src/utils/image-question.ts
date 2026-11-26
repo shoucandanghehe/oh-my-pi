@@ -154,7 +154,7 @@ export function resolveMediaModel(session: ToolSession, kind: MediaRequestKind):
 
 	const activeProvider = resolvePattern(activeModelPattern)?.provider;
 	model ??= availableModels.find(candidate => candidate.provider === activeProvider && accepts(candidate));
-	model ??= availableModels.find(accepts);
+	model ??= availableModels.find(candidate => accepts(candidate));
 	if (!model && offline) {
 		throw new ToolError(
 			offlineProvider
