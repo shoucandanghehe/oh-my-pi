@@ -96,6 +96,7 @@ export interface RestoreOutcome {
  * a resumed turn waiting on such a job finds it), then its own interrupted turn.
  */
 export async function restoreSession(session: AgentSession, options: RestoreOptions = {}): Promise<RestoreOutcome> {
+	if (session.hasPausedAgents()) return { turn: false, subagents: [] };
 	// Without background jobs (the `async.enabled` setting off) no result could be delivered.
 	const manager = session.asyncJobManager;
 	let revivals: Revival[] = [];

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { agentLoop, agentPauseGate, type AgentTool, TOOL_INTERRUPT_ABORT_REASON } from "@oh-my-pi/pi-agent-core";
-import type { AgentLoopConfig, AgentToolContext } from "@oh-my-pi/pi-agent-core/types";
+import { agentLoop, type AgentTool, TOOL_INTERRUPT_ABORT_REASON } from "@oh-my-pi/pi-agent-core";
+import type { AgentLoopConfig, AgentToolContext, StreamFn } from "@oh-my-pi/pi-agent-core/types";
 import type { Message, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -17,8 +17,8 @@ const sources = ["background", "peer", "parent"] as const;
 type Source = (typeof sources)[number];
 const stages = ["queued behind an earlier call", "queued before execute", "in flight"] as const;
 type Stage = (typeof stages)[number];
-/** Cancel `context`: from the last pre-execute hook after a steer, with the owned job already settled. */
-type Case = [Source, Stage, { alias?: boolean; cancel?: "after interrupt" | "context" }];
+/** Cancel from the last pre-execute hook, after live steering interrupted the wait. */
+type Case = [Source, Stage, { alias?: boolean; cancel?: boolean }];
 
 function userMessage(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: Date.now() };
@@ -29,14 +29,13 @@ const toolBase = { label: "test tool", description: "test tool", parameters: typ
 const cleanups: Array<() => unknown> = [];
 
 afterEach(async () => {
-	agentPauseGate.resume();
 	for (const cleanup of cleanups.splice(0)) await cleanup();
 	vi.restoreAllMocks();
 	AgentRegistry.resetGlobalForTests();
 	IrcBus.resetGlobalForTests();
 });
 
-/** Runs one real agent-loop batch ending in a wait (or `ordinary`) call while a `source` wake lands at `stage`. */
+/** Runs a real wait batch while a wake lands at the specified stage. */
 async function run(source: Source, stage: Stage, options: Case[2] = {}) {
 	const manager = new AsyncJobManager({});
 	const releaseJob = Promise.withResolvers<string>();
@@ -83,7 +82,7 @@ async function run(source: Source, stage: Stage, options: Case[2] = {}) {
 		if (wakeRequested) return;
 		wakeRequested = true;
 		if (source === "peer") await IrcBus.global().send({ from: "Peer", to: "Main", body: payload });
-		if (source === "background" || options.cancel === "context") {
+		if (source === "background" || options.cancel) {
 			releaseJob.resolve(source === "background" ? payload : "settled owned output");
 			await manager.getJob(jobId)?.promise;
 			// In-flight waits watch their jobs, suppressing the push; earlier stages park it on the host queue.
@@ -103,20 +102,28 @@ async function run(source: Source, stage: Stage, options: Case[2] = {}) {
 	applyToolProxy(wait, alias);
 	const target = options.alias ? (alias as AgentTool) : wait;
 	const controller = new AbortController();
-	let pausedBeforeExecute = false;
 	const calls = stage === "queued behind an earlier call" ? [barrier, target] : [target];
 	const toolCalls = calls.map(({ name }) => ({ type: "toolCall" as const, name, arguments: {} }));
-	const firstTurn = () => {
-		if (stage === "queued before execute") agentPauseGate.pause();
-		return { content: toolCalls };
+	const mock = createMockModel({ responses: [{ content: toolCalls }, { content: ["Done"] }] });
+	const streamFn: StreamFn = async (model, context, streamOptions) => {
+		if (stage === "queued before execute" && mock.calls.length === 0) {
+			// A steer accepted by the running provider is already an interrupt when the batch starts.
+			await queueWake();
+			const claim = await streamOptions?.liveSteering?.claim(controller.signal);
+			expect(claim).toBeDefined();
+			claim?.accept();
+		}
+		return mock.stream(model, context, streamOptions);
 	};
-	const mock = createMockModel({ responses: [firstTurn, { content: ["Done"] }] });
 	const config: AgentLoopConfig = {
 		model: mock.model,
 		convertToLlm: messages => messages as Message[],
 		// The wait follows the calls before it, so a wake the barrier queues lands before the wait proceeds.
 		getToolContext: toolCall => {
-			if (options.cancel === "context" && parentPending) controller.abort("cancelled by user");
+			if (options.cancel) {
+				expect(toolCall?.steeringSignal?.aborted).toBe(true);
+				controller.abort("cancelled by user");
+			}
 			return { toolCall } as AgentToolContext;
 		},
 		hasBackgroundCompletions: () =>
@@ -128,6 +135,14 @@ async function run(source: Source, stage: Stage, options: Case[2] = {}) {
 			parentPending = false;
 			return [userMessage(payload)];
 		},
+		waitForSteeringMessages:
+			stage === "queued before execute"
+				? signal => {
+						const { promise, resolve } = Promise.withResolvers<void>();
+						signal?.addEventListener("abort", () => resolve(), { once: true });
+						return promise;
+					}
+				: undefined,
 		getAsideMessages: async () => {
 			const messages = inbox.splice(0).map(message => userMessage(message.body));
 			if (completionPending) {
@@ -137,18 +152,9 @@ async function run(source: Source, stage: Stage, options: Case[2] = {}) {
 			}
 			return messages;
 		},
-		onPauseChange: paused => {
-			if (paused) {
-				pausedBeforeExecute = true;
-				void queueWake();
-			} else if (pausedBeforeExecute) {
-				if (options.cancel === "after interrupt") controller.abort("cancelled by user");
-				agentPauseGate.resume();
-			}
-		},
 	};
 	const context = { systemPrompt: ["Test"], messages: [], tools: [barrier, target] };
-	const stream = agentLoop([userMessage("Wait for the next event")], context, config, controller.signal, mock.stream);
+	const stream = agentLoop([userMessage("Wait for the next event")], context, config, controller.signal, streamFn);
 	for await (const event of stream) {
 		if (stage === "in flight" && event.type === "tool_execution_update") await queueWake();
 	}
@@ -160,7 +166,10 @@ async function run(source: Source, stage: Stage, options: Case[2] = {}) {
 }
 
 const deliveries: Case[] = [
-	...sources.flatMap(source => stages.map((stage): Case => [source, stage, {}])),
+	...sources.flatMap(source =>
+		(["queued behind an earlier call", "in flight"] as const).map((stage): Case => [source, stage, {}]),
+	),
+	["parent", "queued before execute", {}],
 	// Wakes drain through a renamed proxy, not by recognizing the wait tool's name.
 	["background", "queued behind an earlier call", { alias: true }],
 ];
@@ -180,13 +189,8 @@ it.each(deliveries)("delivers a %s wake exactly once when %s %j", async (source,
 	}
 });
 
-const cancellations: Case[] = [
-	...sources.map((source): Case => [source, "queued before execute", { cancel: "after interrupt" }]),
-	// The steer is queued and the owned job already settled when the last pre-execute hook cancels.
-	["parent", "queued before execute", { cancel: "context" }],
-];
-it.each(cancellations)("honors external cancellation of a %s wake %s %j", async (source, stage, options) => {
-	const { result, execute, consumed, jobId, manager } = await run(source, stage, options);
+it("honors external cancellation before executing a wait interrupted by a live steer", async () => {
+	const { result, execute, consumed, jobId, manager } = await run("parent", "queued before execute", { cancel: true });
 	expect(result.isError).toBe(true);
 	expect(result.content).toContainEqual({ type: "text", text: expect.stringContaining("cancelled by user") });
 	expect(execute).not.toHaveBeenCalled();

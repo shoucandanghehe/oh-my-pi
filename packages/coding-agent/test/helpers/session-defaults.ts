@@ -13,6 +13,7 @@ export function createSessionDefaults() {
 		isRunActive: false,
 		wakeSources: undefined,
 		hasQueuedSteering: () => false,
+		hasPausedAgents: () => false,
 		waitForRunEnd: async () => {},
 		waitForTurnObservations: async () => {},
 		abort: async () => {},

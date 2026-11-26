@@ -161,6 +161,7 @@ async function restoreInterruptedChild(
 	const session = {
 		sessionManager: active,
 		asyncJobManager: workspace.manager,
+		hasPausedAgents: () => false,
 		settings,
 		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		preparedExtensions: undefined,
