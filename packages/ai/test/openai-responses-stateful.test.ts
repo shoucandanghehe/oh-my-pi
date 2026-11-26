@@ -7,12 +7,14 @@ import type {
 	FetchImpl,
 	Model,
 	ProviderSessionState,
+	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import * as utils from "@oh-my-pi/pi-utils";
 
 type Body = Record<string, unknown>;
@@ -141,6 +143,113 @@ describe("openai-responses stateful chaining", () => {
 			expect(sent[1]?.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "Second question" }] }]);
 		},
 	);
+
+	const gpt = getBundledModel<"openai-responses">("openai", "gpt-6.2-sol");
+	const read: Tool = { name: "read", description: "Read", parameters: { type: "object" } as Tool["parameters"] };
+	const search: Tool = { ...read, name: "search", description: "Search" };
+	const addedTools = (request: Body) => (request.input as Body[]).filter(item => item.type === "additional_tools");
+
+	it.each([false, true])("replays an added tool if a hook withheld it from the prior delta (%s)", async withhold => {
+		const history: Context["messages"] = [];
+		const { sent: requests, run } = harness({ model: gpt, preferWebsockets: false });
+		const added = {
+			type: "additional_tools",
+			role: "developer",
+			tools: [expect.objectContaining({ name: "search" })],
+		};
+		for (const [index, content] of ["one", "two", "three"].entries()) {
+			history.push({ role: "user", content, timestamp: index + 1 });
+			const onPayload: OpenAIResponsesOptions["onPayload"] =
+				withhold && index === 1
+					? payload => {
+							const request = payload as { input: Array<{ type?: string }> };
+							expect(request.input).toContainEqual(added);
+							return { ...request, input: request.input.filter(item => item.type !== "additional_tools") };
+						}
+					: undefined;
+			const result = await run(
+				{ systemPrompt, messages: history, tools: index === 0 ? [read] : [read, search] },
+				{ onPayload },
+			);
+			expect(result.stopReason).toBe("stop");
+			history.push(result);
+		}
+		expect(requests.map(request => (request.tools as Array<{ name: string }>).map(tool => tool.name))).toEqual([
+			["read"],
+			["read"],
+			["read"],
+		]);
+		expect(requests.map(request => request.previous_response_id)).toEqual([
+			undefined,
+			"resp_1",
+			withhold ? undefined : "resp_2",
+		]);
+		expect(addedTools(requests[1]!)).toEqual(withhold ? [] : [added]);
+		expect(addedTools(requests[2]!)).toEqual(withhold ? [added] : []);
+	});
+
+	it("disables and restores tools without changing historical declarations through a Responses proxy", async () => {
+		const proxy = buildModel({ ...toModelSpec(gpt), baseUrl: "https://proxy.example/v1" });
+		const { sent: requests, run } = harness({ model: proxy, preferWebsockets: false });
+		const history: Context["messages"] = [];
+		const changedSearch = { ...search, description: "Updated description" };
+		for (const [index, tools] of [
+			[read],
+			[read, search],
+			[search],
+			[],
+			[read, search],
+			[read, changedSearch],
+		].entries()) {
+			history.push({ role: "user", content: `Turn ${index + 1}`, timestamp: index + 1 });
+			const result = await run({ systemPrompt, messages: history, tools });
+			expect(result.stopReason).toBe("stop");
+			history.push(result);
+		}
+		for (const request of requests.slice(0, 5)) expect(request.tools).toEqual(requests[0]?.tools);
+		expect(requests.map(request => request.tool_choice)).toEqual([
+			undefined,
+			undefined,
+			{ type: "allowed_tools", mode: "auto", tools: [{ type: "function", name: "search" }] },
+			"none",
+			undefined,
+			undefined,
+		]);
+		expect(requests.map(request => request.previous_response_id)).toEqual([
+			undefined,
+			"resp_1",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+		]);
+		expect(addedTools(requests[1]!)).toEqual([
+			expect.objectContaining({ tools: [expect.objectContaining({ name: "search" })] }),
+		]);
+		for (const request of requests.slice(2, 5)) expect(addedTools(request)).toEqual(addedTools(requests[1]!));
+		expect(addedTools(requests[5]!)).toEqual([]);
+		expect(requests[5]?.tools).toEqual([
+			expect.objectContaining({ name: "read" }),
+			expect.objectContaining({ name: "search", description: "Updated description" }),
+		]);
+	});
+
+	it("does not expose tools excluded by an explicit raw tool declaration", async () => {
+		const { sent: requests, run } = harness({ model: gpt, preferWebsockets: false });
+		const history: Context["messages"] = [];
+		const rawTools = [{ type: "function", name: "read", parameters: { type: "object" } }];
+		for (const [index, content] of ["one", "two"].entries()) {
+			history.push({ role: "user", content, timestamp: index + 1 });
+			const result = await run(
+				{ systemPrompt, messages: history, tools: index === 0 ? [read] : [read, { ...read, name: "excluded" }] },
+				{ extraBody: index === 0 ? undefined : { tools: rawTools } },
+			);
+			expect(result.stopReason).toBe("stop");
+			history.push(result);
+		}
+		expect(requests[1]?.tools).toEqual(rawTools);
+		expect(requests[1]?.input).not.toContainEqual(expect.objectContaining({ type: "additional_tools" }));
+	});
 
 	it("breaks the response chain when replay sanitization removes an output item", async () => {
 		const commentary = "Waiting for the background job.";

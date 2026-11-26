@@ -657,6 +657,46 @@ function authoritative<T>(cacheDbPath: string, source: { fetch: () => Promise<T>
 const ids = (models: readonly { id: string }[]) => models.map(model => model.id);
 const RETRY_MS = 5 * 60 * 1_000;
 
+describe("Responses additional_tools compat", () => {
+	it.each([
+		["openai-responses", "openai", "https://api.openai.com/v1"],
+		["openai-codex-responses", "openai-codex", "https://chatgpt.com/backend-api/codex/responses"],
+	] as const)("defaults to GPT-6 on %s", (api, provider, baseUrl) => {
+		const request = spec(api, { id: "gpt-6.2-sol", reasoning: true, provider, baseUrl });
+		expect(buildModel(request).compat.supportsMidConversationToolChanges).toBe(true);
+		expect(buildModel({ ...request, baseUrl: "" }).compat.supportsMidConversationToolChanges).toBe(true);
+		for (const id of ["gpt-5.6-sol", "gpt-7-sol"]) {
+			expect(buildModel({ ...request, id }).compat.supportsMidConversationToolChanges).toBe(false);
+		}
+	});
+
+	it.each([
+		["openai-responses", "openai"],
+		["openai-codex-responses", "openai-codex"],
+	] as const)("defaults to GPT-6 on proxied %s and respects an explicit opt-out", (api, provider) => {
+		const request = spec(api, { id: "gpt-6.2-sol", reasoning: true, provider, baseUrl: "https://proxy.example/v1" });
+		expect(buildModel(request).compat.supportsMidConversationToolChanges).toBe(true);
+		expect(buildModel({ ...request, provider: "custom" }).compat.supportsMidConversationToolChanges).toBe(true);
+		const optedOut = buildModel({ ...request, compat: { supportsMidConversationToolChanges: false } });
+		expect(optedOut.compat.supportsMidConversationToolChanges).toBe(false);
+	});
+
+	it("ignores tool-addition overrides outside the supported Responses adapters", () => {
+		const spec = respSpec({
+			id: "gpt-6-astra",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			compat: { supportsMidConversationToolChanges: true },
+		});
+		expect(buildModel({ ...spec, api: "openai-completions" }).compat).not.toHaveProperty(
+			"supportsMidConversationToolChanges",
+		);
+		for (const api of ["azure-openai-responses", "openrouter"] as const) {
+			expect(buildModel({ ...spec, api }).compat.supportsMidConversationToolChanges).toBe(false);
+		}
+	});
+});
+
 describe("OpenRouter model discovery", () => {
 	cacheTest("keeps refreshed OpenRouter models on the OpenRouter pseudo API", async cacheDbPath => {
 		const routing = { only: ["anthropic"], order: ["anthropic"] };
