@@ -158,6 +158,7 @@ describe("restoreSession (omp --restore)", () => {
 		const restoreTurn = vi.fn(async () => true);
 		const session = {
 			sessionManager: active,
+			hasPausedAgents: () => false,
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: restoreTurn,
@@ -218,6 +219,7 @@ describe("restoreSession (omp --restore)", () => {
 		});
 		const session = {
 			sessionManager: active,
+			hasPausedAgents: () => false,
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: async () => false,
@@ -253,6 +255,7 @@ describe("restoreSession (omp --restore)", () => {
 		const restoreTurn = vi.fn(async () => true);
 		const session = {
 			sessionManager: active,
+			hasPausedAgents: () => false,
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: restoreTurn,
@@ -292,6 +295,7 @@ describe("restoreSession (omp --restore)", () => {
 		manager = new AsyncJobManager({});
 		const firstRun = {
 			sessionManager: first,
+			hasPausedAgents: () => false,
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: async () => false,
@@ -309,6 +313,7 @@ describe("restoreSession (omp --restore)", () => {
 				manager = new AsyncJobManager({});
 				const secondRun = {
 					sessionManager: second,
+					hasPausedAgents: () => false,
 					asyncJobManager: manager,
 					settings: Settings.isolated(),
 					restoreInterruptedTurn: async () => false,
@@ -383,6 +388,7 @@ describe("restoreSession (omp --restore)", () => {
 		manager = new AsyncJobManager({});
 		const session = {
 			sessionManager: { getSessionFile: () => mainFile, getEntries: () => main.getEntries() },
+			hasPausedAgents: () => false,
 			asyncJobManager: manager,
 			restoreInterruptedTurn: async () => true,
 		} as unknown as AgentSession;

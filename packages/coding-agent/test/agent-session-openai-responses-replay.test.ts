@@ -333,25 +333,34 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 			const session = await start(tmp(), SessionManager.inMemory());
 			const retired = seedState(session, OPENAI_KEY);
 			const gate = gateFirstStream(session);
-			// A step that ignores abort (an extension hook, a stuck tool) keeps the run from ever settling.
+			// The hook ignores abort so the run is still active during disposal.
 			const stalled = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
 			let stall = false;
 			session.agent.addBeforeModelCallHook(() => {
 				if (!stall) return;
 				stalled.resolve();
-				return new Promise<void>(() => {});
+				return release.promise;
 			});
 
-			void session.agent.prompt("First request");
-			await gate.started;
-			await session.setModel(alternateOpenaiModel);
-			stall = true;
-			session.agent.followUp({ role: "user", content: "Follow-up request", timestamp: Date.now() });
-			gate.finish();
-			await stalled.promise;
-			await session.dispose({ drainTimeoutMs: 10 });
-
-			expect(retired).toHaveBeenCalledTimes(1);
+			const run = session.agent.prompt("First request");
+			try {
+				try {
+					await gate.started;
+					await session.setModel(alternateOpenaiModel);
+					stall = true;
+					session.agent.followUp({ role: "user", content: "Follow-up request", timestamp: Date.now() });
+				} finally {
+					gate.finish();
+				}
+				await stalled.promise;
+				await session.dispose({ drainTimeoutMs: 10 });
+				expect(retired).toHaveBeenCalledTimes(1);
+			} finally {
+				// Let the abandoned run unregister from the process-wide pause gate.
+				release.resolve();
+				await run;
+			}
 		});
 	});
 
