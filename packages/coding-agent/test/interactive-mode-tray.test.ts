@@ -690,19 +690,20 @@ describe("InteractiveMode tray", () => {
 		await traySynced();
 		await mode.focusAgentSession("TrayNext");
 		await agent.deliverIrcMessage({ id: "m1", from: "Peer", to: "TrayNext", body: "status?", ts: Date.now() });
-		mode.composer.onSubmit?.("do the task", ["do the task"]);
+		// Main's compaction barrier excludes focused agents. Wait for this specific submission.
+		const dispatched = mode.composer.onSubmit?.("do the task", ["do the task"]);
 		await waiting.promise;
 		await mode.eventController.runSerialized(async () => {});
 		expect(dockNode("omp.working.stop")).toBeDefined();
 		expect(dockNode("omp.composer.stop")?.p).toMatchObject({ title: "Stop TrayNext" });
-		return { mode, agent, credential, mock };
+		return { mode, agent, credential, mock, dispatched };
 	}
 
 	it("takes a viewed subagent's row and Stop down when its prompt fails before the run starts", async () => {
-		const { mode, credential } = await sendIntoSetup();
+		const { mode, credential, dispatched } = await sendIntoSetup();
 
 		credential.resolve(undefined);
-		await mode.waitForSubmissionDispatches();
+		await dispatched;
 		expect(mode.composer.text()).toBe("do the task");
 		expect(dockNode("omp.working")).toBeUndefined();
 		expect(dockNode("omp.composer.stop")).toBeUndefined();
@@ -728,13 +729,13 @@ describe("InteractiveMode tray", () => {
 	);
 
 	it("hands a message stopped before the viewed subagent's run starts back to the editor, ahead of a newer draft", async () => {
-		const { mode, credential, mock } = await sendIntoSetup();
+		const { mode, credential, mock, dispatched } = await sendIntoSetup();
 		const failed = spyOn(mode, "showError");
 		mode.composer.setText("half a thought");
 
 		hostAction(mode.composer.node, "interrupt");
 		credential.resolve("test-key");
-		await mode.waitForSubmissionDispatches();
+		await dispatched;
 		expect(mode.composer.text()).toBe("do the task\n\nhalf a thought");
 		expect(mode.focusedAgentId).toBe("TrayNext");
 		expect(failed).not.toHaveBeenCalled();
@@ -742,13 +743,13 @@ describe("InteractiveMode tray", () => {
 	});
 
 	it("keeps a message to a subagent stopped from the tray out of the main session's editor", async () => {
-		const { mode, credential } = await sendIntoSetup();
+		const { mode, credential, dispatched } = await sendIntoSetup();
 		const warned = spyOn(mode, "showWarning");
 		await mode.unfocusSession();
 
 		trayAction("tray.stop", "TrayNext");
 		credential.resolve("test-key");
-		await mode.waitForSubmissionDispatches();
+		await dispatched;
 		expect(mode.composer.text()).toBe("");
 		expect(warned.mock.calls.map(([message]) => message)).toEqual([expect.stringContaining("TrayNext")]);
 	});

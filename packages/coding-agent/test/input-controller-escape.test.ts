@@ -108,7 +108,8 @@ describe("InputController escape behavior", () => {
 		it("answers a bare side command as a /btw side question while a turn streams", async () => {
 			const t = withCommands([sitrep], { session: { isStreaming: true } });
 			t.editor.setText("/sitrep");
-			await t.submit("/sitrep");
+			t.editor.submit();
+			await t.controller.waitForSubmissionDispatches();
 
 			expect(t.fn.handleBtwCommand).toHaveBeenCalledWith("Situation report. Focus:", undefined, "/sitrep");
 			expect(t.session.prompt).not.toHaveBeenCalled();

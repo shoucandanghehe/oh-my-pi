@@ -9,6 +9,7 @@ import { convertToLlm, USER_INTERRUPT_LABEL } from "../src/session/messages";
 import { SessionMaintenance } from "../src/session/session-maintenance";
 import { SessionManager } from "../src/session/session-manager";
 import { ContextNotesTool, GrepTool, NewContextTool, ReadTool, type ToolSession } from "../src/tools";
+import * as imageLoading from "../src/utils/image-loading";
 import {
 	assistantMessage,
 	compactionResult,
@@ -121,6 +122,69 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 	});
 
 	if (!experimental) {
+		it("discards the old summary and returns parked input when a tree navigation replaces the branch", async () => {
+			const { session, mock, started, release } = await createSession("gated");
+			const manager = session.sessionManager;
+			const target = manager.getLeafId()!;
+			const dropped = vi.fn();
+			session.setPromptDropped(dropped);
+			const cancelled = cancellationFrom(session.compact());
+			await started;
+			const pending = session.prompt("belongs to the old branch", { followUps: ["next step"] });
+			const peer = session.promptCustomMessage({ customType: "peer", content: "peer task", display: true });
+			try {
+				await scheduler.yield();
+				expect((await session.navigateTree(target)).cancelled).toBe(false);
+			} finally {
+				release();
+			}
+			await Promise.all([cancelled, pending, peer]);
+			await session.waitForIdle();
+			expect(dropped).toHaveBeenCalledTimes(1);
+			expect(dropped).toHaveBeenCalledWith({ text: "belongs to the old branch", followUps: ["next step"] });
+			expect(mock.calls).toHaveLength(0);
+			expect(manager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+			await session.prompt("fresh turn");
+			const context = JSON.stringify(mock.calls[0]?.context.messages);
+			expect(context).toContain("first answer");
+			expect(context).not.toMatch(/second turn|old branch|next step|peer task/);
+		});
+
+		it("waits for a compaction that started while an extension wake was preparing an image", async () => {
+			const { session, mock, started, release } = await createSession("gated");
+			const normalizing = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async images => {
+				normalizing.resolve();
+				await resume.promise;
+				return images;
+			});
+			const delivery = session.sendCustomMessage(
+				{
+					customType: "result",
+					content: [
+						{ type: "text", text: "attached result" },
+						{ type: "image", mimeType: "image/png", data: "AAAA" },
+					],
+					display: true,
+				},
+				{ triggerTurn: true },
+			);
+			await normalizing.promise;
+			const compaction = session.compact();
+			await started;
+			resume.resolve();
+			await scheduler.yield();
+			release();
+			await compaction;
+			expect(await delivery).toBe(true);
+			expect(mock.calls).toHaveLength(1);
+			const context = JSON.stringify(mock.calls[0]?.context.messages);
+			expect(context).toContain("compacted");
+			expect(context).toContain("attached result");
+			expect(JSON.stringify(session.sessionManager.getBranch())).toContain("attached result");
+		});
+
 		it("delivers an idle async result after manual compaction on the persisted compacted context", async () => {
 			const { session, mock, started, release } = await createSession("gated");
 			session.yieldQueue.register<AsyncResultEntry>("async-result-repro", { build: buildAsyncResultBatchMessage });
