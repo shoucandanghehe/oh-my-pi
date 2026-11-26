@@ -90,8 +90,8 @@ class "openai" {
 	//   item was called and the cached prefix kept.
 	// - openai: enabled per the OpenAI spec above; not live-tested here.
 	// - openrouter: live-verified too (gpt-5.4-mini, gpt-5.6-luna), but not enabled.
-	// - openai-codex: not enabled; its persistent prompt cache folds tool changes at once.
-	// Other hosts, proxies included, are unverified: one could strip the item silently, hiding the tool.
+	// Codex and proxies do not use transcript records. GPT-6 sessions plan their own
+	// tool and effort updates together (supports-mid-conversation-tool-changes below).
 	on "openai" "opencode-go" {
 		revision ">=5.4" {
 			supports-additional-tools #true
@@ -126,6 +126,12 @@ class "openai" {
 		// https://developers.openai.com/api/docs/guides/audio-understanding
 		models "gpt-6.3-astra*" {
 			input-modalities "text" "image" "audio"
+		}
+	}
+	// Keep earlier tool declarations stable when the set of callable tools changes.
+	on-api "openai-responses" "openai-codex-responses" {
+		revision ">=6 <7" {
+			supports-mid-conversation-tool-changes #true
 		}
 	}
 	// Codex SKUs: the advertised 400K figure includes the output budget; the

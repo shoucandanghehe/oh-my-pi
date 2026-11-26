@@ -31,7 +31,7 @@ import {
 	systemPromptCacheAnchor,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
-import { sendsAdditionalTools } from "../utils/tool-carry";
+import { carriesToolChanges, sendsAdditionalTools } from "../utils/tool-carry";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -74,10 +74,11 @@ import {
 import { wireGrammarDefinition } from "./grammar";
 import {
 	applyEffortFallbackToControlState,
-	type OpenAIEffortControlState,
+	insertOpenAIInputUpdates,
+	type OpenAIRequestControlState,
 	planStableOpenAIEffort,
-	releaseOpenAIEffortControlSession,
-	resolveOpenAIEffortControlState,
+	releaseOpenAIRequestControlSession,
+	resolveOpenAIRequestControlState,
 } from "./openai-configuration-update";
 import {
 	applyOpenAIReasoningEffortFallback,
@@ -92,6 +93,7 @@ import {
 	resolveOpenAIReasoningEffortFallback,
 } from "./openai-reasoning-fallback";
 import { markMissingCopilotUsageFrame } from "./github-copilot-billing";
+import { fingerprintOpenAIToolDeclarations, planStableOpenAITools } from "./openai-tool-additions";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { OpenAIResponsesRequestRejection } from "./openai-request-error";
 import type {
@@ -475,8 +477,8 @@ export interface OpenAIResponsesProviderSessionState
 	closeCount: number;
 	/** Stateful `previous_response_id` chain baselines, keyed by baseUrl/model/session. */
 	chains: Map<string, OpenAIResponsesChainState>;
-	/** `configuration_update` effort baselines, keyed by baseUrl/model/session. */
-	effortControls: Map<string, OpenAIEffortControlState<ResponsesStableEffort>>;
+	/** Append-only request controls, keyed by baseUrl/model/session. */
+	requestControls: Map<string, OpenAIRequestControlState<ResponsesStableEffort, OpenAITool>>;
 	/** Model scopes whose endpoint rejected `additional_tools` items: they redeclare their tools instead. */
 	additionalToolsRejected: Set<string>;
 	/** Reasoning item removals already reported in this provider session. */
@@ -537,7 +539,7 @@ function createOpenAIResponsesProviderSessionState(
 		nativeHistoryReplayWarmed: !model.compat.connectionBoundNativeHistory,
 		closeCount: 0,
 		chains: new Map(),
-		effortControls: new Map(),
+		requestControls: new Map(),
 		additionalToolsRejected: new Set(),
 		reportedReasoningRemovalIds: new Set(),
 		releaseSession: sessionId => {
@@ -546,14 +548,14 @@ function createOpenAIResponsesProviderSessionState(
 			for (const [key, chain] of state.chains) {
 				if (chain.sessionId === normalizedSessionId) state.chains.delete(key);
 			}
-			releaseOpenAIEffortControlSession(state.effortControls, normalizedSessionId);
+			releaseOpenAIRequestControlSession(state.requestControls, normalizedSessionId);
 			state.transports?.releaseSession(normalizedSessionId);
 		},
 		close: () => {
 			state.nativeHistoryReplayWarmed = false;
 			state.closeCount++;
 			state.chains.clear();
-			state.effortControls.clear();
+			state.requestControls.clear();
 			state.reportedReasoningRemovalIds.clear();
 			state.transports?.close();
 			state.transports = undefined;
@@ -933,10 +935,17 @@ const streamOpenAIResponsesOnce = (
 					}
 				}
 			};
+			let toolDeclarationsChangedByHook = false;
 			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
+				const before =
+					options?.onPayload && carriesToolChanges(model)
+						? fingerprintOpenAIToolDeclarations(requestParams)
+						: undefined;
 				const replacementPayload = await options?.onPayload?.(requestParams, model);
 				const payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
+				toolDeclarationsChangedByHook =
+					before !== undefined && before !== fingerprintOpenAIToolDeclarations(payload);
 				applyReasoningEffortFallbackForRequest(payload);
 				if (model.provider === "stencil") stripStencilBodySpeed(payload);
 				capturePendingLiveRoot(payload);
@@ -960,6 +969,7 @@ const streamOpenAIResponsesOnce = (
 					disableStrictTools,
 					attemptContext.dropEncryptedReasoning,
 					additionalToolsRejected,
+					resolvedBaseUrl,
 				);
 				const { params, trailingScaffoldingItems } = builtParams;
 				wireToolNames = builtParams.toolNamesByWire;
@@ -1195,8 +1205,8 @@ const streamOpenAIResponsesOnce = (
 										pendingReasoningEffortFallback.fallback,
 									);
 									if (routingSessionId !== undefined && providerSessionState) {
-										const controlState = providerSessionState.effortControls.get(
-											`${model.baseUrl ?? ""}\u0000${model.id}\u0000${routingSessionId}`,
+										const controlState = providerSessionState.requestControls.get(
+											`${resolvedBaseUrl ?? ""}\u0000${model.id}\u0000${routingSessionId}`,
 										);
 										if (controlState) {
 											const fb = pendingReasoningEffortFallback.fallback;
@@ -1325,6 +1335,7 @@ const streamOpenAIResponsesOnce = (
 								forceDisableStrictTools,
 								attemptContext.dropEncryptedReasoning,
 								additionalToolsRejected,
+								resolvedBaseUrl,
 							);
 							const currentParams = currentBuilt.params;
 							recordResponsesToolControls(output, currentBuilt.responsesToolControls);
@@ -1668,7 +1679,11 @@ const streamOpenAIResponsesOnce = (
 				if (chainState) {
 					chainState.lastParams = sentParamsSnapshot();
 					chainState.lastPromptCacheBreakpointPolicy = promptCacheBreakpointPolicy;
-					if (output.responseId && replayableResponseItems.length === nativeOutputItems.length) {
+					if (
+						!toolDeclarationsChangedByHook &&
+						output.responseId &&
+						replayableResponseItems.length === nativeOutputItems.length
+					) {
 						chainState.lastResponseId = output.responseId;
 						chainState.lastResponseItems = replayableResponseItems;
 						chainState.canAppend = true;
@@ -1676,9 +1691,8 @@ const streamOpenAIResponsesOnce = (
 						// full-context success must not mask categorical rejection.
 						if (sentPreviousResponseId) chainState.staleFailures = 0;
 					} else {
-						// No response id, or replay sanitization dropped an item the server
-						// still holds. Sanitization is 1:1-or-fewer, so either case makes the
-						// append baseline untrustworthy; next turn must replay in full.
+						// A hook changed tool declarations, or we cannot prove the server's
+						// response is fully replayable. Start the next request from full input.
 						chainState.canAppend = false;
 						chainState.lastResponseId = undefined;
 						chainState.lastResponseItems = undefined;
@@ -1913,6 +1927,7 @@ export function buildParams(
 	disableStrictToolsOverride = false,
 	dropEncryptedReasoning = false,
 	disableAdditionalTools = false,
+	effectiveBaseUrl = model.baseUrl,
 ): {
 	params: OpenAIResponsesSamplingParams;
 	trailingScaffoldingItems: number;
@@ -1923,12 +1938,22 @@ export function buildParams(
 	const sourceContext = context;
 	// The session latch holds for every rebuild (stale-anchor recovery, compaction), not only the
 	// request that tripped it.
-	const additionalToolsLatched =
-		strictToolsScope !== undefined &&
-		providerSessionState?.additionalToolsRejected.has(additionalToolsScopeKey(strictToolsScope)) === true;
+	const scope = strictToolsScope ?? getOpenAIStrictToolsScope(model, effectiveBaseUrl);
+	const extraBody = options?.extraBody;
+	const allowToolChanges =
+		!disableAdditionalTools &&
+		!providerSessionState?.additionalToolsRejected.has(additionalToolsScopeKey(scope)) &&
+		!["tools", "tool_choice", "input", "previous_response_id"].some(
+			key => extraBody && Object.hasOwn(extraBody, key),
+		);
+	// Only one planner may own a declaration. A live session can coordinate wire positions
+	// with effort updates and restrict withdrawn tools; otherwise replay transcript records.
+	const sessionId = getOpenAIResponsesRoutingSessionId(options);
+	const sessionTools =
+		allowToolChanges && model.compat.supportsMidConversationToolChanges && !!providerSessionState && !!sessionId;
 	const toolPlan = planResponsesRequestTools(
 		sourceContext,
-		sendsAdditionalTools(model) && !disableAdditionalTools && !additionalToolsLatched,
+		allowToolChanges && !sessionTools && sendsAdditionalTools(model),
 		options?.toolChoice,
 		// `tool_choice` may only name a top-level tool. String-only hosts force by narrowing
 		// top-level tools to the chosen one, so carried tools would stay callable next to it.
@@ -2150,7 +2175,18 @@ export function buildParams(
 	if (model.reasoningMode && !options?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	if (providerSessionState && sessionId) {
+		applyResponsesRequestControls(
+			model,
+			params,
+			messages,
+			options,
+			providerSessionState,
+			effectiveBaseUrl,
+			sessionId,
+			sessionTools,
+		);
+	}
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
@@ -2181,28 +2217,22 @@ export function buildParams(
 	};
 }
 
-/**
- * Keep the request-level effort byte-stable across a conversation and carry
- * later changes as `configuration_update` items (GPT-6 family, standard
- * reasoning mode). Requires a routing session id and provider session state to
- * remember the baseline; without them every request stands alone and sends its
- * own effort.
- */
-function applyResponsesStableEffort(
+/** Plan tool additions and effort changes in the same original input coordinates. */
+function applyResponsesRequestControls(
 	model: Model<"openai-responses">,
 	params: OpenAIResponsesSamplingParams,
 	input: ResponseInput,
 	options: OpenAIResponsesOptions | undefined,
-	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
+	providerSessionState: OpenAIResponsesProviderSessionState,
+	effectiveBaseUrl: string | undefined,
+	sessionId: string,
+	sessionTools: boolean,
 ): void {
-	if (!model.compat.supportsConfigurationUpdate || model.reasoningMode === "pro" || !providerSessionState) return;
+	const planTools =
+		sessionTools &&
+		(params.tool_choice === undefined || params.tool_choice === "auto" || params.tool_choice === "none");
 	const reasoning = params.reasoning;
-	if (!reasoning || !("effort" in reasoning)) return;
-	const effort = reasoning.effort;
-	if (effort === undefined || effort === null || effort === "none") return;
-	const sessionId = getOpenAIResponsesRoutingSessionId(options);
-	if (!sessionId) return;
-	const fallbackBaseUrl = (model.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+	const fallbackBaseUrl = (effectiveBaseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 	const rememberedFallback = getOpenAIReasoningEffortFallback(
 		providerSessionState,
 		createOpenAIReasoningEffortFallbackKey(
@@ -2211,21 +2241,48 @@ function applyResponsesStableEffort(
 			typeof params.model === "string" ? params.model : model.id,
 		),
 	);
-	if (rememberedFallback === null) return;
-	const state = resolveOpenAIEffortControlState(
-		providerSessionState.effortControls,
-		id => `${model.baseUrl ?? ""}\u0000${model.id}\u0000${id}`,
+	const effort = reasoning?.effort;
+	const planEffort =
+		rememberedFallback !== null &&
+		model.compat.supportsConfigurationUpdate &&
+		model.reasoningMode !== "pro" &&
+		typeof effort === "string" &&
+		isResponsesStableEffort(effort);
+	if (!planTools && !planEffort) return;
+	const parentSessionId = normalizeOpenAIPromptCacheKey(options?.parentSessionId);
+	const state = resolveOpenAIRequestControlState(
+		providerSessionState.requestControls,
+		id => `${effectiveBaseUrl ?? ""}\u0000${model.id}\u0000${id}`,
 		sessionId,
-		normalizeOpenAIPromptCacheKey(options?.parentSessionId),
-		options?.forkEffortControls,
+		parentSessionId,
 		options?.parentProviderSessionState
-			? peekOpenAIResponsesProviderSessionState(model, options.parentProviderSessionState)?.effortControls
-			: providerSessionState.effortControls,
+			? peekOpenAIResponsesProviderSessionState(model, options.parentProviderSessionState)?.requestControls
+			: providerSessionState.requestControls,
+		options?.forkEffortControls,
 	);
-	params.reasoning = {
-		...reasoning,
-		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options)),
-	};
+	const tools = planTools
+		? planStableOpenAITools((state.tools ??= { additions: [] }), input, params.tools, {
+				sideRequest: parentSessionId !== undefined && parentSessionId !== sessionId,
+				toolsDisabled: options?.toolChoice === "none",
+			})
+		: undefined;
+	if (tools?.declared !== undefined) params.tools = tools.declared;
+	else if (tools) delete params.tools;
+	if (tools?.choice) params.tool_choice = tools.choice;
+	if (planEffort) {
+		params.reasoning = {
+			...reasoning,
+			effort: planStableOpenAIEffort(
+				state,
+				input,
+				effort,
+				minimizedResponsesEffort(model, options),
+				tools?.insertions,
+			),
+		};
+	} else if (tools) {
+		insertOpenAIInputUpdates(input, tools.insertions);
+	}
 }
 
 /** The model's lowest effort on the wire when the caller asked to minimize it (`minimizeEffort`). */
