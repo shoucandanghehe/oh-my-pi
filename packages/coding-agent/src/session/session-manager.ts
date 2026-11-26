@@ -4,6 +4,7 @@ import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	ImageContent,
 	MediaContent,
@@ -4840,6 +4841,16 @@ export class SessionManager {
 	}
 
 	/**
+	 * Import a frozen, already-materialized message. Summary messages already
+	 * carry their replay metadata and must not enact a second context rewrite.
+	 */
+	appendMaterializedContextMessage(message: AgentMessage): string {
+		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
+		this.#recordEntry(entry);
+		return entry.id;
+	}
+
+	/**
 	 * Append to a non-active branch without changing the current leaf.
 	 * Used by work that retains ownership of a branch across tree navigation.
 	 *
@@ -5702,10 +5713,11 @@ export class SessionManager {
 		cwd: string,
 		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
-		options?: Pick<NewSessionOptions, "sessionId">,
+		options?: Pick<NewSessionOptions, "sessionId"> & { suppressBreadcrumb?: boolean },
 	): SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
+		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession(options);
 		return manager;
 	}

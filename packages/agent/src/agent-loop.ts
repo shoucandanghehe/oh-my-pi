@@ -2364,7 +2364,7 @@ async function prepareProviderCall(
 	let llmContext: Context = {
 		systemPrompt: context.systemPrompt,
 		messages: normalizedMessages,
-		tools: wire ? [...wire.tools] : normalizeTools(context.tools, toolOptions),
+		tools: wire ? [...wire.tools] : normalizeTools(config.advertisedTools?.(model) ?? context.tools, toolOptions),
 	};
 	if (wire?.superseded) llmContext.supersededTools = [...wire.superseded];
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
@@ -2596,6 +2596,7 @@ async function streamAssistantResponse(
 				throw PAUSE_SHUTDOWN_ABORT_REASON;
 			}
 			onProviderStart?.();
+			config.onModelRequest?.(context.messages);
 			config.onModelCallDispatch?.(llmContext);
 			const sentTools = promptToolWireTools ?? llmContext.tools;
 			const textCallLacksIntent = (name: string, args: Readonly<Record<string, unknown>>): boolean =>
