@@ -13,6 +13,7 @@ import type {
 	CollabUiRequest,
 	GuestFrame,
 	Participant,
+	SessionTreeEvent,
 	TranscriptFileIdentity,
 	AgentSnapshot as WireAgentSnapshot,
 } from "@oh-my-pi/pi-wire";
@@ -92,7 +93,7 @@ export type CollabFrame =
 	 */
 	| { t: "snapshot-chunk"; entries: SessionEntry[]; final: boolean }
 	| { t: "entry"; entry: SessionEntry }
-	| { t: "event"; event: AgentSessionEvent }
+	| { t: "event"; event: AgentSessionEvent | SessionTreeEvent }
 	| { t: "state"; state: CollabSessionState }
 	/** Mirrored EventBus traffic (task subagent lifecycle/progress channels only). */
 	| { t: "bus"; channel: BusChannel; data: unknown }

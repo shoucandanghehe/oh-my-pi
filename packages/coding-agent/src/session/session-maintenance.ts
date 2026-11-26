@@ -167,6 +167,7 @@ import {
 } from "./role-models";
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
+	buildBranchContext,
 	buildSessionContext,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
@@ -389,14 +390,14 @@ interface ThinkingWire {
 }
 
 /**
- * Usage anchor for a shake pass: the newest anchor index after the latest compaction, and whether a branch index lies
- * in what the anchor's provider-reported prompt carried (before the anchor and, when a remote compaction's
- * replacement history hides the earlier wire, after its cutoff). Only savings there may be subtracted from it.
+ * Locate the latest usage anchor and the prefix its provider-reported prompt carried.
+ * Only savings there may be subtracted; a remote replacement hides entries before its cutoff.
  */
-function branchUsageAnchor(
-	branchEntries: readonly SessionEntry[],
-	latestCompaction = getLatestCompactionEntry(branchEntries),
-): { anchorIndex: number; isAnchored: (index: number) => boolean } {
+function branchUsageAnchor(branchEntries: readonly SessionEntry[]): {
+	anchorIndex: number;
+	isAnchored: (index: number) => boolean;
+} {
+	const latestCompaction = getLatestCompactionEntry(branchEntries);
 	const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
 	const hasRemoteReplacementHistory = getOpenAiRemoteCompactionPayload(latestCompaction) !== undefined;
 	const anchorIndex = findUsageAnchorIndex(branchEntries, compactionIndex);
@@ -557,6 +558,8 @@ function findCompactionSnapshot(branch: readonly SessionEntry[], leafId: string)
 		const entry = branch[i];
 		if (
 			entry.type === "compaction" ||
+			entry.type === "context_revision" ||
+			entry.type === "branch_summary" ||
 			entry.type === "reset_boundary" ||
 			(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)
 		)
@@ -1179,7 +1182,9 @@ export class SessionMaintenance {
 				notice: item.notice,
 			})),
 		};
-		await this.#host.sessionManager.appendShakeDelta(delta);
+		const guard = this.#shakeGuard();
+		const id = await this.#host.sessionManager.appendShakeDelta(delta, guard.assertCurrent);
+		if (!guard.includesCommit(id)) return undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAdvisorPrefix("prune-stale-tool-results");
@@ -1194,13 +1199,41 @@ export class SessionMaintenance {
 		return { removed: result.imagesDropped ?? 0, tokensFreed: result.tokensFreed };
 	}
 
+	/** Pruning and shake both plan against a branch that can change while awaiting the write lock. */
+	#shakeGuard(opts?: SessionShakeOptions) {
+		const manager = this.#host.sessionManager;
+		const leaf = manager.getLeafId();
+		const revision = manager.bodyRevision;
+		const navigation = manager.branchNavigationRevision;
+		const model = this.#model;
+		const sessionId = this.#host.sessionId();
+		const sameBranch = () => this.#host.sessionId() === sessionId && manager.branchNavigationRevision === navigation;
+		return {
+			assertCurrent: () => {
+				if (
+					opts?.signal?.aborted ||
+					opts?.isCurrent?.() === false ||
+					this.#model !== model ||
+					!sameBranch() ||
+					manager.bodyRevision !== revision ||
+					(manager.getLeafId() !== leaf && (!leaf || findCompactionSnapshot(manager.getBranchView(), leaf) < 0))
+				) {
+					throw new CompactionCancelledError();
+				}
+			},
+			// Cancellation cannot undo a durable edit, but it must not rebase a newly selected branch.
+			includesCommit: (id: string) =>
+				sameBranch() && (manager.getLeafId() === id || manager.getBranchView().some(entry => entry.id === id)),
+		};
+	}
+
 	/** Publish the model-only edits before rebasing the live provider and advisor runtimes. */
 	async #commitShake(
 		delta: ShakeDelta,
 		savings: readonly (readonly [entryIndex: number, tokens: number])[],
 		result: ShakeResult,
 		opts: SessionShakeOptions,
-		assertCurrent: () => void,
+		guard: { assertCurrent(): void; includesCommit(id: string): boolean },
 	): Promise<ShakeResult> {
 		const idle = opts.idleMarker;
 		delta.marker = {
@@ -1213,10 +1246,8 @@ export class SessionMaintenance {
 			...(idle && idle.tokensBefore > 0 ? { tokensAfter: Math.max(0, idle.tokensBefore - result.tokensFreed) } : {}),
 		};
 		const manager = this.#host.sessionManager;
-		const sessionId = this.#host.sessionId();
-		const navigation = manager.branchNavigationRevision;
 		const id = await manager.appendShakeDelta(delta, () => {
-			assertCurrent();
+			guard.assertCurrent();
 			// A running turn may have appended its provider usage while the artifact was being saved.
 			// Credit the prefix of the anchor that's current at publication, not the one at plan time.
 			const branch = manager.getModelBranchView();
@@ -1232,15 +1263,7 @@ export class SessionMaintenance {
 					contextSnapshot: this.#host.shakeAnchorSnapshot(anchor.message, removed),
 				};
 		});
-		// Once durable, the edit belongs to its branch even if its caller was cancelled.
-		// Never deliver it to a session or fork selected during publication.
-		if (
-			this.#host.sessionId() !== sessionId ||
-			manager.branchNavigationRevision !== navigation ||
-			(manager.getLeafId() !== id && !manager.getBranchView().some(entry => entry.id === id))
-		) {
-			return result;
-		}
+		if (!guard.includesCommit(id)) return result;
 		if (!this.#autoCompactionAbortController) this.clearCompactionFailure();
 		// History was just reduced explicitly or automatically; clear any queued switch/suppression state.
 		this.#modelBeforeSwitch = undefined;
@@ -1275,24 +1298,8 @@ export class SessionMaintenance {
 	 */
 	async shake(mode: ShakeMode, opts: SessionShakeOptions = {}): Promise<ShakeResult> {
 		const manager = this.#host.sessionManager;
-		const leaf = manager.getLeafId();
-		const revision = manager.bodyRevision;
-		const navigation = manager.branchNavigationRevision;
-		const model = this.#model;
-		const sessionId = this.#host.sessionId();
-		const assertCurrent = () => {
-			if (
-				opts.signal?.aborted ||
-				opts.isCurrent?.() === false ||
-				this.#model !== model ||
-				this.#host.sessionId() !== sessionId ||
-				(manager.getLeafId() !== leaf && (!leaf || findCompactionSnapshot(manager.getBranchView(), leaf) < 0)) ||
-				manager.bodyRevision !== revision ||
-				manager.branchNavigationRevision !== navigation
-			) {
-				throw new CompactionCancelledError();
-			}
-		};
+		const guard = this.#shakeGuard(opts);
+		const { assertCurrent } = guard;
 		assertCurrent();
 		const branchEntries = manager.getModelBranch();
 		const savings: [entryIndex: number, tokens: number][] = [];
@@ -1317,7 +1324,7 @@ export class SessionMaintenance {
 			}
 			const result = { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
 			if (removed === 0) return result;
-			return this.#commitShake(delta, savings, result, opts, assertCurrent);
+			return this.#commitShake(delta, savings, result, opts, guard);
 		}
 
 		if (mode === "thinking") {
@@ -1377,7 +1384,7 @@ export class SessionMaintenance {
 				tokensFreed,
 			};
 			if (removed === 0 && notesDropped === 0) return result;
-			return this.#commitShake(delta, savings, result, opts, assertCurrent);
+			return this.#commitShake(delta, savings, result, opts, guard);
 		}
 
 		const config = this.#shakePlanConfig(opts.config ?? AGGRESSIVE_SHAKE_CONFIG, branchEntries);
@@ -1506,7 +1513,7 @@ export class SessionMaintenance {
 					}
 				: {}),
 		};
-		return this.#commitShake(shakePlanDelta(plan.items), savings, result, opts, assertCurrent);
+		return this.#commitShake(shakePlanDelta(plan.items), savings, result, opts, guard);
 	}
 
 	/**
@@ -2450,6 +2457,7 @@ export class SessionMaintenance {
 			.some(
 				entry =>
 					isTranscriptEntry(entry) ||
+					entry.type === "context_revision" ||
 					(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) ||
 					entry.type === "branch_summary" ||
 					entry.type === "compaction" ||
@@ -2740,8 +2748,7 @@ export class SessionMaintenance {
 				const warning = this.#compactionDeadEndWarning("clear large tool output");
 				const entry = this.#host.sessionManager.getLatestCompaction();
 				if (entry) {
-					entry.warning = warning;
-					await this.#host.sessionManager.rewriteEntries();
+					await this.#host.sessionManager.appendContextRevision([{ ...entry, warning }]);
 				}
 				this.#host.emitNotice("warning", warning, "compaction");
 				return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
@@ -3408,7 +3415,7 @@ export class SessionMaintenance {
 					? armed.snapshotLeafId
 					: undefined),
 		});
-		const branchCurrentTokens = this.#projectCurrentBranchContextTokens(branch);
+		const branchCurrentTokens = this.#projectCurrentBranchContextTokens();
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
@@ -5827,14 +5834,16 @@ export class SessionMaintenance {
 	 * Current branch context tokens in the same `buildSessionContext` +
 	 * {@link #countProjectedMessages} domain as {@link #projectCompactionContextTokens}.
 	 */
-	#projectCurrentBranchContextTokens(branch: SessionEntry[] = this.#host.sessionManager.getBranch()): number {
+	#projectCurrentBranchContextTokens(
+		branch: readonly SessionEntry[] = this.#host.sessionManager.getModelBranchView(),
+	): number {
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
 			this.#host.settings.revision,
 		);
 		if (branch.length === 0) return nonMessageTokens;
-		const current = buildSessionContext(branch, undefined, undefined, this.#contextBuildOptions);
+		const current = buildBranchContext(branch, this.#contextBuildOptions);
 		return nonMessageTokens + this.#countProjectedMessages(current.messages);
 	}
 
@@ -5862,9 +5871,7 @@ export class SessionMaintenance {
 		const firstKeptIdx = firstKeptEntryId ? branch.findIndex(entry => entry.id === firstKeptEntryId) : -1;
 		const keptEntries = firstKeptIdx >= 0 ? branch.slice(firstKeptIdx) : [];
 		const keptContext =
-			keptEntries.length > 0
-				? buildSessionContext(keptEntries, undefined, undefined, this.#contextBuildOptions)
-				: undefined;
+			keptEntries.length > 0 ? buildBranchContext(keptEntries, this.#contextBuildOptions) : undefined;
 		const keptTokens = keptContext
 			? this.#countProjectedMessages(keptContext.messages)
 			: this.#countProjectedMessages(preparation.recentMessages);
@@ -6892,6 +6899,8 @@ export class SessionMaintenance {
 		if (archive.withoutThinking || !snapcompact.archiveIncludesThinking(entry.summary, archive) || !archiveText) {
 			return readableView();
 		}
+		const manager = this.#host.sessionManager;
+		const source = { sessionId: manager.getSessionId(), leafId: manager.getLeafId() };
 		let view: snapcompact.ArchiveView;
 		try {
 			view = await this.#rerenderedView(entry, model, archive.frames.length, false);
@@ -6901,16 +6910,20 @@ export class SessionMaintenance {
 			});
 			return readableView();
 		}
-		const preserveData = entry.preserveData;
+		const current = manager.getBranchView().find(candidate => candidate.id === entry.id);
+		if (current?.type !== "compaction") return view;
+		const preserveData = current.preserveData;
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
-		entry.preserveData = {
-			...preserveData,
-			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
+		const revised: CompactionEntry = {
+			...current,
+			preserveData: {
+				...preserveData,
+				[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
+			},
 		};
 		try {
-			await this.#host.sessionManager.rewriteEntries();
+			await manager.appendContextRevision([revised], source);
 		} catch (error) {
-			entry.preserveData = preserveData;
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -7590,8 +7603,9 @@ export class SessionMaintenance {
 					if (deadEndWarning && frameRescueResult) {
 						const stampEntry = this.#host.sessionManager.getLatestCompaction();
 						if (stampEntry) {
-							stampEntry.warning = deadEndWarning;
-							await this.#host.sessionManager.rewriteEntries();
+							await this.#host.sessionManager.appendContextRevision([
+								{ ...stampEntry, warning: deadEndWarning },
+							]);
 						}
 					}
 					// A successful frame rescue rewrote history and activated a new
@@ -8495,17 +8509,15 @@ export class SessionMaintenance {
 			}
 		}
 
-		if (
-			rescueRan &&
-			savedCompactionEntry &&
-			this.#host.sessionManager.getLatestCompaction()?.id === savedCompactionEntry.id
-		) {
+		const latestCompactionEntry = this.#host.sessionManager.getLatestCompaction();
+		if (rescueRan && savedCompactionEntry && latestCompactionEntry?.id === savedCompactionEntry.id) {
 			// Count the committed branch itself: projecting a second compaction on top of it would cut off the
 			// eval state note appended after the entry when the compaction keeps no tail.
 			const postRescueTokensAfter = this.#projectCurrentBranchContextTokens();
-			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
-				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				await this.#host.sessionManager.rewriteEntries();
+			if (latestCompactionEntry.tokensAfter !== postRescueTokensAfter) {
+				await this.#host.sessionManager.appendContextRevision([
+					{ ...latestCompactionEntry, tokensAfter: postRescueTokensAfter },
+				]);
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
@@ -8518,8 +8530,7 @@ export class SessionMaintenance {
 			// collapsed transcript badges only the active entry.
 			const stampEntry = this.#host.sessionManager.getLatestCompaction() ?? savedCompactionEntry;
 			if (stampEntry) {
-				stampEntry.warning = deadEndWarning;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.appendContextRevision([{ ...stampEntry, warning: deadEndWarning }]);
 			}
 		}
 

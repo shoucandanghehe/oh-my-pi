@@ -101,6 +101,52 @@ it("keeps existing entries visible during resync and appends queued live entries
 	});
 });
 
+it("replays context revisions for live and cold snapshots without carrying them to another branch", () => {
+	const original = {
+		type: "message",
+		id: "original",
+		parentId: null,
+		timestamp: TIMESTAMP,
+		message: { role: "user", content: "original evidence", timestamp: 1 },
+	} satisfies SessionEntry;
+	const revision = {
+		type: "context_revision",
+		id: "revision",
+		parentId: original.id,
+		timestamp: TIMESTAMP,
+		revisions: [{ ...original, message: { ...original.message, content: "[elided]" } }],
+	} satisfies SessionEntry;
+	const { entry, snap, event } = guest(true, [original]);
+	entry(revision);
+	expect(snap().entries[0]).toMatchObject({ message: { content: "[elided]" } });
+
+	const sibling = {
+		...original,
+		id: "sibling",
+		parentId: original.id,
+		message: { ...original.message, content: "sibling" },
+	};
+	const offBranch = { ...sibling, id: "late", activeLeafId: revision.id };
+	entry(offBranch);
+	expect(snap().entries[0]).toMatchObject({ message: { content: "[elided]" } });
+	expect(guest(true, [original, revision, offBranch]).snap().entries[0]).toMatchObject({
+		message: { content: "[elided]" },
+	});
+
+	event({ type: "session_tree", newLeafId: original.id });
+	expect(snap().entries[0]).toBe(original);
+	expect(snap().entries).toContain(revision);
+	event({ type: "session_tree", newLeafId: revision.id });
+	expect(snap().entries[0]).toMatchObject({ message: { content: "[elided]" } });
+	event({ type: "session_tree", newLeafId: null });
+	expect(snap().entries[0]).toBe(original);
+	expect(guest(true, [original, { ...revision, activeLeafId: original.id }]).snap().entries[0]).toBe(original);
+
+	entry(sibling);
+	expect(snap().entries[0]).toBe(original);
+	expect(original.message.content).toBe("original evidence");
+});
+
 it("restarts the snapshot timeout on progress and cancels it once the advertised count arrives", () => {
 	vi.useFakeTimers();
 	const { welcome, chunk, snap } = guest(false);

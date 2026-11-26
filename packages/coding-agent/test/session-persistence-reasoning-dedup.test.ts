@@ -6,7 +6,6 @@ import { prepareEntryForPersistence } from "@oh-my-pi/pi-coding-agent/session/se
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
 
-const TRUNCATION_NOTICE = "[Session persistence truncated large content]";
 const BIG = 600_000;
 
 /** Persist one assistant entry and return the message as it would be re-read from the JSONL line. */
@@ -61,7 +60,7 @@ describe("session reasoning-signature dedup", () => {
 });
 
 describe("session atomic reasoning persistence", () => {
-	it("keeps oversized signed thinking and redactedThinking verbatim but truncates unsigned blocks", () => {
+	it("preserves oversized signed, redacted, and unsigned reasoning and text blocks verbatim", () => {
 		const [signed, redacted, unsigned, text] = persist([
 			{ type: "thinking", thinking: "x".repeat(BIG), thinkingSignature: "sig-abc" },
 			{ type: "redactedThinking", data: "r".repeat(BIG) },
@@ -75,10 +74,7 @@ describe("session atomic reasoning persistence", () => {
 		expect(signed.thinking).toBe("x".repeat(BIG));
 		expect(signed.thinkingSignature).toBe("sig-abc");
 		expect(redacted.data).toBe("r".repeat(BIG));
-		for (const block of [unsigned, text]) {
-			const body = block?.type === "thinking" ? block.thinking : block?.type === "text" ? block.text : "";
-			expect(body.length).toBeLessThan(BIG);
-			expect(body.endsWith(TRUNCATION_NOTICE)).toBe(true);
-		}
+		expect(unsigned).toEqual({ type: "thinking", thinking: "y".repeat(BIG) });
+		expect(text).toEqual({ type: "text", text: "z".repeat(BIG) });
 	});
 });

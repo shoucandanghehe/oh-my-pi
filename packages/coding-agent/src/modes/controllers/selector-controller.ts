@@ -2141,6 +2141,8 @@ export class SelectorController {
 		let firstDropped: SessionEntry | undefined;
 		let cursor = this.ctx.sessionManager.getEntry(leafId);
 		while (cursor && cursor.id !== targetId) {
+			// Dropping a revision can restore original content in the retained prefix.
+			if (cursor.type === "context_revision") return undefined;
 			firstDropped = cursor;
 			cursor = cursor.parentId ? this.ctx.sessionManager.getEntry(cursor.parentId) : undefined;
 		}

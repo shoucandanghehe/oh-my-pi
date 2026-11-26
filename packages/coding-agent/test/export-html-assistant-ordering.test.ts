@@ -113,6 +113,26 @@ const INTERLEAVED: AssistantBlock[] = [
 ];
 
 describe("HTML export assistant content ordering", () => {
+	test("leaf navigation restores original content before a revision instead of keeping cached text", () => {
+		const message = { role: "assistant", content: [text("original evidence")], stopReason: "stop" };
+		const original = messageEntry("assistant", null, message, 1);
+		const revision = {
+			type: "context_revision",
+			id: "revision",
+			parentId: original.id,
+			timestamp: "2026-01-01T00:00:02.000Z",
+			revisions: [{ ...original, message: { ...message, content: [text("[elided]")] } }],
+		};
+		const { document } = renderExportViewer([original, revision], revision.id);
+		expect(document.getElementById("messages")?.textContent).toContain("[elided]");
+		document.querySelector('.tree-node[data-id="assistant"]')!.click();
+		expect(document.getElementById("messages")?.textContent).toContain("original evidence");
+		expect(document.getElementById("messages")?.textContent).not.toContain("[elided]");
+		document.querySelector('.filter-btn[data-filter="all"]')!.click();
+		document.querySelector('.tree-node[data-id="revision"]')!.click();
+		expect(document.getElementById("messages")?.textContent).toContain("[elided]");
+	});
+
 	test("switches nested transcripts without leaking entries or cached cards with the same IDs", () => {
 		const transcript = (label: string) =>
 			[
