@@ -40,7 +40,6 @@ import type {
 	AsyncJobTree,
 	ContinuePausedAgentsResult,
 	DequeuedMessage,
-	RestoredQueuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	HeadReload,
@@ -49,6 +48,7 @@ import type {
 	PromptOptions,
 	QueueSnapshot,
 	ResolvedRoleModel,
+	RestoredQueuedInput,
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SessionStats,
@@ -496,6 +496,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	 * queued, one would start the next turn. Queued agent messages go to the transcript instead.
 	 */
 	withdrawQueuedInput(): Promise<RestoredQueuedMessage[]>;
+	interruptAndRestoreQueue(restore: (input: RestoredQueuedInput) => void, hasHeldInput?: boolean): Promise<void>;
 	/** Resume an interrupted turn. */
 	resume(): Promise<void>;
 	/** Retry the last failed turn. */
