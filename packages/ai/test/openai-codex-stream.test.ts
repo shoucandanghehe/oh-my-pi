@@ -24,6 +24,7 @@ import type {
 	CodexCompactionRequestContext,
 	Context,
 	Model,
+	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -303,6 +304,50 @@ describe("openai-codex streaming", () => {
 		expect(upgrades).toBe(1);
 		expect(onResponse).toHaveBeenCalledTimes(1);
 		expect(onResponse).toHaveBeenCalledWith(expect.objectContaining({ status: 200, requestId: "req_sse" }), model);
+	});
+
+	it("replays a tool that a Codex WebSocket payload hook withheld from the previous turn", async () => {
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND, { id: "gpt-6.2-sol" });
+		using options = wsSession("ws-tool-hook", { preferWebsockets: "only", responsesLite: false });
+		const messages: Context["messages"] = [];
+		const read: Tool = { name: "read", description: "Read", parameters: { type: "object" } as Tool["parameters"] };
+		const lookup = { ...read, name: "lookup" };
+		for (const [index, tools] of [[read], [read, lookup], [read, lookup], [lookup]].entries()) {
+			messages.push({ role: "user", content: `Turn ${index + 1}`, timestamp: index + 1 });
+			const result = await runCodex(
+				model,
+				{ systemPrompt: ["Test tool continuation"], messages, tools },
+				{
+					...options,
+					onPayload:
+						index === 1
+							? payload => {
+									const request = payload as { input: Json[] };
+									expect(request.input.some(item => item.type === "additional_tools")).toBe(true);
+									return { ...request, input: request.input.filter(item => item.type !== "additional_tools") };
+								}
+							: undefined,
+				},
+			);
+			expect(result.stopReason).toBe("stop");
+			messages.push(result);
+		}
+		expect(ws.requests.map(frame => frame.previous_response_id)).toEqual([undefined, "resp_1", undefined, undefined]);
+		expect(ws.requests[2]?.input).toContainEqual(
+			expect.objectContaining({
+				type: "additional_tools",
+				tools: [expect.objectContaining({ name: "lookup" })],
+			}),
+		);
+		expect(ws.requests[3]?.tool_choice).toEqual({
+			type: "allowed_tools",
+			mode: "auto",
+			tools: [{ type: "function", name: "lookup" }],
+		});
+		expect((ws.requests[3]!.input as Json[]).filter(item => item.type === "additional_tools")).toEqual(
+			(ws.requests[2]!.input as Json[]).filter(item => item.type === "additional_tools"),
+		);
 	});
 
 	it("records Codex reports from SSE and WebSocket and shares removal warning state across them", async () => {
