@@ -50,6 +50,12 @@ export const DEBUG_TOOLS = [
 		icon: "stethoscope",
 	},
 	{
+		id: "petrify",
+		label: "Test: subagent pane petrification",
+		detail: "Preview the ANSI pane exit animation",
+		icon: "eye",
+	},
+	{
 		id: "request",
 		inline: true,
 		label: "View: live provider requests",

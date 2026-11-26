@@ -103,6 +103,7 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(has(ui, "picker")).toBe(false);
 		const list = () => ui.node("list", "list");
 		expect(list().c).toHaveLength(DEBUG_TOOLS.length);
+		expect(list().c).toContain(ui.node("item", debugRow("petrify")).id);
 		expect(list().p.selected).toBe(ui.node("item", debugRow("open-artifacts")).id);
 
 		ui.type(DOWN);

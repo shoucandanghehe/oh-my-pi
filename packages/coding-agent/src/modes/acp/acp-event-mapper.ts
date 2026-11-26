@@ -18,7 +18,7 @@ import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
 import type { AsyncResultDetails } from "../../ui/transcript/messages/async-cards";
 import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/details/todo";
-import { canonicalizeMessage } from "../../session/transcript/thinking-display";
+import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
 
 interface MessageProgress {
 	textEmitted: boolean;

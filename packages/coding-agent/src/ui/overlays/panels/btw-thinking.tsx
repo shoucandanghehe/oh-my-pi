@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /** A side answer's thinking: the transcript's thinking section, following its display settings. */
 import { type Accessor, type JSXNode, signal } from "@oh-my-pi/pi-tui";
-import { formatThinkingForDisplay, hasDisplayableThinking } from "../../../session/transcript/thinking-display";
+import { formatThinkingForDisplay, hasDisplayableThinking } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import { type SideAnswerSecrets, sideMarkdown } from "./btw-answer";
 import "../../styles/messages/thinking";
 

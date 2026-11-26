@@ -1,10 +1,9 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { batch } from "@oh-my-pi/pi-tui";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
-import type { AssistantView } from "../types";
+import { batch, type Signal } from "../reactive";
+import { formatThinkingForDisplay, hasDisplayableThinking } from "./thinking-display";
 
 export const STREAMING_REVEAL_FRAME_MS = 1000 / 30;
 export const MIN_STEP = 3;
@@ -13,7 +12,10 @@ export const CATCHUP_FRAMES = 8;
 type AssistantContentBlock = AssistantMessage["content"][number];
 type DisplayThinkingContentBlock = Extract<AssistantContentBlock, { type: "thinking" }> & { rawThinking?: string };
 /** Where the reveal draws: the streaming reply's signals (each frame is a transient update). */
-type StreamingRevealTarget = Pick<AssistantView, "message" | "transient">;
+export interface StreamingRevealTarget {
+	readonly message: Signal<AssistantMessage | undefined>;
+	readonly transient: Signal<boolean>;
+}
 type GraphemeCounter = (index: number, text: string) => number;
 type GraphemeSlicer = (index: number, text: string, units: number) => string;
 

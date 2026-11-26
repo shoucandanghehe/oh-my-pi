@@ -127,13 +127,14 @@ export class ViewList<T extends ViewEntry = ViewEntry> {
 		this.#changed();
 	}
 
-	/** Move listed `entry` to the end, keeping it mounted. */
-	move(entry: T): void {
+	/** Move listed `entry` before `anchor`, or to the end, keeping it mounted. */
+	move(entry: T, anchor?: T): void {
 		const index = this.#list.indexOf(entry);
-		if (index < 0) return;
+		if (index < 0 || entry === anchor) return;
 		const list = this.#writable();
 		list.splice(index, 1);
-		list.push(entry);
+		const target = anchor === undefined ? -1 : list.indexOf(anchor);
+		list.splice(target < 0 ? list.length : target, 0, entry);
 		this.#changed();
 	}
 
