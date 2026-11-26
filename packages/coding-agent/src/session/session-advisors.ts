@@ -557,7 +557,7 @@ export interface SessionAdvisorsHost {
 	/** `options` reporting latches flipped in {@link providerSessionState} to the session (`AgentSession.observeProviderLatches`). */
 	observeProviderLatches(options: SimpleStreamOptions): SimpleStreamOptions;
 	/** Per-model WebSocket preference from the live transport settings (Codex and standard Responses). */
-	preferWebsockets(model: Model): boolean | undefined;
+	preferWebsockets(model: Model): SimpleStreamOptions["preferWebsockets"];
 	onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
