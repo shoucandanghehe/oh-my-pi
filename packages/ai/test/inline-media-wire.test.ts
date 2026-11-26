@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { validateContextMedia } from "@oh-my-pi/pi-ai/media-input";
 import { convertInteractionSteps } from "@oh-my-pi/pi-ai/providers/google-interactions";
 import { convertMessages as convertGoogle } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { convertMessages as convertCompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
@@ -17,7 +18,7 @@ const VIDEO: UserContentBlock = {
 };
 
 function model<T extends Api>(api: T, input: Model["input"]): Model<T> {
-	return { ...testModel(api, "host", "m", { baseUrl: "https://example.com", reasoning: false }), input };
+	return testModel(api, "host", "m", { baseUrl: "https://example.com", reasoning: false, input });
 }
 
 /** Two parallel tool calls whose first result carries `media`, after a user turn that carries it too. */
@@ -37,7 +38,8 @@ function context(target: Model, media: UserContentBlock[]): Context {
 describe("inline audio and video on the wire", () => {
 	it("Gemini gets clips inline, those of tool results after the whole batch", () => {
 		const target = model("google-generative-ai", ["text", "image", "audio", "video"]);
-		const contents = convertGoogle(target, context(target, [AUDIO, VIDEO]));
+		const history = context(target, [AUDIO, VIDEO]);
+		const contents = convertGoogle(validateContextMedia(target, history), history);
 		const clips = [
 			{ inlineData: { mimeType: "audio/mpeg", data: "QVVESU8=" } },
 			{ inlineData: { mimeType: "video/mp4", data: "VklERU8=" } },
@@ -52,7 +54,8 @@ describe("inline audio and video on the wire", () => {
 
 	it("Interactions gets the same as user input steps", () => {
 		const target = model("google-interactions", ["text", "image", "audio", "video"]);
-		const steps = convertInteractionSteps(target, context(target, [AUDIO, VIDEO]));
+		const history = context(target, [AUDIO, VIDEO]);
+		const steps = convertInteractionSteps(validateContextMedia(target, history), history);
 		const clips = [
 			{ type: "audio", mime_type: "audio/mpeg", data: "QVVESU8=" },
 			{ type: "video", mime_type: "video/mp4", data: "VklERU8=" },
@@ -67,7 +70,8 @@ describe("inline audio and video on the wire", () => {
 
 	it("Chat Completions gets video_url and input_audio", () => {
 		const target = model("openai-completions", ["text", "image", "audio", "video"]);
-		const messages = convertCompletions(target, context(target, [AUDIO, VIDEO]), target.compat);
+		const history = context(target, [AUDIO, VIDEO]);
+		const messages = convertCompletions(validateContextMedia(target, history), history, target.compat);
 		const clips = [
 			{ type: "input_audio", input_audio: { data: "QVVESU8=", format: "mp3" } },
 			{ type: "video_url", video_url: { url: "data:video/mp4;base64,VklERU8=" } },
@@ -82,14 +86,15 @@ describe("inline audio and video on the wire", () => {
 	it("a model without audio or video gets the contact sheet and a note, never the bytes", () => {
 		for (const api of ["google-generative-ai", "openai-completions"] as const) {
 			const target = model(api, ["text", "image"]);
+			const retained = context(target, [{ ...AUDIO, sourcePath: "local://clip.mp3" }, VIDEO]);
 			const sent = JSON.stringify(
 				target.api === "openai-completions"
 					? convertCompletions(
 							target as Model<"openai-completions">,
-							context(target, [AUDIO, VIDEO]),
+							retained,
 							(target as Model<"openai-completions">).compat,
 						)
-					: convertGoogle(target as Model<"google-generative-ai">, context(target, [AUDIO, VIDEO])),
+					: convertGoogle(target as Model<"google-generative-ai">, retained),
 			);
 			expect(sent).toContain("U0hFRVQ=");
 			expect(sent).toContain(JSON.stringify(NON_AUDIO_PLACEHOLDER).slice(1, -1));

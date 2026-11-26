@@ -236,6 +236,11 @@ function toolResultValue(content: readonly UserContentBlock[], supportsImages: b
 export function convertInteractionSteps(model: Model<"google-interactions">, context: Context): InteractionStep[] {
 	const supportsImages = model.input.includes("image");
 	const inlineMedia = { audio: sendsAudioInputOnWire(model), video: sendsVideoInputOnWire(model) };
+	const toolMedia = {
+		audio: sendsAudioInputOnWire(model, model.toolResultInput),
+		video: sendsVideoInputOnWire(model, model.toolResultInput),
+	};
+	const toolImages = (model.toolResultInput ?? model.input).includes("image");
 	const steps: InteractionStep[] = [];
 	// Audio and video of a batch of tool results follow it in one user step.
 	let clips: InteractionContent[] = [];
@@ -252,14 +257,14 @@ export function convertInteractionSteps(model: Model<"google-interactions">, con
 			continue;
 		}
 		if (msg.role === "toolResult") {
-			const content = flattenFallbackMediaBlocks(msg.content, inlineMedia);
+			const content = flattenFallbackMediaBlocks(msg.content, toolMedia);
 			const attached = content.filter(item => item.type === "audio" || item.type === "video");
 			clips.push(...attached.map(clipContent));
 			steps.push({
 				type: "function_result",
 				call_id: msg.toolCallId,
 				name: msg.toolName,
-				result: toolResultValue(content, supportsImages) || (attached.length > 0 ? "(see attached media)" : ""),
+				result: toolResultValue(content, toolImages) || (attached.length > 0 ? "(see attached media)" : ""),
 				is_error: msg.isError,
 			});
 			continue;
@@ -324,7 +329,7 @@ export function buildInteractionsRequest(
 	const streamCallArguments =
 		tools && toolChoice !== "none" && options.streamFunctionCallArguments && model.compat.streamFunctionCallArguments;
 	return {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		store: false,
 		stream: true,
 		...(systemPrompts.length > 0 ? { system_instruction: systemPrompts.join("\n\n") } : {}),

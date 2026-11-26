@@ -116,9 +116,11 @@ const assistant = (content: AssistantMessage["content"], extra: Partial<Assistan
 const OPENAI_TURN: Partial<AssistantMessage> = { api: "openai-responses", provider: "openai", model: "gpt-5.2" };
 
 function parts(context: Context): (TextContent | ImageContent)[] {
-	return context.messages.flatMap((message): readonly unknown[] =>
-		typeof message.content === "string" ? [text(message.content)] : message.content,
-	) as (TextContent | ImageContent)[];
+	return context.messages.flatMap(message =>
+		typeof message.content === "string"
+			? [text(message.content)]
+			: message.content.filter(part => part.type === "text" || part.type === "image"),
+	);
 }
 const imageData = (context: Context) => parts(context).flatMap(part => (part.type === "image" ? [part.data] : []));
 const textData = (context: Context) => parts(context).flatMap(part => (part.type === "text" ? [part.text] : []));

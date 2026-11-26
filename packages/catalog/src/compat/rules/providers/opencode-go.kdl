@@ -85,6 +85,9 @@ provider "opencode-go" {
 	models "glm-5.3-flash" {
 		input-modalities "text" "image" "video"
 	}
+	models "kimi-k3" "kimi-k3.1-pro" {
+		input-modalities "text" "image"
+	}
 	// Replaces the OpenCode reasoning-model whenThinking fallback object.
 	when-thinking {
 		requires-reasoning-content-for-tool-calls #true

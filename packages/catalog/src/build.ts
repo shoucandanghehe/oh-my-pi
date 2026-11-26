@@ -10,6 +10,7 @@
 import rules from "./compat/rules.json" with { type: "json" };
 import { resolveDiscoveryApi, resolveModelPolicy } from "./compat/resolve";
 import type { ModelIdentity } from "./compat/types";
+import { resolveEffectiveMediaCapabilities } from "./media-capabilities";
 import { resolveModelTokenizer } from "./model-tokenizer";
 import {
 	applyDueDatedCostCard,
@@ -88,6 +89,7 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 	else if (catalog.hostedImage === false) delete model.hostedImage;
 	if (typeof catalog.imageModel === "string") model.imageModel = catalog.imageModel;
 	else if (catalog.imageModel === false) delete model.imageModel;
+	if (catalog.imageEditFormat === "multipart") model.imageEditFormat = "multipart";
 	const serviceTierCost = objectPayload(catalog.serviceTierCost);
 	if (serviceTierCost !== undefined) {
 		const flex = numberField(serviceTierCost, "flex");
@@ -466,6 +468,7 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	const supportsComputerUseConfig = explicitComputerUseConfig(spec);
 	const model: Model<TApi> = {
 		...spec,
+		input: spec.vendorInput ?? spec.input,
 		// Missing evidence may produce a provisional ladder; reviewed neutral
 		// upgrades may repair stale capability data.
 		reasoning: spec.reasoning === true || policy.thinking !== undefined,
@@ -489,8 +492,13 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	}
 	// Configured kinds and lifetimes replace catalog values rather than merging with them.
 	if (spec.kindConfig !== undefined) model.kind = spec.kindConfig;
-	// An extension may declare `input: null`, which leaves it unset.
-	if (spec.inputConfig) model.input = spec.inputConfig;
 	if (spec.promptCacheConfig !== undefined) model.promptCache = { ...spec.promptCacheConfig };
+	// Configured input replaces every route's evidence, never its encoder limits.
+	if (spec.inputConfig) delete model.vendorInputByWireModel;
+	const vendorInput = [...(spec.inputConfig ?? model.input)];
+	const effective = resolveEffectiveMediaCapabilities(model.api, vendorInput);
+	model.vendorInput = vendorInput;
+	model.input = [...effective.input];
+	model.toolResultInput = [...effective.toolResultInput];
 	return model;
 }

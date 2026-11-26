@@ -835,7 +835,7 @@ interface ModelListRow {
 	display_name: string;
 	context_length?: number;
 	max_output_tokens?: number;
-	input_modalities: ("text" | "image" | "audio")[];
+	input_modalities: Model["input"];
 	supports_tools?: boolean;
 }
 

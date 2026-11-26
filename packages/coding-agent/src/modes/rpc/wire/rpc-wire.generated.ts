@@ -36,16 +36,34 @@ export interface ImageContent {
 	providerFile?: Record<string, unknown>;
 }
 
+export interface AudioFormat {
+	type: string;
+	sampleRate?: number;
+}
+
 /** Inline audio attachment carried in user or tool-result messages. */
 export interface AudioContent {
 	type: "audio";
 	/** Base64-encoded audio bytes. */
 	data: string;
 	mimeType: string;
-	format?: string;
+	format?: AudioFormat | string;
 	sampleRate?: number;
 	durationSeconds?: number;
 	sourcePath?: string;
+}
+
+/** Video attachment: inline `data` or a client reference with `videoId` and `sourcePath`. */
+export interface VideoContent {
+	type: "video";
+	mimeType: string;
+	/** Base64-encoded video bytes for inline video. */
+	data?: string;
+	/** Client identifier for a video_read reference. */
+	videoId?: string;
+	sourcePath?: string;
+	preview?: ImageContent;
+	metadata?: Record<string, unknown>;
 }
 
 export interface ToolCall {
@@ -72,7 +90,7 @@ export interface AnthropicServerToolContent {
 	block: Record<string, unknown>;
 }
 
-export type UserContent = TextContent | ImageContent | AudioContent;
+export type UserContent = TextContent | ImageContent | AudioContent | VideoContent;
 
 /** Message content: plain text or content blocks. */
 export type MessageContent = string | UserContent[];
@@ -238,13 +256,17 @@ export interface CompactionSummaryMessage {
 	providerPayload?: Record<string, unknown>;
 }
 
+export type FileMentionMedia = ImageContent | AudioContent | VideoContent;
+
 export interface FileMentionItem {
 	path: string;
 	content: string;
 	lineCount?: number;
 	byteSize?: number;
 	skippedReason?: "tooLarge" | "binary";
-	image?: ImageContent;
+	image?: FileMentionMedia;
+	audio?: AudioContent;
+	video?: VideoContent;
 }
 
 export interface FileMentionMessage {
@@ -758,8 +780,14 @@ export interface RemoveQueuedMessageResult {
 	removed: boolean;
 	/** The removed message's images, so the client can restore them with its text. */
 	images?: ImageContent[];
+	audio?: AudioContent[];
+	video?: VideoContent[];
 	/** Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened. */
 	imagesDropped?: boolean;
+	/** Only ever `true`: the audio exceeded the transport limit and was omitted; the removal still happened. */
+	audioDropped?: boolean;
+	/** Only ever `true`: the video exceeded the transport limit and was omitted; the removal still happened. */
+	videoDropped?: boolean;
 }
 
 export interface PromoteQueuedMessageResult {
@@ -771,7 +799,10 @@ export interface RestoredQueuedMessage {
 	text: string;
 	richText?: unknown;
 	images?: ImageContent[];
+	audio?: AudioContent[];
+	/** Legacy spelling of `audio` on restored queue entries. */
 	audios?: AudioContent[];
+	video?: VideoContent[];
 }
 
 /** User-authored queued input withdrawn before the abort, oldest first. */
@@ -780,7 +811,7 @@ export interface AbortAndRestoreQueueResult {
 	followUp: RestoredQueuedMessage[];
 	/** Only ever `true`: the full result exceeded the transport limit and every `images` was omitted. */
 	imagesDropped?: boolean;
-	/** Only ever `true`: even the text-only result exceeded the limit, so only an oldest-first prefix is listed. */
+	/** Only ever `true`: the remaining result exceeded the limit, so only an oldest-first prefix is listed. */
 	truncated?: boolean;
 }
 

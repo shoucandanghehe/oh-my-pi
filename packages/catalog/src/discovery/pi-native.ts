@@ -91,7 +91,7 @@ function pickPiNativeSpec(spec: PiNativeModelSpec): PiNativeModelSpec {
  * row values: the client may not have the rules.
  */
 export function toPiNativeModelSpec(model: Model<Api>): PiNativeModelSpec {
-	const spec = pickPiNativeSpec(toModelSpec(model));
+	const spec = pickPiNativeSpec({ ...toModelSpec(model), input: model.input });
 	spec.sideTurnCache = assignedSideTurnCache(model);
 	spec.handoffSession = assignedHandoffSession(model);
 	// The lane's routes stay on the gateway; clients only need to know `/fast` works.

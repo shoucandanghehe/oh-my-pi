@@ -3,7 +3,7 @@ import { compareRevision, parseRevision } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { Effort } from "../effort";
 import { getBundledModel, getBundledModels } from "../models";
-import type { FetchImpl, ModelSpec } from "../types";
+import { type FetchImpl, INPUT_MODALITIES, type InputModality, type ModelSpec } from "../types";
 import { discoveryFetch, isRecord, parseServiceTierIds } from "../utils";
 import { CODEX_BASE_URL, isOfficialCodexApiUrl, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
 import { getCodexClientVersion } from "../wire/codex-version";
@@ -313,7 +313,7 @@ interface ParsedCodexModelEntry {
 	reasoning: boolean | undefined;
 	supportsPersistentThinking?: boolean;
 	persistentTurnBudget: ModelSpec["persistentTurnBudget"];
-	input: ("text" | "image" | "audio")[];
+	input: InputModality[];
 	preferWebsockets: boolean;
 	useResponsesLite: boolean;
 	priority: number;
@@ -432,6 +432,7 @@ function buildNormalizedCodexModel(
 			// Codex discovery omits pricing; documented subscription credit-equivalent
 			// rates are rule-owned (`providers/openai-codex.kdl`) and applied at build time.
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			vendorInput: parsed.input,
 			remoteCompaction: CODEX_REMOTE_COMPACTION,
 			contextWindow,
 			...(parsed.maxContextWindow !== null ? { maxContextWindow: parsed.maxContextWindow } : {}),
@@ -475,25 +476,14 @@ function parsePersistentTurnBudget(messages: unknown): ModelSpec["persistentTurn
 	return { budgetSeconds, ...(isPositiveU32(refresh) && { refreshIntervalSeconds: refresh }) };
 }
 
-function normalizeInputModalities(inputModalities: unknown): ("text" | "image" | "audio")[] {
+function normalizeInputModalities(inputModalities: unknown): InputModality[] {
 	if (!Array.isArray(inputModalities)) {
 		return ["text", "image"];
 	}
 
-	const set = new Set<"text" | "image" | "audio">();
-	for (const modality of inputModalities) {
-		const normalized = toNonEmptyString(modality)?.toLowerCase();
-		if (normalized === "text" || normalized === "image" || normalized === "audio") {
-			set.add(normalized);
-		}
-	}
-
-	if (set.size === 0) {
-		return ["text", "image"];
-	}
-
-	const canonical: ("text" | "image" | "audio")[] = ["text", "image", "audio"];
-	return canonical.filter(modality => set.has(modality));
+	const normalized = inputModalities.map(value => toNonEmptyString(value)?.toLowerCase());
+	const input = INPUT_MODALITIES.filter(modality => normalized.includes(modality));
+	return input.length > 0 ? input : ["text", "image"];
 }
 
 function getResponseEtag(headers: Headers): string | undefined {

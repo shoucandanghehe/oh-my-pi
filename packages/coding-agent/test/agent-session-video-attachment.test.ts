@@ -49,6 +49,18 @@ it("removes a queued video contact sheet and its private source path before deli
 	]);
 });
 
+it("restores an audio-only follow-up with the recording atom the editor needs to resend it", async () => {
+	const { session } = h.create();
+	const recording = { type: "audio", mimeType: "audio/wav", data: "UklGRg==" } as const;
+	await session.withQueueDrainPaused(async () => {
+		await session.followUp("", undefined, { audios: [recording] });
+		expect(session.popLastQueuedMessage()).toMatchObject({
+			richText: [{ type: "audio", n: 1 }],
+			audio: [recording],
+		});
+	});
+});
+
 it.each(["pop", "clear"] as const)(
 	"%s removes a queued video's hidden path with the restored prompt",
 	async operation => {

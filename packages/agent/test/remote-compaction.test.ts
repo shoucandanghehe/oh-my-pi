@@ -461,6 +461,80 @@ async function withCodexSocketServer(
 	}
 }
 
+describe("buildOpenAiNativeHistory media", () => {
+	const audioModel = makeOpenAiModel({ id: "audio-model", input: ["text", "audio"] });
+
+	test("encodes audio in place only for a capable compaction route", () => {
+		const message: UserMessage = {
+			role: "user",
+			content: [
+				{ type: "text", text: "before" },
+				{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
+				{ type: "text", text: "after" },
+			],
+			timestamp: 1,
+		};
+		expect(buildOpenAiNativeHistory([message], audioModel)[0]?.content).toEqual([
+			{ type: "input_text", text: "before" },
+			{ type: "input_audio", audio_url: "data:audio/wav;base64,UklGRg==" },
+			{ type: "input_text", text: "after" },
+		]);
+		const textRoute: Model = {
+			...audioModel,
+			remoteCompaction: { enabled: true, model: "text-only" },
+			vendorInputByWireModel: { "text-only": ["text"] },
+		};
+		expect(() => buildOpenAiNativeHistory([message], textRoute)).toThrow(AIError.UnsupportedMediaError);
+	});
+
+	test("hoists tool audio after the entire batch and respects independent tool-result restrictions", () => {
+		const audio = toolResultMsg("call_audio|fc_audio", [{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" }]);
+		const history = buildOpenAiNativeHistory(
+			[
+				assistantMsg([
+					{ type: "toolCall", id: audio.toolCallId, name: "read", arguments: {} },
+					{ type: "toolCall", id: "call_text|fc_text", name: "read", arguments: {} },
+				]),
+				audio,
+				toolResultMsg("call_text|fc_text", [{ type: "text", text: "done" }]),
+			],
+			audioModel,
+		);
+		expect(history.slice(-3)).toMatchObject([
+			{ type: "function_call_output", call_id: "call_audio" },
+			{ type: "function_call_output", call_id: "call_text" },
+			{
+				role: "user",
+				content: [{ type: "input_text" }, { type: "input_audio", audio_url: "data:audio/wav;base64,UklGRg==" }],
+			},
+		]);
+		expect(() => buildOpenAiNativeHistory([audio], { ...audioModel, toolResultInput: ["text"] })).toThrow(
+			AIError.UnsupportedMediaError,
+		);
+	});
+
+	test("replays a client video by id or as its preview without treating it as inline video", () => {
+		const message: UserMessage = {
+			role: "user",
+			content: [
+				{
+					type: "video",
+					videoId: "clip",
+					sourcePath: "local://clip.mp4",
+					mimeType: "video/mp4",
+					preview: { type: "image", mimeType: "image/png", data: "YWJj" },
+				},
+			],
+			timestamp: 1,
+		};
+		const model = makeOpenAiModel({ input: ["text", "image"] });
+		const replay = (supportsVideoRead: boolean) =>
+			buildOpenAiNativeHistory([message], { ...model, compat: { ...model.compat, supportsVideoRead } })[0]?.content;
+		expect(replay(true)).toEqual([{ type: "input_video_reference", execution: "client", video_id: "clip" }]);
+		expect(replay(false)).toEqual([{ type: "input_image", image_url: "data:image/png;base64,YWJj", detail: "auto" }]);
+	});
+});
+
 // Codex carries native responses-API items on `providerPayload`. The history
 // builder reads call ids from there (not the message content blocks), so each
 // turn pairs a content `toolCall` (kept by `transformMessages` so the matching
@@ -1979,7 +2053,7 @@ describe("requestCompactionV2Streaming", () => {
 		}
 	});
 
-	test("Codex V2 compaction refuses SSE replay on post-send WS drop when images are present, but replays text-only", async () => {
+	test("Codex V2 compaction refuses SSE replay after a WS drop with images or audio, but replays text-only", async () => {
 		let wsMessages = 0;
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
@@ -2007,34 +2081,37 @@ describe("requestCompactionV2Streaming", () => {
 				remoteCompaction: { enabled: true, api: "openai-codex-responses", v2StreamingEnabled: true },
 			});
 
-			// 1. With an image in history: post-send WS drop must reject without SSE replay.
-			const imageFetch = recordFetch(() => compactionSse("should-not-replay"));
-			const imageReq = buildCompactionV2Request(
-				model,
+			const media = [
 				{
-					model: model.id,
-					instructions: "sys",
-					input: [
-						{
-							type: "function_call_output",
-							call_id: "c1",
-							output: [{ type: "input_image", image_url: "data:image/png;base64,AA==" }],
-						},
-					],
+					type: "function_call_output",
+					call_id: "c1",
+					output: [{ type: "input_image", image_url: "data:image/png;base64,AA==" }],
 				},
-				{ sessionId: "codex-ws-postsend-images" },
-			);
-			await expect(
-				requestCompactionV2Streaming(model, "test-key", imageReq, undefined, {
-					fetch: imageFetch.fetch,
-					preferWebsockets: true,
-					providerSessionState,
-					isolateCompactionTransport: true,
-					codexCompaction: TEST_CODEX_COMPACTION,
-				}),
-			).rejects.toThrow();
-			expect(wsMessages).toBe(1);
-			expect(imageFetch.requests).toHaveLength(0);
+				{
+					type: "message",
+					role: "user",
+					content: [{ type: "input_audio", input_audio: { data: "AAAA", format: "wav" } }],
+				},
+			];
+			for (const [index, item] of media.entries()) {
+				const fallback = recordFetch(() => compactionSse("should-not-replay"));
+				const request = buildCompactionV2Request(
+					model,
+					{ model: model.id, instructions: "sys", input: [item] },
+					{ sessionId: `codex-ws-postsend-media-${index}` },
+				);
+				await expect(
+					requestCompactionV2Streaming(model, "test-key", request, undefined, {
+						fetch: fallback.fetch,
+						preferWebsockets: true,
+						providerSessionState,
+						isolateCompactionTransport: true,
+						codexCompaction: TEST_CODEX_COMPACTION,
+					}),
+				).rejects.toThrow();
+				expect(wsMessages).toBe(index + 1);
+				expect(fallback.requests).toHaveLength(0);
+			}
 
 			// 2. Text-only history: post-send WS drop replays cleanly over SSE.
 			const textFetch = recordFetch(() => compactionSse("enc-codex-text-replayed"));
@@ -2050,7 +2127,7 @@ describe("requestCompactionV2Streaming", () => {
 				isolateCompactionTransport: true,
 				codexCompaction: TEST_CODEX_COMPACTION,
 			});
-			expect(wsMessages).toBe(2);
+			expect(wsMessages).toBe(3);
 			expect(textFetch.requests).toHaveLength(1);
 			expect(replayed.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-codex-text-replayed" });
 		} finally {
@@ -4715,6 +4792,26 @@ describe("compact() remote compaction", () => {
 			"Remote compaction failed",
 		);
 		expect(completeSpy).not.toHaveBeenCalled();
+	});
+
+	test.each(["v1", "v2", "codex-v2"])("falls back locally when %s cannot encode user video", async protocol => {
+		const completeSpy = mockLocalSummary();
+		const { preparation, model } = protocolCase(
+			protocol,
+			{
+				messagesToSummarize: [
+					{ role: "user", content: [{ type: "video", data: "YQ==", mimeType: "video/mp4" }], timestamp: 1 },
+				],
+			},
+			{ input: ["text", "video"] },
+		);
+		const { fetch, requests } = recordFetch(() => new Response());
+
+		const result = await runCompact(preparation, model, { fetch });
+
+		expect(result.summary).toContain("local summary");
+		expect(completeSpy).toHaveBeenCalled();
+		expect(requests).toEqual([]);
 	});
 });
 

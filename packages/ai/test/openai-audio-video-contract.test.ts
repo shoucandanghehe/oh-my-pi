@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { validateContextMedia } from "@oh-my-pi/pi-ai/media-input";
 import {
 	buildTransformedCodexRequestBody,
 	convertCodexResponsesMessages,
 	convertOpenAICodexResponsesTools,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { buildParams, getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { ResponseInput, ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { buildResponsesInput, processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { flattenFallbackMediaBlocks, NON_AUDIO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -161,7 +162,7 @@ describe("Stencil Cloud audio requests", () => {
 
 	test("Chat Completions sends WAV in the prompt and MP3 tool audio after the tool message", () => {
 		const chat = asChatModel(astra);
-		const wire = convertMessages(chat, audioHistory(chat), chat.compat);
+		const wire = convertMessages(validateContextMedia(chat, audioHistory(chat)), audioHistory(chat), chat.compat);
 		expect(wire.map(message => message.role)).toEqual(["user", "assistant", "tool", "user"]);
 		expect(wire[0]).toMatchObject({
 			content: expect.arrayContaining([
@@ -214,7 +215,7 @@ describe("OpenAI Responses native audio inputs", () => {
 			],
 		};
 		const { params } = buildParams(
-			astraResponses,
+			validateContextMedia(astraResponses, context),
 			context,
 			{ promptCache: { mode: "explicit", breakpoint: "message-boundaries" } },
 			undefined,
@@ -234,7 +235,7 @@ describe("OpenAI Responses native audio inputs", () => {
 			],
 		});
 
-		const codexInput = convertCodexResponsesMessages(astraCodex, context);
+		const codexInput = convertCodexResponsesMessages(validateContextMedia(astraCodex, context), context);
 		expect(codexInput).toContainEqual({
 			role: "user",
 			content: [
@@ -284,7 +285,7 @@ describe("OpenAI Responses native audio inputs", () => {
 			tools: [readTool, videoReadTool],
 		};
 
-		const { params } = buildParams(astraResponses, context, undefined, undefined);
+		const { params } = buildParams(validateContextMedia(astraResponses, context), context, undefined, undefined);
 		const input = params.input as ResponseInput;
 		const types = input.map(item => ("type" in item && item.type ? item.type : "role" in item ? item.role : ""));
 		// Both function_call_outputs stay contiguous right after both function_calls; hoisted user media follows them.
@@ -324,7 +325,14 @@ describe("OpenAI Responses client-side video_read contract", () => {
 			messages: [{ role: "user", content: [{ type: "text", text: "What happens?" }, SAMPLE_VIDEO], timestamp: 1 }],
 			tools: [readTool, videoReadTool],
 		};
-		const { params: videoParams } = buildParams(astraResponses, videoContext, undefined, undefined);
+		const session = getOpenAIResponsesProviderSessionState(astraResponses, new Map());
+		const options = { sessionId: "video-rewind" };
+		const { params: videoParams } = buildParams(
+			validateContextMedia(astraResponses, videoContext),
+			videoContext,
+			options,
+			session,
+		);
 		expect(videoParams.tools).toContainEqual({ type: "video_read", execution: "client" });
 		expect(videoParams.input).toContainEqual({
 			role: "user",
@@ -335,6 +343,9 @@ describe("OpenAI Responses client-side video_read contract", () => {
 		});
 		// Native video_read turns do not waste tokens on the contact-sheet fallback preview.
 		expect(JSON.stringify(videoParams.input)).not.toContain("input_image");
+		// The session's tool planner must not retain the video_read declaration after a history rewind.
+		const { params: rewound } = buildParams(astraResponses, textOnlyContext, options, session);
+		expect(JSON.stringify([rewound.tools, rewound.input])).not.toContain("video_read");
 
 		// Codex never declares video_read (its backend rejects the tool type) and
 		// sends the contact-sheet preview instead of a video reference.
@@ -342,7 +353,11 @@ describe("OpenAI Responses client-side video_read contract", () => {
 			type: "video_read",
 			execution: "client",
 		});
-		const codexBody = await buildTransformedCodexRequestBody(astraCodex, videoContext, undefined);
+		const codexBody = await buildTransformedCodexRequestBody(
+			validateContextMedia(astraCodex, videoContext),
+			videoContext,
+			undefined,
+		);
 		expect(JSON.stringify(codexBody.tools)).not.toContain("video_read");
 		expect(JSON.stringify(codexBody.input)).not.toContain("input_video_reference");
 		expect(JSON.stringify(codexBody.input)).toContain("input_image");

@@ -161,7 +161,7 @@ function shouldUseCodexProviderTransport(model: Model): model is Model<"openai-c
 }
 
 /**
- * True when any serialized Responses input item carries an image or file block.
+ * True when any serialized Responses input item carries binary media.
  * OpenAI encodes tool/user images differently between WebSocket and HTTP, so
  * replaying a post-send WS drop over HTTP would bust the cached prefix when
  * images are present; text-only histories replay over HTTP cleanly for UX.
@@ -172,7 +172,8 @@ function compactionInputHasBinaryMedia(input: unknown): boolean {
 		if (item === null || typeof item !== "object") continue;
 		const record = item as Record<string, unknown>;
 		const type = record.type;
-		if (type === "input_image" || type === "input_file" || type === "computer_screenshot") return true;
+		if (type === "input_image" || type === "input_audio" || type === "input_file" || type === "computer_screenshot")
+			return true;
 		if (Array.isArray(record.content) && compactionInputHasBinaryMedia(record.content)) return true;
 		if (Array.isArray(record.output) && compactionInputHasBinaryMedia(record.output)) return true;
 		if (record.output !== null && typeof record.output === "object" && !Array.isArray(record.output)) {

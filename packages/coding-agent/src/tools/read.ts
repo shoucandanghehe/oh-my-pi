@@ -13,6 +13,13 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
+	base64Length,
+	inlineMediaBudget,
+	sendsAudioInputOnWire,
+	sendsImageInputOnWire,
+	sendsVideoInputOnWire,
+} from "@oh-my-pi/pi-ai/providers/vision-guard";
+import {
 	BINARY_SNIFF_BYTES,
 	type ImageMetadata,
 	IMAGE_METADATA_HEADER_BYTES,
@@ -157,6 +164,7 @@ import {
 	splitPdfImageReadPath,
 } from "./read-pdf";
 import { ternShowsMedia } from "./tern-media";
+import { supportsVideoRead } from "./video-read";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import {
 	VideoError,
@@ -177,9 +185,7 @@ import {
 import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent, probeAudio } from "../utils/audio";
 import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
-import { base64Length, inlineMediaBudget, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { takesVideoReferences } from "../session/messages";
 import {
 	isMultiRange,
 	isRawSelector,
@@ -1515,12 +1521,12 @@ function repeatReadNotice(
 		hash = Bun.hash.wyhash(content.type, hash);
 		if (content.type === "text") {
 			hash = Bun.hash.wyhash(content.text, hash);
-		} else if (content.type === "image" || content.type === "audio") {
-			hash = Bun.hash.wyhash(content.mimeType, hash);
-			hash = Bun.hash.wyhash(content.data, hash);
-		} else if (content.type === "video") {
+		} else if (content.type === "video" && "videoId" in content) {
 			// The id tracks the file's revision, so it covers the source and preview.
 			hash = Bun.hash.wyhash(content.videoId, hash);
+		} else if (content.type === "image" || content.type === "audio" || content.type === "video") {
+			hash = Bun.hash.wyhash(content.mimeType, hash);
+			hash = Bun.hash.wyhash(content.data, hash);
 		}
 	}
 	const entry = tracker.get(path);
@@ -1797,11 +1803,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		return videoSplit;
 	}
 
-	/**
-	 * Read a video file as a contact-sheet preview grid (bare read) or a single
-	 * frame (`:412` frame index, `:1h5m42s`/`:90s` timestamp). Both ride the
-	 * image pipeline so model context sees real pixels plus a metadata block.
-	 */
 	async #readAudioFile(
 		absolutePath: string,
 		fileSize: number,
@@ -1824,7 +1825,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		const detailsLine = formatAudioDetails(resolvedDisplayPath, meta, fileSize, mimeType);
 		const activeModel = this.session.getActiveModel?.();
-		const supportsAudio = activeModel?.input.includes("audio") === true;
+		const supportsAudio = activeModel && sendsAudioInputOnWire(activeModel, activeModel.toolResultInput);
 		if (!supportsAudio) {
 			return toolResult<ReadToolDetails>({
 				resolvedPath: absolutePath,
@@ -1862,6 +1863,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 	}
 
+	/** Videos and clips can be read by reference, inlined on request, or previewed as a contact sheet. */
 	async #readVideoFile(
 		sourceFile: string,
 		sel: string | undefined,
@@ -1898,7 +1900,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, range, signal, url);
 		}
 		const activeModel = this.session.getActiveModel?.();
-		const inline = activeModel !== undefined && sendsVideoInputOnWire(activeModel);
+		const native = supportsVideoRead(activeModel);
+		const inline =
+			activeModel !== undefined && !native && sendsVideoInputOnWire(activeModel, activeModel.toolResultInput);
 		const inlineBudget = inline ? inlineMediaBudget(activeModel) : Infinity;
 		const frame = selector?.kind === "range" ? null : selector;
 		// A clip, or a container the model cannot read, becomes an MP4 the rest of this read works on.
@@ -1925,7 +1929,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const sizeNote = fits
 			? ""
 			: "\nToo large to send as video: read a shorter clip with :<start>-<end> (e.g. :0-60).";
-		if (activeModel && takesVideoReferences(activeModel) && frame === null && fits) {
+		if ((native || inline) && frame === null && fits) {
 			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
 			if ((tmp || url) && !kept) throw new ToolError("The video could not be stored in the session.");
 			const sourcePath = kept?.url ?? absolutePath;
@@ -1969,7 +1973,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				.sourcePath(sourceFile)
 				.done();
 		}
-		if (!(activeModel?.input.includes("image") ?? true)) {
+		if (activeModel && !sendsImageInputOnWire(activeModel, activeModel.toolResultInput)) {
 			const hint =
 				"\n\nIf you want to see the video, read a frame with " +
 				`${filePath}:<timestamp> (e.g. :0:05) or ${filePath}:<frame> (e.g. :412).`;
@@ -2040,8 +2044,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	#fetchableMedia(): FetchMediaKinds {
 		const model = this.session.getActiveModel?.();
 		return {
-			audio: model?.input.includes("audio") === true,
-			video: model !== undefined && takesVideoReferences(model),
+			audio: model !== undefined && sendsAudioInputOnWire(model, model.toolResultInput),
+			video:
+				model !== undefined &&
+				(supportsVideoRead(model) || sendsVideoInputOnWire(model, model.toolResultInput)),
 		};
 	}
 
@@ -2114,7 +2120,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}): Promise<{ content: Array<TextContent | ImageContent>; details: ReadToolDetails; sourcePath: string }> {
 		const { readPath, absolutePath, mimeType, imageMetadata, fileSize, imageKind, question, questionPath, signal } =
 			options;
-		if (!question && !(this.session.getActiveModel?.()?.input.includes("image") ?? true)) {
+		const activeModel = this.session.getActiveModel?.();
+		const canSee = activeModel && sendsImageInputOnWire(activeModel, activeModel.toolResultInput);
+		if (!question && canSee === false) {
 			const outputMime = imageMetadata?.mimeType ?? mimeType;
 			const imageQuestionPath = questionPath ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
 			const metadataLines = [

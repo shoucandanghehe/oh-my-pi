@@ -97,6 +97,27 @@ describe("ModelsConfigSchema model fields", () => {
 	});
 });
 
+test.each(["supportsConfigurationUpdate", "supportsMidConversationToolChanges"] as const)(
+	"keeps each boolean Responses compatibility override (%s)",
+	key => {
+		for (const value of [false, true]) {
+			const checked = ModelsConfigSchema(
+				providerWith({ api: "openai-responses", compat: { [key]: value }, models: [{ id: "m" }] }),
+			);
+			if (checked instanceof OmpErrors) throw new Error(checked.summary);
+			expect(checked.providers?.p?.compat?.[key]).toBe(value);
+		}
+	},
+);
+
+test("keeps an explicit stripImageInput opt-out", () => {
+	const checked = getModelsConfigSchema()(
+		providerWith({ api: "openai-completions", models: [{ id: "m", compat: { stripImageInput: false } }] }),
+	);
+	if (checked instanceof OmpErrors) throw new Error(checked.summary);
+	expect(checked.providers?.p?.models?.[0]?.compat?.stripImageInput).toBe(false);
+});
+
 describe("model kind must match its api", () => {
 	type Models = ProviderValidationConfig["models"];
 	const validate = (config: Omit<ProviderValidationConfig, "baseUrl">) => () =>

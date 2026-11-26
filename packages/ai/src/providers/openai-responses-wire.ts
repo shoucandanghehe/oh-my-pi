@@ -925,6 +925,7 @@ export type ResponseInput = Array<ResponseInputItem>;
 
 export interface ResponseInputAudio {
 	input_audio: ResponseInputAudio.InputAudio;
+	prompt_cache_breakpoint?: { mode: "explicit" };
 	type: "input_audio";
 }
 

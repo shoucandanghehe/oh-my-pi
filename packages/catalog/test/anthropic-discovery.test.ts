@@ -38,7 +38,9 @@ it("discovers /v1/models from a bare host and merges vision for bundled and unbu
 
 it("keeps a bundled Claude model text-only when /v1/models reports image input", async () => {
 	const [model] = bundledCatalog.getBundledModels("anthropic");
-	vi.spyOn(bundledCatalog, "getBundledModels").mockReturnValue([{ ...model!, input: ["text"] }]);
+	vi.spyOn(bundledCatalog, "getBundledModels").mockReturnValue([
+		{ ...model!, input: ["text"], vendorInput: ["text"] },
+	]);
 	const fetch: FetchImpl = async input =>
 		String(input).endsWith("/v1/models")
 			? Response.json({

@@ -6,7 +6,7 @@
  * one of two stores, chosen by `share.store`:
  *
  *   1. The share server (default — `POST <serverUrl>` → `{"id":"…"}`), capped
- *      at 1 MB; oversized sessions are truncated (images first, then long
+ *      at 1 MB; oversized sessions are truncated (media first, then long
  *      strings, then oldest entries) until the sealed blob fits.
  *   2. A secret GitHub gist (`store: "gist"`, when an authenticated `gh`
  *      exists; falls back to the share server) holding base64 of the blob.
@@ -54,6 +54,8 @@ const TEXT_CAPS = [32_768, 8_192, 2_048, 512];
 /** 1×1 transparent GIF; stands in for stripped data-URL images so <img> tags stay valid. */
 const BLANK_IMAGE_DATA_URL = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
 const IMAGE_OMITTED_TEXT = "[image omitted from share]";
+const AUDIO_OMITTED_TEXT = "[audio omitted from share]";
+const VIDEO_OMITTED_TEXT = "[video omitted from share]";
 
 export type ShareStore = "blob" | "gist";
 
@@ -73,7 +75,7 @@ export interface ShareSessionOptions {
 	 * session (header title/cwd, system prompt, tool descriptions, entry summaries,
 	 * labels, and message text — including tool-result output and `@file` mentions),
 	 * so secrets that landed in persisted entries (tool outputs reading .env, etc.)
-	 * never leave the machine. Inline image bytes are preserved (size-trimmed
+	 * never leave the machine. Inline media bytes are preserved (size-trimmed
 	 * separately); opaque provider-replay blobs (`providerPayload`,
 	 * `redactedThinking`, `compaction.preserveData`) and untyped extension payloads
 	 * (`details`/`data`/`outputSchema`) are dropped rather than walked. Pass
@@ -102,8 +104,8 @@ export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOpt
 /**
  * Redact secrets from a share snapshot. A share blob leaves the machine, so
  * every text-bearing field is rewritten through the obfuscator. The walk is
- * typed end-to-end (no generic object traversal): inline image bytes are left
- * intact (size-trimmed later by {@link stripImagePayloads}) and opaque,
+ * typed end-to-end (no generic object traversal): inline media bytes are left
+ * intact (size-trimmed later by {@link stripMediaPayloads}) and opaque,
  * untyped payloads we cannot redact field-by-field (`compaction.preserveData`,
  * extension `details`/`data`, `mode_change.data`, structured output schemas)
  * are dropped so they cannot leak.
@@ -554,7 +556,7 @@ export async function sealToFit(key: CryptoKey, data: SessionData, maxBytes: num
 
 	// Work on a deep copy; the caller may re-fit the original at another budget.
 	const working = structuredClone(data);
-	stripImagePayloads(working);
+	stripMediaPayloads(working);
 	sealed = await sealSessionData(key, working);
 	if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
 
@@ -586,16 +588,27 @@ async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8
 	return out;
 }
 
-/** Replace inline image payloads (image blocks + data: URLs) with tiny placeholders, in place. */
-function stripImagePayloads(value: unknown): void {
+/** Replace inline media payloads (image/audio/video blocks + data: URLs) with tiny placeholders, in place. */
+function stripMediaPayloads(value: unknown): void {
 	if (Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
 			const item: unknown = value[i];
-			if (isRecord(item) && item.type === "image" && typeof item.data === "string" && item.data.length > 1024) {
-				value[i] = { type: "text", text: IMAGE_OMITTED_TEXT };
+			if (
+				isRecord(item) &&
+				(item.type === "image" || item.type === "audio" || item.type === "video") &&
+				typeof item.data === "string" &&
+				item.data.length > 1024
+			) {
+				const placeholder =
+					item.type === "image"
+						? IMAGE_OMITTED_TEXT
+						: item.type === "audio"
+							? AUDIO_OMITTED_TEXT
+							: VIDEO_OMITTED_TEXT;
+				value[i] = { type: "text", text: placeholder };
 				continue;
 			}
-			stripImagePayloads(item);
+			stripMediaPayloads(item);
 		}
 		return;
 	}
@@ -606,7 +619,7 @@ function stripImagePayloads(value: unknown): void {
 			if (v.length > 1024 && v.startsWith("data:")) value[k] = BLANK_IMAGE_DATA_URL;
 			continue;
 		}
-		stripImagePayloads(v);
+		stripMediaPayloads(v);
 	}
 }
 

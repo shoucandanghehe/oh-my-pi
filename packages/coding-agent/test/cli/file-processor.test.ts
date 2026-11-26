@@ -1,5 +1,8 @@
-// CLI `@file` videos become a PNG preview grid via ffmpeg seeks, never a whole-container read; the
-// fixture exceeds the 5 MiB text-file limit as real videos do.
+/**
+ * CLI `@file` MP4 attachments retain native video bytes. Other video formats
+ * keep the compact PNG preview path, including containers larger than the
+ * normal text-file limit.
+ */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -29,8 +32,21 @@ describe.skipIf(!hasFfmpeg)("processFileArguments video attachments", () => {
 		await removeWithRetries(testDir);
 	});
 
-	it("attaches a preview image for a video larger than the text-file limit", async () => {
+	it("attaches native MP4 bytes rather than silently substituting a contact sheet", async () => {
 		const processed = await processFileArguments([videoPath], { autoResizeImages: false });
+
+		expect(processed.images).toHaveLength(1);
+		const attachment = processed.images[0];
+		expect(attachment?.type).toBe("video");
+		expect(attachment?.mimeType).toBe("video/mp4");
+		expect(Buffer.from(attachment.data, "base64")).toEqual(await fs.readFile(videoPath));
+		expect(processed.text).not.toContain("Preview grid:");
+	});
+
+	it("attaches a preview for non-native video formats larger than the text-file limit", async () => {
+		const previewPath = path.join(testDir, "clip.mov");
+		await fs.copyFile(videoPath, previewPath);
+		const processed = await processFileArguments([previewPath], { autoResizeImages: false });
 
 		expect(processed.images).toHaveLength(1);
 		expect(processed.images[0]?.mimeType).toBe("image/png");

@@ -96,7 +96,7 @@ it("discovers the authoritative BigModel Coding Plan roster with per-generation 
 		...current,
 		thinking: { ...thinking, mode: "anthropic-budget-effort" },
 	});
-	expect(buildModel(get("glm-5.3-flash"))).toMatchObject({ reasoning: true, input: ["text", "image"] });
+	expect(buildModel(get("glm-5.3-flash"))).toMatchObject({ reasoning: true, input: ["text", "image", "video"] });
 	const legacy = get("glm-4.7-flashx");
 	expect(legacy.reasoning).toBeUndefined();
 	expect(buildModel(legacy).input).toEqual(["text"]);

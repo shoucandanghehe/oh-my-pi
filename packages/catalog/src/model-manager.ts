@@ -763,10 +763,28 @@ function mergeDynamicModel<TApi extends Api>(
 	// bundled reference's image support and the agent would go on sending
 	// images to a now text-only route.
 	const endpointChanged = existingModel.baseUrl !== dynamicModel.baseUrl;
-	const liveInput = endpointChanged || authority.input;
-	const mergedInput = INPUT_MODALITIES.filter(
-		modality => dynamicModel.input.includes(modality) || (!liveInput && existingModel.input.includes(modality)),
+	const dynamicInputAuthoritative = endpointChanged || authority.input;
+	const dynamicVendorInput = dynamicModel.vendorInput ?? dynamicModel.input;
+	const existingVendorInput = existingModel.vendorInput ?? existingModel.input;
+	const vendorInput = INPUT_MODALITIES.filter(
+		modality =>
+			dynamicVendorInput.includes(modality) ||
+			(!dynamicInputAuthoritative && existingVendorInput.includes(modality)),
 	);
+	// A per-wire entry wins over vendorInput during request preflight. Refresh
+	// the reported member without carrying evidence across deployments.
+	let vendorInputByWireModel = dynamicModel.vendorInputByWireModel;
+	if (!endpointChanged && existingModel.vendorInputByWireModel) {
+		if (authority.input) {
+			vendorInputByWireModel = {
+				...existingModel.vendorInputByWireModel,
+				[dynamicModel.requestModelId ?? dynamicModel.id]: dynamicVendorInput,
+				...vendorInputByWireModel,
+			};
+		} else {
+			vendorInputByWireModel ??= existingModel.vendorInputByWireModel;
+		}
+	}
 	// Providers with authoritative reasoning metadata must not regain a
 	// stale bundled dial after explicitly reporting no reasoning. Others
 	// retain the additive fallback for discovery that omits capabilities.
@@ -821,7 +839,9 @@ function mergeDynamicModel<TApi extends Api>(
 		// `buildModel` re-derives a provisional ladder from the merged evidence;
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
 		thinking: thinking?.unverified ? undefined : thinking,
-		input: mergedInput,
+		input: vendorInput,
+		vendorInput,
+		vendorInputByWireModel,
 		// Explicitly free rows must not inherit any part of a paid fallback card.
 		cost:
 			dynamicModel.pricingStatus === "free"

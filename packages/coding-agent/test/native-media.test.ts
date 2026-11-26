@@ -163,7 +163,7 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 		] as const) {
 			const { content } = await read(tmp.join(target));
 			const block = content.find(item => item.type === "video");
-			if (!block) throw new Error(`no video for ${target}`);
+			if (!block || !("videoId" in block)) throw new Error(`no video reference for ${target}`);
 			expect(block).toMatchObject({ mimeType: "video/mp4", metadata: { hasAudio: true } });
 			expect(block).not.toHaveProperty("data");
 			const probed = await probeVideo(resolveSessionMediaPath(block.sourcePath, files)!);
@@ -178,7 +178,7 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 		const names = ["clip.mp4", "clip.mkv", "old.avi"];
 		const mentions = await generateFileMentionMessages(names, tmp.path(), { keepMediaFile });
 		const history = convertToLlm(mentions, gemini);
-		const videos = blocksOf({ messages: history }).filter(block => block.type === "video");
+		const videos = blocksOf({ messages: history }).filter(block => block.type === "video" && "videoId" in block);
 		expect(videos).toHaveLength(3);
 		const load = async () => {
 			const { messages } = await loadProviderMedia({ messages: history }, gemini, 0, files);
@@ -266,7 +266,8 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 		] as const) {
 			const { content, details } = await readUrl(url, type, bytes.mp4);
 			const block = content.find(item => item.type === "video");
-			if (!block) throw new Error(`no video for ${url}: ${JSON.stringify(content).slice(0, 300)}`);
+			if (!block || !("videoId" in block))
+				throw new Error(`no video reference for ${url}: ${JSON.stringify(content).slice(0, 300)}`);
 			expect(block.metadata?.durationSeconds).toBeCloseTo(seconds, 0);
 			expect(details).toMatchObject({ kind: "url", method: "video" });
 			expect(JSON.stringify(content)).not.toContain("pi-fetch-media");

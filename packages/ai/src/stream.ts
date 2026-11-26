@@ -39,6 +39,7 @@ import { getEnvApiKey } from "./env-api-key";
 import * as AIError from "./error";
 import { ProviderHttpError } from "./error";
 import { assertProviderEnabled } from "./registry/oauth";
+import { validateContextMedia } from "./media-input";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import { mergeHeaders } from "./providers/anthropic-headers";
@@ -540,6 +541,42 @@ export function stream<TApi extends Api>(
 	return withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts));
 }
 
+interface MediaRouteOptions {
+	effort?: Effort;
+	reasoning?: Effort;
+	disableReasoning?: boolean;
+	forceReasoningOff?: boolean;
+	requestModelId?: string;
+	chatModelUid?: string;
+	wireModelId?: string;
+}
+
+function mapsMediaEffort(api: Api): boolean {
+	return (
+		api === "google-generative-ai" ||
+		api === "google-vertex" ||
+		api === "google-interactions" ||
+		api === "openai-responses" ||
+		api === "openai-codex-responses" ||
+		api === "azure-openai-responses"
+	);
+}
+
+// Both the simple request and its mapped provider options go through
+// preflight. A retained effort preference is not the route when thinking is off.
+function validateStreamMedia<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	route?: MediaRouteOptions,
+): Model<TApi> {
+	return validateContextMedia(
+		model,
+		context,
+		route?.disableReasoning || route?.forceReasoningOff ? undefined : (route?.effort ?? route?.reasoning),
+		route?.requestModelId ?? route?.chatModelUid ?? route?.wireModelId,
+	);
+}
+
 /** {@link stream} without the loop guard; {@link streamSimple} guards the whole request itself. */
 function streamUnguarded<TApi extends Api>(
 	model: Model<TApi>,
@@ -551,6 +588,7 @@ function streamUnguarded<TApi extends Api>(
 			streamUnguarded(resolvedModel, context, options),
 		);
 	}
+	model = validateStreamMedia(model, context, options as MediaRouteOptions | undefined);
 	// Cursor's tool calls and results travel through exec handlers, outside the request: there
 	// is no wire copy to defuse or reply to restore.
 	if (model.api === "cursor-agent") return streamWire(model, context, options);
@@ -686,6 +724,7 @@ function streamDispatch<TApi extends Api>(
 		case "openai-completions":
 			return streamOpenAICompletions(providerModel as Model<"openai-completions">, context, {
 				...(providerOptions as OpenAICompletionsOptions),
+				...(providerOptions.forceReasoningOff ? { disableReasoning: true } : {}),
 				waitForTerminalDrain: limited,
 			});
 
@@ -910,8 +949,14 @@ function streamSimpleAttempt<TApi extends Api>(
 	// Requests without an effort keep unknown thinking controls off the wire.
 	const effortRequested = options.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff;
 	if (!effortRequested) model = withoutUnverifiedThinking(model);
-	if (!model.requiresGlyphTokenization) {
-		return streamSimpleRequest(model, context, options);
+	// Preflight pins requestModelId, so resolve the mandatory default while
+	// the original wire id is still available for audio/video transports.
+	if (model.api === "openai-completions" || mapsMediaEffort(model.api)) {
+		options = normalizeMandatoryReasoningOptions(model, options) ?? options;
+	}
+	const routedModel = validateStreamMedia(model, context, options);
+	if (!routedModel.requiresGlyphTokenization) {
+		return streamSimpleRequest(routedModel, context, options);
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options.cursorExecHandlers ?? options.execHandlers;
@@ -924,7 +969,7 @@ function streamSimpleAttempt<TApi extends Api>(
 					execHandlers: wrappedExecHandlers,
 					cursorExecHandlers: wrappedExecHandlers,
 				};
-	return codec.wrap(streamSimpleRequest(model, codec.context, wireOptions));
+	return codec.wrap(streamSimpleRequest(routedModel, codec.context, wireOptions));
 }
 
 /**
@@ -1712,6 +1757,11 @@ function mapOptionsForApi<TApi extends Api>(
 		streamFunctionCallArguments: options?.streamFunctionCallArguments,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
+		// Mapped provider effort, thinking level or budget need not identify
+		// the selected member. Pin it across the second media preflight.
+		...(mapsMediaEffort(model.api) && {
+			requestModelId: model.requestModelId,
+		}),
 		...simpleProviderOptions,
 	};
 
@@ -1939,7 +1989,7 @@ function mapOptionsForApi<TApi extends Api>(
 			return castApi<"openai-completions">({
 				...base,
 				reasoning: resolveOpenAiReasoningEffort(model, options),
-				// `OpenAICompletionsOptions` carries no forceReasoningOff; fold it.
+				// The Chat adapter reads disableReasoning for both switches.
 				disableReasoning: options?.disableReasoning || options?.forceReasoningOff,
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,

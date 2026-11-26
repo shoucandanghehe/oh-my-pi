@@ -95,16 +95,26 @@ export async function loadProviderMedia(
 	signal?: AbortSignal,
 ): Promise<Context> {
 	if (takesResponsesAudio(model.api)) return context;
-	const sendsAudio = sendsAudioInputOnWire(model);
-	const sendsVideo = sendsVideoInputOnWire(model);
-	if (!sendsAudio && !sendsVideo) return context;
 
 	const budget = inlineMediaBudget(model);
 	const clips: Clip[] = [];
 	for (const [message, { role, content }] of context.messages.entries()) {
 		if (role === "assistant" || typeof content === "string") continue;
+		const input = role === "toolResult" ? model.toolResultInput : model.input;
+		const sendsAudio = sendsAudioInputOnWire(model, input);
+		const sendsVideo = sendsVideoInputOnWire(model, input);
 		for (const [block, item] of content.entries()) {
 			if (item.type === "video" && sendsVideo) {
+				if (!("videoId" in item)) {
+					clips.push({
+						message,
+						block,
+						size: item.data.length,
+						load: async () => item,
+						omitted: { type: "text", text: "[video omitted: request size limit; read a shorter clip]" },
+					});
+					continue;
+				}
 				let filePath = resolveSessionMediaPath(item.sourcePath, session);
 				let mimeType = item.mimeType;
 				if (filePath && !isInlineVideoMime(mimeType)) {
