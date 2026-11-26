@@ -109,7 +109,13 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 	const ctx: Record<string, unknown> = {
 		collabGuest: undefined,
 		settings: Settings.isolated(),
-		sessionManager: { getSessionFile: () => null, getSessionName: () => "local session", getCwd: () => "/local" },
+		sessionManager: {
+			getSessionFile: () => null,
+			getSessionName: () => "local session",
+			getCwd: () => "/local",
+			branch: noop,
+			resetLeaf: noop,
+		},
 		session: {
 			messages: [],
 			switchSession: async () => true,

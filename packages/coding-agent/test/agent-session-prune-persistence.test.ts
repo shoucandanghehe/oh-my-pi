@@ -10,6 +10,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AdvisorOutputQuarantinedError, AdvisorRuntime } from "@oh-my-pi/pi-coding-agent/advisor/runtime";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -105,9 +106,20 @@ function runtimeOver(snapshotMessages: () => AgentMessage[], prompt = async (_in
 }
 
 describe("AgentSession per-turn prune persistence", () => {
-	it("persists the prune as a branch-local delta without overwriting the transcript or sibling branches", async () => {
+	it("persists the active prune without changing the original journal, rewound leaf, or sibling branch", async () => {
 		const { session, sessionManager } = setup();
-		const prePruneLeafId = sessionManager.getLeafId()!;
+		const beforePruneLeaf = sessionManager.getLeafId()!;
+		sessionManager.appendLabelChange(beforePruneLeaf, "Before pruning");
+		const originalEntries = structuredClone(sessionManager.getEntries());
+		const sessionFile = sessionManager.getSessionFile()!;
+		await sessionManager.flush();
+		const originalFile = await Bun.file(sessionFile).text();
+		const markerId = sessionManager.appendCustomMessageEntry(
+			"extension-fixture",
+			"Extension metadata stays intact",
+			false,
+			new Proxy({ nested: { value: "preserved" } }, {}),
+		);
 		const rewrite = vi.spyOn(sessionManager, "rewriteEntries");
 		await commitTurn(session);
 		expect(rewrite).not.toHaveBeenCalled();
@@ -115,13 +127,90 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(resultText(sessionManager.buildSessionContext({ transcript: true }).messages)).toBe(BIG_TEXT);
 
 		await sessionManager.flush();
-		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
-		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
-		expect(resultText(reloaded.buildSessionContext({ transcript: true }).messages)).toBe(BIG_TEXT);
+		const reloaded = await SessionManager.open(sessionFile, harnessDir().path());
+		try {
+			expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+			expect(sessionManager.getEntries().slice(0, originalEntries.length)).toEqual(originalEntries);
+			expect((await Bun.file(sessionFile).text()).startsWith(originalFile)).toBe(true);
+			expect(reloaded.getEntries().slice(0, originalEntries.length)).toEqual(originalEntries);
+			expect(resultText(reloaded.buildSessionContext({ transcript: true }).messages)).toBe(BIG_TEXT);
+			expect(reloaded.getEntry(markerId)).toMatchObject({ details: { nested: { value: "preserved" } } });
+			expect(resultText(buildSessionContext(sessionManager.getBranch(), beforePruneLeaf).messages)).toBe(BIG_TEXT);
 
-		// Rewinding to before the prune delta restores the original tool result on the new branch.
-		reloaded.branch(prePruneLeafId);
-		expect(resultText(reloaded.buildSessionContext().messages)).toBe(BIG_TEXT);
+			const prunedLeaf = reloaded.getLeafId()!;
+			reloaded.branch(beforePruneLeaf);
+			reloaded.appendMessage(user("Explore a sibling branch"));
+			expect(resultText(reloaded.buildSessionContext().messages)).toBe(BIG_TEXT);
+
+			const fork = await SessionManager.open(reloaded.createBranchedSession(prunedLeaf)!, harnessDir().path());
+			try {
+				expect(resultText(fork.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+				fork.branch(beforePruneLeaf);
+				expect(resultText(fork.buildSessionContext().messages)).toBe(BIG_TEXT);
+			} finally {
+				await fork.close();
+			}
+		} finally {
+			await reloaded.close();
+		}
+
+		await session.navigateTree(beforePruneLeaf, { summarize: false });
+		expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
+		await sessionManager.flush();
+		const rewound = await SessionManager.open(sessionFile, harnessDir().path());
+		try {
+			expect(resultText(rewound.buildSessionContext().messages)).toBe(BIG_TEXT);
+		} finally {
+			await rewound.close();
+		}
+	});
+
+	it("does not publish a pending prune onto a sibling selected before the write lock is acquired", async () => {
+		const { session, sessionManager } = setup();
+		const originalLeaf = sessionManager.getLeafId()!;
+		const append = sessionManager.appendShakeDelta.bind(sessionManager);
+		const pending = vi.spyOn(sessionManager, "appendShakeDelta").mockImplementationOnce((...args) => {
+			const write = append(...args);
+			sessionManager.branch(originalLeaf);
+			sessionManager.appendMessage(user("Inspect the full output on this branch"));
+			return write;
+		});
+
+		await commitTurn(session);
+		expect(pending).toHaveBeenCalledTimes(1);
+		expect(resultText(sessionManager.buildSessionContext().messages)).toBe(BIG_TEXT);
+		await sessionManager.flush();
+		const reopened = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
+		try {
+			expect(resultText(reopened.buildSessionContext().messages)).toBe(BIG_TEXT);
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("layers a prune over an existing context revision without leaking it into the transcript", async () => {
+		const { session, sessionManager } = setup();
+		const entry = sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "toolResult");
+		if (entry?.type !== "message" || entry.message.role !== "toolResult") throw new Error("Missing tool result");
+		const revised = `${BIG_TEXT}revised`;
+		await sessionManager.appendContextRevision([
+			{ ...entry, message: { ...entry.message, content: [{ type: "text", text: revised }] } },
+		]);
+		const revisionLeaf = sessionManager.getLeafId()!;
+		await commitTurn(session);
+		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
+		expect(resultText(sessionManager.buildSessionContext({ transcript: true }).messages)).toBe(revised);
+		await sessionManager.flush();
+		const reopened = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
+		try {
+			expect(resultText(reopened.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+			reopened.branch(revisionLeaf);
+			expect(resultText(reopened.buildSessionContext().messages)).toBe(revised);
+			reopened.branch(entry.id);
+			expect(resultText(reopened.buildSessionContext().messages)).toBe(BIG_TEXT);
+		} finally {
+			await reopened.close();
+		}
 	});
 
 	it("prunes a result behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {

@@ -7,7 +7,7 @@ import { waitFor } from "./helpers/throttled-host";
 
 afterEach(cleanupCollab);
 
-it("keeps the pre-discard conversation connected on a guest snapshot", async () => {
+it("keeps the selected branch and its revisions connected through omitted metadata", async () => {
 	installInMemoryRelay();
 	const manager = SessionManager.inMemory();
 	const priorId = manager.appendMessage({ role: "user", content: "prior", timestamp: Date.now() });
@@ -19,6 +19,12 @@ it("keeps the pre-discard conversation connected on a guest snapshot", async () 
 	} as unknown as AssistantMessage);
 	await manager.discardEntryDurably(discardedId);
 	const markerId = manager.getBranch().at(-1)!.id;
+	manager.appendLabelChange(priorId, "not replicated");
+	const original = manager.getEntry(priorId);
+	if (original?.type !== "message") throw new Error("Expected the prior user entry");
+	await manager.appendContextRevision([{ ...original, message: { role: "user", content: "revised", timestamp: 1 } }]);
+	const revision = manager.getBranch().at(-1);
+	if (revision?.type !== "context_revision") throw new Error("Expected the appended context revision");
 	const reminderId = manager.appendMessage({ role: "developer", content: "retry", timestamp: Date.now() });
 
 	const { ctx } = hostFixture();
@@ -30,6 +36,9 @@ it("keeps the pre-discard conversation connected on a guest snapshot", async () 
 	for (const frame of guest.frames) {
 		if (frame.t === "snapshot-chunk") for (const entry of frame.entries) replica.ingestReplicatedEntry(entry);
 	}
-	expect(replica.getBranch().map(entry => entry.id)).toEqual([priorId, markerId, reminderId]);
+	expect(replica.getBranch().map(entry => entry.id)).toEqual([priorId, markerId, revision.id, reminderId]);
+	expect(replica.getEntry(discardedId)).toBeDefined();
+	expect(replica.getEntry(priorId)).toMatchObject({ message: { content: "prior" } });
+	expect(replica.buildSessionContext().messages[0]).toMatchObject({ content: "revised" });
 	expect(markerId).not.toBe(discardedId);
 });

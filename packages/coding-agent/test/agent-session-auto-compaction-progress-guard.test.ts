@@ -289,7 +289,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 
 	const lastCompaction = () =>
 		sessionManager
-			.getEntries()
+			.getBranch()
 			.filter((e): e is CompactionEntry => e.type === "compaction")
 			.at(-1);
 
@@ -976,7 +976,12 @@ describe("AgentSession auto-compaction progress guard", () => {
 			expect(notices()).toMatchObject([{ level: "warning" }]);
 			expect(notices("dead-end recovery")).toHaveLength(0);
 			// The divider badges the pause and carries the warning across rebuilds/resume.
-			expect(lastCompaction()?.warning).toBe(notices()[0].message);
+			const revised = lastCompaction();
+			if (!revised) throw new Error("Expected active compaction");
+			expect(revised.warning).toBe(notices()[0].message);
+			const original = sessionManager.getEntry(revised.id);
+			if (original?.type !== "compaction") throw new Error("Expected raw compaction");
+			expect(original.warning).toBeUndefined();
 		});
 
 		it("auto-continues (no warning) when the image-drop tier frees an image-only tail", async () => {

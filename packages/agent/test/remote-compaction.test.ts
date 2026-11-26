@@ -52,6 +52,7 @@ import type {
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
 
@@ -3185,13 +3186,13 @@ describe("Responses Lite remote compaction", () => {
 				} as const;
 				const systemPrompt = ["project instructions"];
 				const messages: Message[] = [{ role: "user", content: "first", timestamp: 1 }];
-				const turn = (reasoning: "low" | "high") =>
+				const turn = (reasoning: Effort) =>
 					ai
 						.streamSimple(model, { systemPrompt, messages }, { ...options, apiKey: "test-key", reasoning })
 						.result();
-				const first = await turn("low");
+				const first = await turn(Effort.Low);
 				messages.push(first, { role: "user", content: "second", timestamp: 3 });
-				const second = await turn("high");
+				const second = await turn(Effort.High);
 				messages.push(second);
 				const summary = runCompact(
 					v2Preparation({ messagesToSummarize: messages.slice(), recentMessages: [] }),
@@ -3212,7 +3213,7 @@ describe("Responses Lite remote compaction", () => {
 				]);
 				messages.push({ role: "user", content: "while summarizing", timestamp: 5 });
 				try {
-					const reply = await turn("high");
+					const reply = await turn(Effort.High);
 					expect(reply.errorMessage).toBeUndefined();
 					expect(reply.stopReason).toBe("stop");
 				} finally {
