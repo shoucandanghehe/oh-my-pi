@@ -33,6 +33,8 @@ export interface SessionTeardownDeps {
 	 * persist the real exit reason instead of the generic `"dispose"`.
 	 */
 	disposeSession: (reason?: postmortem.Reason) => Promise<void>;
+	/** Release the memo only if preparation failed before disposal started. */
+	canRetryDispose?: () => boolean;
 }
 
 /**
@@ -76,7 +78,10 @@ export function createSessionTeardown(deps: SessionTeardownDeps): SessionTeardow
 		await deps.disposeSession(reason);
 	};
 	return (reason?: postmortem.Reason) => {
-		if (!pending) pending = run(reason);
+		pending ??= run(reason).catch(error => {
+			if (deps.canRetryDispose?.()) pending = undefined;
+			throw error;
+		});
 		return pending;
 	};
 }
