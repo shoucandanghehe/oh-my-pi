@@ -31,6 +31,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
+import { resolveSessionLeafId } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
@@ -436,7 +437,7 @@ export class CollabGuestLink {
 						return;
 					}
 					if (!this.#welcomed || this.#left) return;
-					this.#applyFrame(frame);
+					return this.#applyFrame(frame);
 				})
 				.catch(err => {
 					logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
@@ -578,6 +579,9 @@ export class CollabGuestLink {
 		}
 		this.#replicaActivated = true;
 		if (this.#left) return;
+		// Resume appends a local session_activation marker. Keep it as evidence,
+		// but continue from the host leaf that the snapshot resumed.
+		this.#selectBranch(resolveSessionLeafId(pending.entries));
 		const orphanedLiveBlocks = [
 			...this.#ctx.pendingTools.values(),
 			...this.#ctx.eventController.takeDisplaceableComponents(),
@@ -676,27 +680,29 @@ export class CollabGuestLink {
 		}
 	}
 
-	#applyFrame(frame: CollabFrame): void {
+	#applyFrame(frame: CollabFrame): void | Promise<void> {
 		switch (frame.t) {
 			case "entry": {
 				// Entries are never rendered directly — rendering is events-only
 				// (prevents double-render). They keep the replica file, the agent's
 				// message array (/dump, context estimates), and todos current.
 				this.#ctx.sessionManager.ingestReplicatedEntry(frame.entry);
-				if (frame.entry.type === "message") {
+				if (frame.entry.type === "message" && frame.entry.activeLeafId === undefined) {
 					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, frame.entry.message]);
-				} else if (frame.entry.type === "compaction" || frame.entry.type === "branch_summary") {
-					// Compaction/branch entries rewrite the host's model context: the
-					// pre-boundary transcript collapses behind a summary. Appending
-					// the entry alone leaves the replica holding the stale full
-					// history, so rebuild the message array from the ingested entries
-					// exactly as the host does after appendCompaction/branchWithSummary
-					// (session-maintenance.ts, agent-session.ts).
+				} else if (
+					frame.entry.type === "compaction" ||
+					frame.entry.type === "branch_summary" ||
+					frame.entry.type === "context_revision" ||
+					frame.entry.type === "reset_boundary"
+				) {
+					// These records change the selected model context, not just its tail.
+					// Rebuild the replica after ingestion so /dump and estimates see it.
 					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 				}
 				break;
 			}
 			case "event":
+				if (frame.event.type === "session_tree") return this.#applyTreeMove(frame.event.newLeafId);
 				// Hosts send every stopped loop as a flagged `agent_end` (see loop-end-wire.ts).
 				this.#applyEvent(fromWireEvent(frame.event));
 				break;
@@ -744,6 +750,20 @@ export class CollabGuestLink {
 			default:
 				logger.debug("collab guest ignoring unexpected frame", { type: frame.t });
 		}
+	}
+
+	#selectBranch(leafId: string | null): void {
+		const manager = this.#ctx.sessionManager;
+		if (leafId === null) manager.resetLeaf();
+		else manager.branch(leafId);
+	}
+
+	async #applyTreeMove(leafId: string | null): Promise<void> {
+		this.#selectBranch(leafId);
+		this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+		this.#ctx.eventController.resetTranscriptAnchors();
+		await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
+		if (!this.#left) await this.#ctx.reloadTodos();
 	}
 
 	#applyEvent(event: AgentSessionEvent): void {

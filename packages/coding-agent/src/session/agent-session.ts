@@ -18299,6 +18299,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Tree Navigation
 	// =========================================================================
 
+	/** Replication tap for a committed tree move, including moves that append no journal entry. */
+	onTreeNavigated?: (leafId: string | null) => void;
+
 	/**
 	 * Navigate to a different node in the session tree, in the same session file (unlike
 	 * {@link branch} and {@link fork}, which move onto a new one); the path the leaf leaves
@@ -18649,6 +18652,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 
 		this.#branchSummaryAbortController = undefined;
+		try {
+			this.onTreeNavigated?.(this.sessionManager.getLeafId());
+		} catch (err) {
+			logger.warn("Session tree navigation observer failed", { error: String(err) });
+		}
 
 		// Report a committed `ask` re-answer so the interactive caller can resume
 		// the agent via `resumeAfterAskReanswer()` *after* rebuilding its

@@ -54,7 +54,7 @@ import {
 } from "../session/messages";
 import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
-import type { SessionEntry } from "../session/session-entries";
+import { rawSessionEntry, type SessionEntry } from "../session/session-entries";
 import type { SessionStorage } from "../session/session-storage";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import {
@@ -400,6 +400,12 @@ function renderRawEntry(lines: string[], entry: SessionEntry, includeThinking: b
 		lines.push("> Context window boundary: reset");
 		return;
 	}
+	if (entry.type === "context_revision") {
+		// Snapshot content describes the model-facing projection; the original
+		// entries above already carry the evidence (and honor includeThinking).
+		lines.push("> Context revisions change only the model-facing copies of earlier entries.");
+		return;
+	}
 	if (entry.type === "branch_summary") {
 		lines.push(`From entry: ${entry.fromId}`, "", summaryText(entry.summary, includeThinking));
 		return;
@@ -483,7 +489,7 @@ export function formatCurrentBranchFullHistory(
 		"",
 	];
 	for (const entry of entries) {
-		renderRawEntry(lines, entry, options.includeThinking);
+		renderRawEntry(lines, rawSessionEntry(entry), options.includeThinking);
 		lines.push("");
 	}
 	return `${lines.join("\n").trim()}\n`;

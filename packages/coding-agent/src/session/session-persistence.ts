@@ -1,6 +1,6 @@
 import type { CursorHistoryPayload } from "@oh-my-pi/pi-ai";
 import { isAnthropicServerToolHistoryBlock } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import { countNewlines, isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
 import { PRESERVE_KEY as SNAPCOMPACT_PRESERVE_KEY } from "@oh-my-pi/snapcompact";
 import {
 	type BlobStore,
@@ -19,11 +19,7 @@ export const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large conte
 /** Minimum base64 length to externalize to blob store (skip tiny inline images) */
 const BLOB_EXTERNALIZE_THRESHOLD = 1024;
 const TEXT_CONTENT_KEY = "content";
-/** Parent key under which snapcompact persists its base64 PNG frame archive
- *  (`preserveData.snapcompact.frames[]`). Frame objects are image payloads, so
- *  their base64 must externalize to the blob store rather than fall through to
- *  generic string truncation, which appends {@link TRUNCATION_NOTICE} and
- *  corrupts the base64 the provider decodes on resume. */
+/** Snapcompact archive frames use the same blob externalization as message media. */
 const SNAPCOMPACT_FRAMES_KEY = "frames";
 
 /** First unavailable UTF-16 offset when generic text is clipped, preserving surrogate pairs. */
@@ -133,8 +129,8 @@ const externalizedCursorHistories = new WeakMap<BlobStore, WeakMap<CursorHistory
  * records (tool results, signed reasoning) repeat across messages and the inline copies grow the session file by
  * megabytes per turn. Content-addressed blobs store each record once; the loader restores the strings.
  */
-function externalizeCursorHistoryRecords(entry: FileEntry, blobStore: BlobStore): FileEntry {
-	if (entry.type !== "message" || entry.message.role !== "assistant") return entry;
+function externalizeCursorHistoryRecords(entry: SessionMessageEntry, blobStore: BlobStore): SessionMessageEntry {
+	if (entry.message.role !== "assistant") return entry;
 	const message = entry.message;
 	const payload = message.providerPayload;
 	if (payload?.type !== "cursorHistory" || !Array.isArray(payload.records)) return entry;
@@ -185,7 +181,7 @@ function isSnapcompactArchiveSlot(
  * newest history uncounted and render {@link TRUNCATION_NOTICE} into the frames.
  */
 function persistSnapcompactArchive(archive: Record<string, unknown>, blobStore: BlobStore): Record<string, unknown> {
-	const frames = truncateForPersistence(archive.frames, blobStore, SNAPCOMPACT_FRAMES_KEY);
+	const frames = prepareValueForPersistence(archive.frames, blobStore, SNAPCOMPACT_FRAMES_KEY);
 	const persisted = frames === archive.frames ? archive : { ...archive, frames };
 	const view = archive.withoutThinking;
 	if (!isRecord(view) || !isRecord(view.archive)) return persisted;
@@ -214,13 +210,16 @@ function persistOpenAiRemoteCompaction(state: Record<string, unknown>, blobStore
 	const history = state.replacementHistory;
 	const keepCompactionItem = isEncryptedOpenAiCompactionItem(compactionItem);
 	if (!keepCompactionItem && !Array.isArray(history)) {
-		return truncateForPersistence(state, blobStore, "openaiRemoteCompaction") as Record<string, unknown>;
+		return prepareValueForPersistence(state, blobStore, "openaiRemoteCompaction") as Record<string, unknown>;
 	}
 
 	const ordinary = { ...state };
 	if (keepCompactionItem) delete ordinary.compactionItem;
 	if (Array.isArray(history)) delete ordinary.replacementHistory;
-	const persisted = truncateForPersistence(ordinary, blobStore, "openaiRemoteCompaction") as Record<string, unknown>;
+	const persisted = prepareValueForPersistence(ordinary, blobStore, "openaiRemoteCompaction") as Record<
+		string,
+		unknown
+	>;
 	let persistedHistory = history;
 	if (Array.isArray(history)) {
 		let changed: unknown[] | undefined;
@@ -228,7 +227,7 @@ function persistOpenAiRemoteCompaction(state: Record<string, unknown>, blobStore
 			const item = history[i];
 			const next = isEncryptedOpenAiCompactionItem(item)
 				? item
-				: truncateForPersistence(item, blobStore, "replacementHistory");
+				: prepareValueForPersistence(item, blobStore, "replacementHistory");
 			if (next === item) continue;
 			changed ??= history.slice();
 			changed[i] = next;
@@ -242,38 +241,38 @@ function persistOpenAiRemoteCompaction(state: Record<string, unknown>, blobStore
 	return persisted;
 }
 
-function persistEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
+function persistEntryForPersistence<T extends FileEntry>(entry: T, blobStore: BlobStore): T {
+	if (entry.type === "context_revision" && Array.isArray(entry.revisions)) {
+		const revisions = entry.revisions.map(revision => persistEntryForPersistence(revision, blobStore));
+		return revisions.some((revision, index) => revision !== entry.revisions[index]) ? { ...entry, revisions } : entry;
+	}
 	if (
 		entry.type !== "compaction" ||
 		!isRecord(entry.preserveData) ||
 		!isRecord(entry.preserveData.openaiRemoteCompaction)
 	) {
-		return truncateForPersistence(entry, blobStore) as FileEntry;
+		return prepareValueForPersistence(entry, blobStore) as T;
 	}
 	const state = entry.preserveData.openaiRemoteCompaction;
 	const preserveData = { ...entry.preserveData };
 	delete preserveData.openaiRemoteCompaction;
 	const ordinary = { ...entry, preserveData };
-	const persisted = truncateForPersistence(ordinary, blobStore) as typeof ordinary;
+	const persisted = prepareValueForPersistence(ordinary, blobStore) as typeof ordinary;
 	const persistedState = persistOpenAiRemoteCompaction(state, blobStore);
 	if (persisted === ordinary && persistedState === state) return entry;
 	return { ...persisted, preserveData: { ...persisted.preserveData, openaiRemoteCompaction: persistedState } };
 }
 
 /**
- * Recursively truncate large strings in an object for session persistence.
- * - Truncates oversized string fields (key-agnostic), except signed/encrypted
- *   blocks and signature keys, which persist verbatim
- * - Externalizes oversized image payloads to blob refs
- * - Updates lineCount when content is truncated
- * - Returns original object if no changes needed (structural sharing)
+ * Externalize media and omit already-archived transient fields without shortening history.
+ * Returns the original object when no storage projection is needed.
  *
  * Runs in one synchronous tick so an OOM/SIGKILL landing right after a persist
  * call returns cannot lose the entry. Image externalization happens via the
  * synchronous blob-store path (`fs.writeFileSync`), so blob bytes are in the
  * kernel page cache before the JSONL line referencing them is written.
  */
-function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string): unknown {
+function prepareValueForPersistence(obj: unknown, blobStore: BlobStore, key?: string): unknown {
 	if (obj === null || obj === undefined) return obj;
 	if (
 		typeof obj === "object" &&
@@ -289,12 +288,8 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 	if (shouldExternalizeMediaPayload(obj, key)) {
 		return { ...obj, data: externalizeImagePayloadSync(blobStore, obj, obj.data, obj.mimeType) };
 	}
-	// Signed content is bound to its exact bytes: a truncated `thinking`/`text`/
-	// `arguments` no longer matches its signature and a truncated
-	// `redacted_thinking` blob is undecryptable, so the provider 400s the replay.
-	// Persist signed blocks verbatim — never truncate, externalize, or descend.
-	// Unsigned blocks (e.g. an interrupted stream) have no such binding and stay
-	// truncatable for size control.
+	// Signed provider blocks must stay byte-exact, including fields the generic
+	// projection would otherwise omit or externalize.
 	// Anthropic validates native web-search and tool-search history byte-for-byte
 	// on replay. Keep the complete typed block atomic, including opaque content.
 	if (typeof obj === "object" && "type" in obj && obj.type === "anthropicServerTool" && "block" in obj) {
@@ -344,17 +339,6 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) {
 			return externalizeImageDataUrlSync(blobStore, obj);
 		}
-		if (obj.length > MAX_PERSIST_CHARS) {
-			// Defensive: signature keys normally sit on blocks the guard above returns
-			// verbatim, but if one is reached here (unknown carrier shape), preserve it —
-			// truncation produces an invalid signature the API rejects, and clearing
-			// drops reasoning context the provider needs on replay.
-			if (key === "thinkingSignature" || key === "thoughtSignature" || key === "textSignature") {
-				return obj;
-			}
-			const limit = Math.max(0, MAX_PERSIST_CHARS - TRUNCATION_NOTICE.length);
-			return `${truncateString(obj, limit)}${TRUNCATION_NOTICE}`;
-		}
 		return obj;
 	}
 
@@ -364,7 +348,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 		const result: unknown[] = new Array(obj.length);
 		for (let i = 0; i < obj.length; i++) {
 			const item = obj[i];
-			const newItem = truncateForPersistence(item, blobStore, key);
+			const newItem = prepareValueForPersistence(item, blobStore, key);
 			if (newItem !== item) changed = true;
 			result[i] = newItem;
 		}
@@ -372,8 +356,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 	}
 
 	if (typeof obj === "object") {
-		// Two-phase: first a no-allocation scan for the only things that can
-		// change (jsonlEvents presence, oversized/image/signature strings).
+		// Scan for media externalization and transient fields before allocating.
 		// The common persisted entry is already clean and returns here with
 		// zero array/tuple allocation; only a dirty node pays for the rebuild.
 		if (!persistenceNodeNeedsRewrite(obj)) return obj;
@@ -390,27 +373,12 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 			}
 			const newValue = isSnapcompactArchiveSlot(key, childKey, value)
 				? persistSnapcompactArchive(value, blobStore)
-				: truncateForPersistence(value, blobStore, childKey);
+				: prepareValueForPersistence(value, blobStore, childKey);
 			if (newValue !== value) changed = true;
 			entries.push([childKey, newValue]);
 		}
 		if (!changed) return obj;
 
-		const contentEntry = entries.find(([childKey]) => childKey === "content");
-		const lineCountEntry = entries.find(([childKey]) => childKey === "lineCount");
-		if (
-			contentEntry &&
-			typeof contentEntry[1] === "string" &&
-			lineCountEntry &&
-			typeof lineCountEntry[1] === "number"
-		) {
-			// Same count as `content.split("\n").length` without the array.
-			const lineCount = countNewlines(contentEntry[1]) + 1;
-			const updatedEntries = entries.map(([childKey, value]) =>
-				childKey === "lineCount" ? ([childKey, lineCount] as const) : ([childKey, value] as const),
-			);
-			return Object.fromEntries(updatedEntries);
-		}
 		return Object.fromEntries(entries);
 	}
 
@@ -418,11 +386,8 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 }
 
 /**
- * Whether this node can possibly change under `truncateForPersistence`:
- * carries `jsonlEvents`, an oversized or image-position string, or (for
- * objects) any child that can. Mirrors the change conditions of the rebuild
- * pass exactly — a false negative silently keeps oversized content, so when
- * in doubt this must return true.
+ * Whether this value needs media externalization or transient-field removal.
+ * Keep this scan aligned with prepareValueForPersistence's storage projection.
  */
 function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 	if (obj === null || obj === undefined) return false;
@@ -468,24 +433,16 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 }
 
 /**
- * True for nodes `truncateForPersistence` returns verbatim without
- * descending: image-generation results, externalizable image payloads,
- * anthropic server-tool/compaction carriers, and signed/encrypted blocks.
+ * Nodes prepareValueForPersistence keeps verbatim without descending:
+ * provider-native replay carriers and signed/encrypted blocks.
  * Must stay in sync with the early-return guards above the recursion.
  */
 function isAtomicPersistenceNode(obj: object, key?: string): boolean {
-	// NOTE: image_generation_call results and externalizable image payloads
-	// are NOT atomic — truncateForPersistence rewrites them via the blob
-	// store. They are checked explicitly in the predicate and must never be
-	// classified here.
-	if (typeof obj === "object" && "type" in obj) {
+	// Media payloads are handled before this check because they externalize.
+	// Valid server-tool blocks stay atomic; unrecognized blocks still traverse
+	// generic storage fields without losing their original strings.
+	if ("type" in obj) {
 		const typed = obj as Record<string, unknown>;
-		// Mirror the truncate guard exactly: only a block that passes
-		// isAnthropicServerToolHistoryBlock is atomic. An interrupted,
-		// corrupt, or forward-version block that FAILS validation falls
-		// through here (and in the main function) into the generic
-		// recursion, so oversized strings and jsonlEvents inside it are
-		// still truncated/stripped instead of bypassing size controls.
 		if (typed.type === "anthropicServerTool" && "block" in typed) {
 			const block = typed.block;
 			if (
@@ -581,8 +538,8 @@ function signatureCoveredByPayload(
  * reasoning item is recoverable from the payload. The in-memory entry is left
  * untouched; only the serialized line is slimmed.
  */
-function stripReplayedReasoningSignatures(entry: FileEntry): FileEntry {
-	if (entry.type !== "message" || entry.message.role !== "assistant") return entry;
+function stripReplayedReasoningSignatures(entry: SessionMessageEntry): SessionMessageEntry {
+	if (entry.message.role !== "assistant") return entry;
 	const message = entry.message;
 	const payload = message.providerPayload;
 	if (payload?.type !== "openaiResponsesHistory" || !Array.isArray(payload.items)) return entry;
@@ -623,8 +580,11 @@ function stripReplayedReasoningSignatures(entry: FileEntry): FileEntry {
  * Project provider replay data, spilled MCP payloads and transient wait widgets
  * for both original messages and revisions. Keep the live object intact.
  */
-function stripSpilledMcpStructuredContent(entry: FileEntry): FileEntry {
-	if (entry.type !== "message" || entry.message.role !== "toolResult") return entry;
+function projectMessageForPersistence(entry: SessionMessageEntry, blobStore: BlobStore): SessionMessageEntry {
+	if (entry.message.role === "assistant") {
+		return externalizeCursorHistoryRecords(stripReplayedReasoningSignatures(entry), blobStore);
+	}
+	if (entry.message.role !== "toolResult") return entry;
 	const details = entry.message.details;
 	if (!isRecord(details)) return entry;
 	const jobs =
@@ -685,7 +645,7 @@ export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStor
 		}
 		if (json === undefined) throw error;
 		try {
-			return persistEntryForPersistence(JSON.parse(json), blobStore);
+			return persistEntryForPersistence(JSON.parse(json) as FileEntry, blobStore);
 		} catch {
 			// A cause the clone does not remove (blob I/O) fails again: keep the
 			// first error so the logged cause stays stable.

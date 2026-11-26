@@ -164,14 +164,26 @@
        */
       function getPath(targetId) {
         const path = [];
+        const seen = new Set();
         let current = byId.get(targetId);
-        while (current) {
-          path.unshift(current);
-          // Stop if no parent or self-referencing (root)
-          if (!current.parentId || current.parentId === current.id) {
-            break;
-          }
+        while (current && !seen.has(current.id)) {
+          path.push(current);
+          seen.add(current.id);
           current = byId.get(current.parentId);
+        }
+        path.reverse();
+        const positions = new Map();
+        for (const [index, entry] of path.entries()) {
+          if (entry.type === 'context_revision' && Array.isArray(entry.revisions)) {
+            for (const revision of entry.revisions) {
+              if (!revision || !['message', 'custom_message', 'compaction'].includes(revision.type)) continue;
+              const position = positions.get(revision.id);
+              if (position === undefined || path[position].type !== revision.type) continue;
+              const original = path[position];
+              path[position] = { ...revision, id: original.id, parentId: original.parentId, timestamp: original.timestamp };
+            }
+          }
+          positions.set(entry.id, index);
         }
         return path;
       }
@@ -382,7 +394,7 @@
           }
 
           // Apply filter mode
-          const isSettingsEntry = ['label', 'custom', 'model_change', 'thinking_level_change', 'mode_change', 'ttsr_injection', 'session_init', 'credential_pin'].includes(entry.type) && !(entry.type === 'custom' && compactionEntryLabel(entry));
+          const isSettingsEntry = ['label', 'custom', 'model_change', 'thinking_level_change', 'mode_change', 'ttsr_injection', 'session_init', 'credential_pin', 'context_revision'].includes(entry.type) && !(entry.type === 'custom' && compactionEntryLabel(entry));
           let passesFilter = true;
 
           switch (filterMode) {
@@ -1441,6 +1453,11 @@
         currentTargetId = scrollToEntryId || targetId;
         currentTargetAnchorId = scrollTargetDomId;
         const path = getPath(targetId);
+        if (leafChanged) {
+          entryCache.clear();
+          TOOL_VIEW_DATA.clear();
+        }
+        if (leafChanged || sessionContext.entries === entries) sessionContext = { ...sessionContext, entries: path };
         updateLocation();
 
         if (leafChanged) {

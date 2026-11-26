@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import * as treeSelectorModule from "../../../src/ui/overlays/pickers/tree-selector";
 import { useControllerEnv } from "../../helpers/ucodingagen14";
@@ -24,8 +25,8 @@ const ASK_RESULT = {
 };
 const ASSISTANT_MESSAGE = { role: "assistant", content: [{ type: "text", text: "hi" }], timestamp: 0 };
 
-/** Opens `/tree` on a session whose leaf carries `message` beside an assistant entry `other`, then picks `entryId`. */
-async function pick(message: object, entryId: string, navigateTreeResult: object) {
+/** Opens `/tree` on the provided journal or a two-entry fixture, then picks `entryId`. */
+async function pick(message: object, entryId: string, navigateTreeResult: object, manager?: SessionManager) {
 	const leaf = { type: "message", id: "leaf", parentId: null, timestamp: "", message } as unknown as SessionEntry;
 	const other = {
 		type: "message",
@@ -34,7 +35,10 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 		timestamp: "",
 		message: ASSISTANT_MESSAGE,
 	} as unknown as SessionEntry;
-	const navigateTree = vi.fn(async () => navigateTreeResult as never);
+	const navigateTree = vi.fn(async () => {
+		manager?.branch(entryId);
+		return navigateTreeResult as never;
+	});
 	let picker: treeSelectorModule.TreeSelectorProps | undefined;
 	vi.spyOn(treeSelectorModule, "TreeSelector").mockImplementation(props => {
 		picker = props;
@@ -47,7 +51,7 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 			createRoot(factory);
 			return { node: {}, closed: false, close: vi.fn() };
 		}),
-		sessionManager: {
+		sessionManager: manager ?? {
 			getTree: () => [
 				{ entry: leaf, children: [] },
 				{ entry: other, children: [] },
@@ -64,6 +68,10 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 		},
 		statusLine: { refresh: () => {} },
 		shell: { size: () => ({ columns: 80, rows: 24 }) },
+		truncateTranscriptFromMessage: () => {
+			order.push("truncate");
+			return true;
+		},
 		renderInitialMessages: () => order.push("render"),
 		reloadTodos: async () => order.push("reloadTodos"),
 		showStatus: vi.fn(),
@@ -98,5 +106,23 @@ describe("SelectorController.showTreeSelector re-answering the active ask leaf",
 
 		const plain = await pick(ASSISTANT_MESSAGE, "other", { cancelled: false });
 		expect(plain.order).not.toContain("resume");
+	});
+
+	it("rebuilds the retained transcript when a rewind drops a context revision", async () => {
+		const manager = SessionManager.inMemory();
+		const originalId = manager.appendMessage({ role: "user", content: "original evidence", timestamp: 1 });
+		const target = manager.branchWithSummary(originalId, "kept");
+		manager.appendMessage({ role: "user", content: "to rewind", timestamp: 2 });
+		const original = manager.getEntry(originalId);
+		if (original?.type !== "message") throw new Error("Expected a user message");
+		await manager.appendContextRevision([
+			{ ...original, message: { role: "user", content: "[elided]", timestamp: 1 } },
+		]);
+		expect(manager.buildSessionContext().messages[0]).toMatchObject({ content: "[elided]" });
+
+		const { order } = await pick(ASSISTANT_MESSAGE, target, { cancelled: false }, manager);
+
+		expect(order).toEqual(["render", "reloadTodos"]);
+		expect(manager.buildSessionContext().messages[0]).toMatchObject({ content: "original evidence" });
 	});
 });

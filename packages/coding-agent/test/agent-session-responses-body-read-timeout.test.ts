@@ -344,6 +344,7 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		expect(harness.requests).toHaveLength(1);
 		expect(JSON.stringify(harness.sessionManager.getBranch())).toContain("historical tool result");
 		expect(JSON.stringify(harness.sessionManager.buildSessionContext().messages)).toContain("historical tool result");
+		expect(JSON.stringify(harness.session.agent.state.messages)).toContain("historical tool result");
 		expectTerminalError(harness);
 	});
 

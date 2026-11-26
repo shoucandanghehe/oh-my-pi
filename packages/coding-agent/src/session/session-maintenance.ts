@@ -45,7 +45,6 @@ import {
 	resolveThresholdTokens,
 	type ShakeConfig,
 	type ShakeRegion,
-	shakeRegionTouchedEntries,
 	type SummaryOptions,
 	shouldCompact,
 	shouldUseProviderNativeCompaction,
@@ -53,7 +52,6 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	DEFAULT_PRUNE_CONFIG,
-	type PruneResult,
 	pruneSupersededToolResults,
 	pruneToolOutputs,
 	readToolSupersedeKey,
@@ -1091,7 +1089,7 @@ export class SessionMaintenance {
 			return undefined;
 		}
 
-		await this.#persistPrune(result, "prune-tool-outputs");
+		await this.#persistPrune(branchEntries, "prune-tool-outputs");
 		return result;
 	}
 
@@ -1103,10 +1101,8 @@ export class SessionMaintenance {
 	 * provider prompt cache is cold), so it is cheap to run every turn. Gated
 	 * on the `compaction.supersedeReads` and `compaction.dropUseless` settings.
 	 *
-	 * Persists via `rewriteEntries` like every other history rewrite — the
-	 * session file must match the live (pruned) context or file-based forks
-	 * (`/fork`, `/tan`) and resume rebuild a divergent prefix and cold-miss the
-	 * provider prompt cache.
+	 * Appends context revisions so forks/resume replay the pruned view while
+	 * rewinding before the revision recovers the original result.
 	 */
 	async #pruneStaleToolResults(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
@@ -1135,7 +1131,7 @@ export class SessionMaintenance {
 			return undefined;
 		}
 
-		await this.#persistPrune(result, "prune-stale-tool-results");
+		await this.#persistPrune(branchEntries, "prune-stale-tool-results");
 		return result;
 	}
 
@@ -2650,8 +2646,7 @@ export class SessionMaintenance {
 				const warning = this.#compactionDeadEndWarning("clear large tool output");
 				const entry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 				if (entry) {
-					entry.warning = warning;
-					await this.#host.sessionManager.rewriteEntries();
+					await this.#host.sessionManager.appendContextRevision([{ ...entry, warning }]);
 				}
 				this.#host.emitNotice("warning", warning, "compaction");
 				return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
@@ -6414,6 +6409,8 @@ export class SessionMaintenance {
 		if (archive.withoutThinking || !snapcompact.archiveIncludesThinking(entry.summary, archive) || !archiveText) {
 			return readableView();
 		}
+		const manager = this.#host.sessionManager;
+		const source = { sessionId: manager.getSessionId(), leafId: manager.getLeafId() };
 		let view: snapcompact.ArchiveView;
 		try {
 			view = await this.#rerenderedView(entry, model, archive.frames.length, false);
@@ -6423,16 +6420,20 @@ export class SessionMaintenance {
 			});
 			return readableView();
 		}
-		const preserveData = entry.preserveData;
+		const current = manager.getBranchView().find(candidate => candidate.id === entry.id);
+		if (current?.type !== "compaction") return view;
+		const preserveData = current.preserveData;
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
-		entry.preserveData = {
-			...preserveData,
-			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
+		const revised: CompactionEntry = {
+			...current,
+			preserveData: {
+				...preserveData,
+				[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
+			},
 		};
 		try {
-			await this.#host.sessionManager.rewriteEntries();
+			await manager.appendContextRevision([revised], source);
 		} catch (error) {
-			entry.preserveData = preserveData;
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -6985,8 +6986,9 @@ export class SessionMaintenance {
 					if (deadEndWarning && frameRescueResult) {
 						const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 						if (stampEntry) {
-							stampEntry.warning = deadEndWarning;
-							await this.#host.sessionManager.rewriteEntries();
+							await this.#host.sessionManager.appendContextRevision([
+								{ ...stampEntry, warning: deadEndWarning },
+							]);
 						}
 					}
 					// A successful frame rescue rewrote history and activated a new
@@ -7892,17 +7894,14 @@ export class SessionMaintenance {
 			}
 		}
 
-		if (
-			rescueRan &&
-			savedCompactionEntry &&
-			getLatestCompactionEntry(this.#host.sessionManager.getBranch())?.id === savedCompactionEntry.id
-		) {
-			// Count the committed branch itself: projecting a second compaction on top of it would cut off the
-			// eval state note appended after the entry when the compaction keeps no tail.
+		const latestCompactionEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		if (rescueRan && savedCompactionEntry && latestCompactionEntry?.id === savedCompactionEntry.id) {
+			// The committed branch includes the eval state note, even when the compaction keeps no tail.
 			const postRescueTokensAfter = this.#projectCurrentBranchContextTokens();
-			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
-				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				await this.#host.sessionManager.rewriteEntries();
+			if (latestCompactionEntry.tokensAfter !== postRescueTokensAfter) {
+				await this.#host.sessionManager.appendContextRevision([
+					{ ...latestCompactionEntry, tokensAfter: postRescueTokensAfter },
+				]);
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
@@ -7915,8 +7914,7 @@ export class SessionMaintenance {
 			// collapsed transcript badges only the active entry.
 			const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch()) ?? savedCompactionEntry;
 			if (stampEntry) {
-				stampEntry.warning = deadEndWarning;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.appendContextRevision([{ ...stampEntry, warning: deadEndWarning }]);
 			}
 		}
 

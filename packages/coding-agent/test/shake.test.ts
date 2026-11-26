@@ -225,6 +225,8 @@ describe("AgentSession shake", () => {
 		it("drops the tool result, offloads to an artifact, and embeds the recovery link", async () => {
 			seedToolResult("X".repeat(4000));
 			appendRecentProtectedTail();
+			const originalEntries = structuredClone(sessionManager.getEntries());
+			const beforeShakeLeaf = sessionManager.getLeafId()!;
 			const replaceSpy = vi.spyOn(session.agent, "replaceMessages");
 			const rewrite = vi.spyOn(sessionManager, "rewriteEntries");
 			await sessionManager.flush();
@@ -256,6 +258,9 @@ describe("AgentSession shake", () => {
 			await sessionManager.flush();
 			expect(await file.text()).toBe(journalAfter);
 			expect(rewrite).not.toHaveBeenCalled();
+			expect(sessionManager.getEntries().slice(0, originalEntries.length)).toEqual(originalEntries);
+			sessionManager.branch(beforeShakeLeaf);
+			expect(branchToolResults()[0]?.content).toEqual([{ type: "text", text: "X".repeat(4000) }]);
 		});
 
 		it("elides history behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {
@@ -277,10 +282,17 @@ describe("AgentSession shake", () => {
 			expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
 		});
 
-		it("does not commit an asynchronous shake to a different branch", async () => {
+		it("does not commit an asynchronous shake after rewinding a context revision", async () => {
 			seedToolResult("X".repeat(4_000));
 			appendRecentProtectedTail();
-			const fork = sessionManager.getBranch()[0]!.id;
+			const fork = sessionManager.getLeafId()!;
+			const user = sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message.role === "user");
+			if (user?.type !== "message" || user.message.role !== "user") throw new Error("Expected user");
+			await sessionManager.appendContextRevision([
+				{ ...user, message: { ...user.message, content: "future branch context" } },
+			]);
 			const started = Promise.withResolvers<void>();
 			const resume = Promise.withResolvers<void>();
 			vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
@@ -296,9 +308,33 @@ describe("AgentSession shake", () => {
 
 			await expect(pending).rejects.toBeInstanceOf(compactionModule.CompactionCancelledError);
 			expect(sessionManager.getLeafId()).toBe(fork);
+			expect(sessionManager.getBranch().find(entry => entry.id === user.id)).toEqual(user);
+			expect(branchToolResults()[0]?.content).toEqual([{ type: "text", text: "X".repeat(4000) }]);
 			expect(
 				sessionManager.getEntries().some(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE),
 			).toBe(false);
+		});
+
+		it("cancels a shake if a concurrent revision replaces its input without moving to another branch", async () => {
+			seedToolResult("X".repeat(4000));
+			appendRecentProtectedTail();
+			const target = sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message.role === "toolResult");
+			if (target?.type !== "message" || target.message.role !== "toolResult")
+				throw new Error("Expected tool result");
+			const replacement = {
+				...target,
+				message: { ...target.message, content: [{ type: "text" as const, text: "revised result" }] },
+			};
+			vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementationOnce(async () => {
+				await sessionManager.appendContextRevision([replacement]);
+				return {};
+			});
+
+			await expect(session.shake("elide")).rejects.toBeInstanceOf(compactionModule.CompactionCancelledError);
+			expect(branchToolResults()[0]?.content).toEqual([{ type: "text", text: "revised result" }]);
+			expect(sessionManager.getBranch().at(-1)?.type).toBe("context_revision");
 		});
 
 		it("continues artifact-less when ordinary shake cannot allocate an artifact", async () => {
@@ -517,7 +553,8 @@ describe("AgentSession shake", () => {
 				content: [{ type: "text", text: "look" }, PNG],
 				timestamp: Date.now(),
 			};
-			sessionManager.appendMessage(withImage);
+			const originalLeaf = sessionManager.appendMessage(withImage);
+			const originalEntries = structuredClone(sessionManager.getEntries());
 
 			const result = await session.shake("images");
 
@@ -525,6 +562,9 @@ describe("AgentSession shake", () => {
 			expect(JSON.stringify(branchUsers()[0]?.content)).not.toContain('"image"');
 			expect(withImage.content).toContainEqual(PNG);
 			expect(await session.shake("images")).toMatchObject({ imagesDropped: 0 });
+			expect(sessionManager.getEntries().slice(0, originalEntries.length)).toEqual(originalEntries);
+			sessionManager.branch(originalLeaf);
+			expect(branchUsers()[0]?.content).toEqual(withImage.content);
 		});
 
 		it.each([true, false])(
@@ -589,6 +629,8 @@ describe("AgentSession shake", () => {
 			sessionManager.appendMessage(mixed);
 			sessionManager.appendMessage(thinkingOnly);
 			syncAgent();
+			const originalLeaf = sessionManager.getLeafId()!;
+			const originalEntries = structuredClone(sessionManager.getEntries());
 			const tokenizer = new Tokenizer();
 			const count = () => tokenizer.countMessages(branchAssistants(), PRUNE);
 			const before = count();
@@ -611,6 +653,14 @@ describe("AgentSession shake", () => {
 				expect(blockTypes(assistants)).toEqual(["text"]);
 				expect(assistants.some(message => message.content.length === 0)).toBe(true);
 			}
+			await withPersisted(persisted => {
+				expect(persisted.getEntries().slice(0, originalEntries.length)).toEqual(originalEntries);
+				persisted.branch(originalLeaf);
+				expect(branchAssistants(persisted).map(message => message.content)).toEqual([
+					mixed.content,
+					thinkingOnly.content,
+				]);
+			});
 		});
 
 		it("durably clears a surviving continuity note after its typed thinking was already shaken", async () => {
@@ -645,9 +695,11 @@ describe("AgentSession shake", () => {
 				const delta = persisted
 					.getBranch()
 					.find(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE);
-				expect(delta?.parentId).toBe(anchorId);
+				if (!delta) throw new Error("Expected a persisted shake delta");
+				expect(delta.parentId).toBe(anchorId);
+				expect(persisted.getLeafId()).toBe(delta.id);
 				expect(persisted.getEntry(keepId)?.parentId).toBe(noteId);
-				expect(persisted.getBranch(siblingId).map(entry => entry.id)).toContain(noteId);
+				expect(persisted.getBranch(siblingId).find(entry => entry.id === noteId)).toMatchObject({ content: quote });
 				expect(
 					convertToLlm(persisted.buildSessionContext().messages, model).map(message => message.content),
 				).toEqual([[{ type: "text", text: "keep this fact" }], [{ type: "text", text: "latest answer" }]]);
@@ -791,6 +843,7 @@ describe("AgentSession shake", () => {
 			const contentBefore = structuredClone(replayed.content);
 			const spies = [
 				vi.spyOn(sessionManager, "rewriteEntries"),
+				vi.spyOn(sessionManager, "appendContextRevision"),
 				vi.spyOn(session.agent, "replaceMessages"),
 				vi.spyOn(sessionManager, "appendShakeDelta"),
 			];
@@ -914,6 +967,7 @@ describe("AgentSession shake", () => {
 			syncAgent();
 			const before = session.agent.tokenizer.countMessage(rebuilt, PRUNE);
 			const rewriteEntries = vi.spyOn(sessionManager, "rewriteEntries");
+			const appendDelta = vi.spyOn(sessionManager, "appendShakeDelta");
 
 			const result = await session.shake("thinking");
 
@@ -924,6 +978,7 @@ describe("AgentSession shake", () => {
 			expect(rebuilt.content[0]?.type).toBe("thinking");
 			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(projected, PRUNE));
 			expect(rewriteEntries).not.toHaveBeenCalled();
+			expect(appendDelta).toHaveBeenCalledTimes(1);
 			const summary = formatShakeSummary(result);
 			expect(summary).toContain("Dropped 1 thinking block");
 			expect(summary).toContain("kept");

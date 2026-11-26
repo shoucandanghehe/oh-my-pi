@@ -132,7 +132,13 @@ it("replays compacted excerpts after journal reload without stamping full elisio
 	expect(projected.message.prunedAt).toBeUndefined();
 });
 
-it("replays live plans against the clipped bytes of a persisted result, argument, and text span", () => {
+/** Older journals clipped ordinary fields at 500k characters but kept SHAKE deltas intact. */
+function legacyJournal(entries: SessionEntry[], original: string): SessionEntry[] {
+	const clipped = original.slice(0, 500_000 - TRUNCATION_NOTICE.length) + TRUNCATION_NOTICE;
+	return JSON.parse(JSON.stringify(entries), (_key, value: unknown) => (value === original ? clipped : value));
+}
+
+it("preserves full result, argument and text spans and replays the same plan on legacy clipped copies", () => {
 	using dir = TempDir.createSync("shake-delta-");
 	const blobs = new BlobStore(dir.path());
 	const text = "0123456789".repeat(90_000);
@@ -220,13 +226,17 @@ it("replays live plans against the clipped bytes of a persisted result, argument
 	]);
 	const raw = [result, assistant, user, suffix, event("mark", "suffix", delta)];
 	const disk: SessionEntry[] = raw.map(entry => JSON.parse(JSON.stringify(prepareEntryForPersistence(entry, blobs))));
-	const persistedUser = disk[2];
-	if (persistedUser.type !== "message" || persistedUser.message.role !== "user") throw new Error("Expected user");
-	expect(persistedUser.message.content).toContain(TRUNCATION_NOTICE);
-	const projected = projectShakeBranch(disk);
-	expect(projected[0]).toMatchObject({ message: { content: [{ type: "text", text: compacted }] } });
-	expect(projected[1]).toMatchObject({ message: { content: [{ type: "toolCall", arguments: { input: "elided" } }] } });
-	expect(projected[2]).toMatchObject({ message: { content: "brief" } });
+	expect(disk[0]).toMatchObject({ message: { content: [{ type: "text", text }] } });
+	expect(disk[1]).toMatchObject({ message: { content: [{ type: "toolCall", arguments: { input: text } }] } });
+	expect(disk[2]).toMatchObject({ message: { content: text } });
+	const full = projectShakeBranch(disk);
+	expect(full[3]).toMatchObject({ message: { content: "012345block456789" } });
+	const projected = projectShakeBranch(legacyJournal(disk, text));
+	for (const branch of [full, projected]) {
+		expect(branch[0]).toMatchObject({ message: { content: [{ type: "text", text: compacted }] } });
+		expect(branch[1]).toMatchObject({ message: { content: [{ type: "toolCall", arguments: { input: "elided" } }] } });
+		expect(branch[2]).toMatchObject({ message: { content: "brief" } });
+	}
 	expect(projected[3]).toMatchObject({ message: { content: `012345block${TRUNCATION_NOTICE}` } });
 });
 
@@ -274,7 +284,9 @@ it("carries a shifted persistence cutoff into the next live plan", () => {
 	const disk: SessionEntry[] = [...raw, event("last", "first", final)].map(e =>
 		JSON.parse(JSON.stringify(prepareEntryForPersistence(e, blobs))),
 	);
-	expect(projectShakeBranch(disk)[0]).toMatchObject({ message: { content: [{ type: "text", text: "summary" }] } });
+	const expected = { message: { content: [{ type: "text", text: "summary" }] } };
+	expect(projectShakeBranch(disk)[0]).toMatchObject(expected);
+	expect(projectShakeBranch(legacyJournal(disk, text))[0]).toMatchObject(expected);
 });
 
 it("collapses paired exchanges together and never collapses a result without its call", () => {

@@ -113,10 +113,10 @@ describe("SessionManager signature persistence", () => {
 		["strips Copilot", "openai-responses", "github-copilot", false],
 		["keeps openai-codex", "openai-codex-responses", "openai-codex", true],
 	] as const)(
-		"%s replay payload, dropping the duplicated reasoning signature",
+		"%s in the resumed context while preserving the raw payload once",
 		async (_l, api, provider, keeps) => {
 			const session = SessionManager.create(tempDir.path(), tempDir.path());
-			// >MAX_PERSIST_CHARS: regresses persistence truncating providerPayload reasoning items.
+			// Larger than the historical persistence truncation limit.
 			const encrypted = `ENCRYPTED_REASONING_${"E".repeat(600_000)}`;
 			const reasoning = { type: "reasoning", id: "rs_1", encrypted_content: encrypted };
 			const providerPayload: ProviderPayload = { type: "openaiResponsesHistory", provider, items: [reasoning] };
@@ -136,7 +136,9 @@ describe("SessionManager signature persistence", () => {
 			expect(persisted.split(encrypted).length - 1).toBe(1);
 
 			const reloaded = await reload(session);
-			const restored = message(reloaded, "assistant");
+			expect(message(reloaded, "assistant").providerPayload).toEqual(providerPayload);
+			const restored = reloaded.buildSessionContext().messages.find(message => message.role === "assistant");
+			if (restored?.role !== "assistant") throw new Error("Expected resumed assistant");
 			expect(restored.content[0]).toEqual({ ...thinking, thinkingSignature: undefined });
 			expect(restored.providerPayload).toEqual(keeps ? providerPayload : undefined);
 			// Rehydration never rewrites the file.
@@ -147,16 +149,15 @@ describe("SessionManager signature persistence", () => {
 		15_000,
 	);
 
-	it("truncates oversized content in INVALID server-tool blocks instead of preserving them", async () => {
-		// A block failing isAnthropicServerToolHistoryBlock must NOT take the atomic path.
+	it("preserves oversized unrecognized server-tool content in the journal", async () => {
 		const session = SessionManager.create(tempDir.path(), tempDir.path());
 		// Missing id: fails history-block validation.
 		session.appendMessage(
 			assistant([serverTool({ type: "server_tool_use", name: "web_search", input: { oversized } })]),
 		);
 		const raw = await fs.readFile(await flushed(session), "utf-8");
-		expect(raw).not.toContain(oversized);
-		expect(raw).toContain("[Session persistence truncated large content]");
+		expect(raw).toContain(oversized);
+		expect(raw).not.toContain("[Session persistence truncated large content]");
 		await session.close();
 	});
 
@@ -223,11 +224,8 @@ describe("SessionManager signature persistence", () => {
 				const entry = reloaded.getEntries().find(item => item.type === "compaction");
 				if (entry?.type !== "compaction") throw new Error("Expected compaction");
 				expect(entry.preserveData).toEqual(preserveData);
-				expect(entry.summary).toHaveLength(500_000);
-				expect(entry.summary.endsWith("\n\n[Session persistence truncated large content]")).toBe(true);
-				expect(entry.details).toEqual({
-					text: expect.stringMatching(/^D+\n\n\[Session persistence truncated large content\]$/),
-				});
+				expect(entry.summary).toBe("summary ".repeat(75_000));
+				expect(entry.details).toEqual(details);
 				expect(retry ? getterReads > 0 : getterReads === 0).toBe(true);
 			} finally {
 				await reloaded.close();
@@ -237,7 +235,7 @@ describe("SessionManager signature persistence", () => {
 	);
 
 	it.each(["tool details", "snapcompact frames"] as const)(
-		"caps ordinary encrypted-compaction lookalikes in %s and strips their transient events",
+		"keeps ordinary text in encrypted-compaction lookalikes in %s and strips their transient events",
 		async location => {
 			const session = SessionManager.create(tempDir.path(), tempDir.path());
 			session.appendMessage({ role: "user", content: "run the tool", timestamp: 1 });
@@ -292,12 +290,11 @@ describe("SessionManager signature persistence", () => {
 					if (!isRecord(marker)) throw new Error("Expected details object");
 					marker = marker[key];
 				}
-				if (!isRecord(marker) || typeof marker.text !== "string") throw new Error("Expected compaction lookalike");
-				expect(marker.text.length).toBe(500_000);
+				if (!isRecord(marker)) throw new Error("Expected compaction lookalike");
 				expect(marker).toEqual({
 					type: "compaction",
 					encrypted_content: "x",
-					text: expect.stringMatching(/^T+\n\n\[Session persistence truncated large content\]$/),
+					text: fakeMarker.text,
 				});
 			} finally {
 				await reloaded.close();
@@ -307,7 +304,7 @@ describe("SessionManager signature persistence", () => {
 	);
 
 	it.each(["compaction", "compaction_summary"])(
-		"caps %s lookalikes inside extension compaction details",
+		"strips transient events from %s lookalikes inside extension compaction details",
 		async type => {
 			const session = SessionManager.create(tempDir.path(), tempDir.path());
 			const keptId = session.appendMessage({ role: "user", content: "before", timestamp: 1 });
@@ -335,9 +332,8 @@ describe("SessionManager signature persistence", () => {
 				if (!isRecord(item)) throw new Error("Expected ordinary compaction-shaped object");
 				expect(item).toEqual({
 					type,
-					encrypted_content: expect.stringMatching(/^X+\n\n\[Session persistence truncated large content\]$/),
+					encrypted_content: "X".repeat(600_000),
 				});
-				expect(String(item.encrypted_content)).toHaveLength(500_000);
 			} finally {
 				await reloaded.close();
 			}
@@ -365,13 +361,12 @@ describe("SessionManager signature persistence", () => {
 		try {
 			const entry = reloaded.getEntries().find(item => item.type === "compaction");
 			if (entry?.type !== "compaction") throw new Error("Expected compaction");
-			const capped = expect.stringMatching(/^W+\n\n\[Session persistence truncated large content\]$/);
 			expect(entry.preserveData).toEqual({
-				note: capped,
+				note: oversized,
 				openaiRemoteCompaction: {
 					compactionItem,
-					replacementHistory: [alias, { type: "message", text: capped }],
-					note: capped,
+					replacementHistory: [alias, { type: "message", text: oversized }],
+					note: oversized,
 				},
 			});
 			expect(state.note).toBe(oversized);

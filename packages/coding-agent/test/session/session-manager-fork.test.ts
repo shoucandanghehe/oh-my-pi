@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import {
 	CURRENT_SESSION_VERSION,
+	replayContextRevisions,
 	type SessionEntry,
 	type SessionHeader,
 	type SessionMessageEntry,
@@ -244,9 +245,31 @@ describe("SessionManager.forkFrom", () => {
 			nestedUsage,
 		);
 		const call = toolCall("task-call-1", "task", { task: "inspect" });
+		const assistantEntry = message("assistant-1", null, assistant([call], "toolUse", assistantUsage));
+		const resultEntry = message(
+			"task-result-1",
+			"assistant-1",
+			toolResult("task-call-1", "task", "completed worker", taskDetails),
+		);
 		const source = await writeSource(tempDir.path(), "cost-source", [
-			message("assistant-1", null, assistant([call], "toolUse", assistantUsage)),
-			message("task-result-1", "assistant-1", toolResult("task-call-1", "task", "completed worker", taskDetails)),
+			assistantEntry,
+			resultEntry,
+			{
+				type: "context_revision",
+				id: "billing-revision",
+				parentId: resultEntry.id,
+				timestamp,
+				revisions: [
+					{
+						...assistantEntry,
+						message: assistant([call, { type: "text", text: "revised context" }], "toolUse", assistantUsage),
+					},
+					{
+						...resultEntry,
+						message: { ...resultEntry.message, content: [{ type: "text", text: "[elided task result]" }] },
+					},
+				],
+			},
 		]);
 		const sourceText = await Bun.file(source.sourceFile).text();
 		const sourceManager = await SessionManager.open(source.sourceFile, source.sessionDir, undefined, {
@@ -258,13 +281,16 @@ describe("SessionManager.forkFrom", () => {
 		expect(preserved.manager.getUsageStatistics().cost).toBe(16);
 
 		const reset = await fork(source, "reset", { resetInheritedCost: true });
-		const [assistantEntry, resultEntry] = await loadHistory(reset.file);
-		if (assistantEntry?.type !== "message" || assistantEntry.message.role !== "assistant") {
+		const raw = await loadHistory(reset.file);
+		const [revisedAssistant, revisedResult] = replayContextRevisions(raw);
+		if (revisedAssistant?.type !== "message" || revisedAssistant.message.role !== "assistant") {
 			throw new Error("expected assistant message");
 		}
-		if (resultEntry?.type !== "message" || resultEntry.message.role !== "toolResult") {
+		if (revisedResult?.type !== "message" || revisedResult.message.role !== "toolResult") {
 			throw new Error("expected task tool result");
 		}
+		expect(revisedAssistant.message.content).toContainEqual({ type: "text", text: "revised context" });
+		expect(revisedResult.message.content).toEqual([{ type: "text", text: "[elided task result]" }]);
 		// Token counts are context, not spend — compaction anchors depend on them.
 		const expectUsageReset = (actual: Usage | undefined, expected: Usage) => {
 			expect(actual).toEqual({ ...expected, cost: zeroCost, credits: undefined, premiumRequests: undefined });
@@ -279,8 +305,10 @@ describe("SessionManager.forkFrom", () => {
 			if (!isTaskToolDetails(nested)) throw new Error("expected nested task details");
 			return nested;
 		};
-		expectUsageReset(assistantEntry.message.usage, assistantUsage);
-		const details = resultEntry.message.details;
+		expectUsageReset(revisedAssistant.message.usage, assistantUsage);
+		expect(raw[0]).toMatchObject({ message: { usage: { cost: zeroCost } } });
+		expect(raw[1]).toMatchObject({ message: { details: { usage: { cost: zeroCost } } } });
+		const details = revisedResult.message.details;
 		if (!isTaskToolDetails(details)) throw new Error("expected task tool details");
 		expectSnapshotReset(details, taskUsage, nestedUsage);
 		expectSnapshotReset(nestedTask(details.results[0]?.extractedToolData), grandchildUsage);
