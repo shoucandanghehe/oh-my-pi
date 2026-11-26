@@ -45,6 +45,7 @@ import {
 	resolveThresholdTokens,
 	type ShakeConfig,
 	type ShakeRegion,
+	shakeRegionTouchedEntries,
 	type SummaryOptions,
 	shouldCompact,
 	shouldUseProviderNativeCompaction,
@@ -76,6 +77,7 @@ import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/o
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
+import { usesOpenAIReasoningPrefixBinding } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
@@ -149,6 +151,7 @@ import {
 } from "./role-models";
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
+	buildBranchContext,
 	buildSessionContext,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
@@ -157,7 +160,7 @@ import {
 	pendingRetainedPromptsBlock,
 	RETAINED_PROMPT_BUDGET_KEY,
 } from "./session-context";
-import type { CompactionEntry, SessionEntry } from "./session-entries";
+import type { CompactionEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
 import { isPersistenceTruncatedString } from "./session-persistence";
@@ -341,14 +344,14 @@ interface ThinkingWire {
 }
 
 /**
- * Usage anchor for a shake pass: the newest anchor index after the latest compaction, and whether a branch index lies
- * in what the anchor's provider-reported prompt carried (before the anchor and, when a remote compaction's
- * replacement history hides the earlier wire, after its cutoff). Only savings there may be subtracted from it.
+ * Locate the latest usage anchor and the prefix its provider-reported prompt carried.
+ * Only savings there may be subtracted; a remote replacement hides entries before its cutoff.
  */
-function branchUsageAnchor(
-	branchEntries: readonly SessionEntry[],
-	latestCompaction = getLatestCompactionEntry(branchEntries),
-): { anchorIndex: number; isAnchored: (index: number) => boolean } {
+function branchUsageAnchor(branchEntries: readonly SessionEntry[]): {
+	anchorIndex: number;
+	isAnchored: (index: number) => boolean;
+} {
+	const latestCompaction = getLatestCompactionEntry(branchEntries);
 	const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
 	const hasRemoteReplacementHistory = getOpenAiRemoteCompactionPayload(latestCompaction) !== undefined;
 	const anchorIndex = findUsageAnchorIndex(branchEntries, compactionIndex);
@@ -496,6 +499,8 @@ function findCompactionSnapshot(branch: readonly SessionEntry[], leafId: string)
 		const entry = branch[i];
 		if (
 			entry.type === "compaction" ||
+			entry.type === "context_revision" ||
+			entry.type === "branch_summary" ||
 			entry.type === "reset_boundary" ||
 			(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)
 		)
@@ -1032,19 +1037,30 @@ export class SessionMaintenance {
 		return { ...config, protectedTools: [...config.protectedTools, planMatcher] };
 	}
 
-	/**
-	 * Durably commit a prune pass, restoring the blanked results when the rewrite
-	 * fails so live context never diverges from the history its derived state
-	 * (advisor prefix, todo phases, provider sessions) was built from.
-	 */
-	/** Persists a prune (undoing it if the rewrite fails) and rebuilds the live context from the rewritten branch. */
-	async #persistPrune(result: PruneResult, advisorRebaseReason: string): Promise<void> {
-		try {
-			await this.#host.sessionManager.rewriteEntries();
-		} catch (error) {
-			result.undo();
-			throw error;
-		}
+	/** Pruning replaces content and stamps prunedAt. Isolate only the tool results it can edit. */
+	#snapshotMaintenanceBranch(): SessionEntry[] {
+		return this.#host.sessionManager
+			.getModelBranchView()
+			.map(entry =>
+				entry.type === "message" && entry.message.role === "toolResult" && entry.message.prunedAt === undefined
+					? { ...entry, message: { ...entry.message } }
+					: entry,
+			);
+	}
+
+	/** Rebuild derived context after the revised tool outputs are durable. */
+	async #persistPrune(branchEntries: readonly SessionEntry[], advisorRebaseReason: string): Promise<void> {
+		// Never write earlier model-only shake edits back into the display branch.
+		const manager = this.#host.sessionManager;
+		const original = manager.getModelBranchView();
+		const revisions = branchEntries.filter(
+			(entry, index): entry is SessionMessageEntry =>
+				entry !== original[index] &&
+				entry.type === "message" &&
+				entry.message.role === "toolResult" &&
+				entry.message.prunedAt !== undefined,
+		);
+		await manager.appendContextRevision(revisions);
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAdvisorPrefix(advisorRebaseReason);
@@ -1053,7 +1069,7 @@ export class SessionMaintenance {
 	}
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
-		const branchEntries = this.#host.sessionManager.getBranchView();
+		const branchEntries = this.#snapshotMaintenanceBranch();
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneToolOutputs(
@@ -1095,7 +1111,7 @@ export class SessionMaintenance {
 	async #pruneStaleToolResults(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
-		const branchEntries = this.#host.sessionManager.getBranchView();
+		const branchEntries = this.#snapshotMaintenanceBranch();
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneSupersededToolResults(
@@ -1106,10 +1122,9 @@ export class SessionMaintenance {
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,
 				protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools],
-				// Never re-write summarized-away entries; only flush the whole sent
-				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
+				// Cold caches usually permit deeper pruning, but OpenAI's encrypted reasoning still binds its prefix.
 				keepBoundaryId,
-				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
+				idleFlushMs: usesOpenAIReasoningPrefixBinding(model) ? Number.POSITIVE_INFINITY : PRUNE_IDLE_FLUSH_MS,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
 				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
@@ -2344,6 +2359,7 @@ export class SessionMaintenance {
 			.some(
 				entry =>
 					isTranscriptEntry(entry) ||
+					entry.type === "context_revision" ||
 					(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) ||
 					entry.type === "branch_summary" ||
 					entry.type === "compaction" ||
@@ -3270,7 +3286,7 @@ export class SessionMaintenance {
 					? armed.snapshotLeafId
 					: undefined),
 		});
-		const branchCurrentTokens = this.#projectCurrentBranchContextTokens(branch);
+		const branchCurrentTokens = this.#projectCurrentBranchContextTokens();
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
@@ -5373,14 +5389,16 @@ export class SessionMaintenance {
 	 * Current branch context tokens in the same `buildSessionContext` +
 	 * {@link #countProjectedMessages} domain as {@link #projectCompactionContextTokens}.
 	 */
-	#projectCurrentBranchContextTokens(branch: SessionEntry[] = this.#host.sessionManager.getBranch()): number {
+	#projectCurrentBranchContextTokens(
+		branch: readonly SessionEntry[] = this.#host.sessionManager.getModelBranchView(),
+	): number {
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
 			this.#host.settings.revision,
 		);
 		if (branch.length === 0) return nonMessageTokens;
-		const current = buildSessionContext(branch, undefined, undefined, this.#contextBuildOptions);
+		const current = buildBranchContext(branch, this.#contextBuildOptions);
 		return nonMessageTokens + this.#countProjectedMessages(current.messages);
 	}
 
@@ -5408,9 +5426,7 @@ export class SessionMaintenance {
 		const firstKeptIdx = firstKeptEntryId ? branch.findIndex(entry => entry.id === firstKeptEntryId) : -1;
 		const keptEntries = firstKeptIdx >= 0 ? branch.slice(firstKeptIdx) : [];
 		const keptContext =
-			keptEntries.length > 0
-				? buildSessionContext(keptEntries, undefined, undefined, this.#contextBuildOptions)
-				: undefined;
+			keptEntries.length > 0 ? buildBranchContext(keptEntries, this.#contextBuildOptions) : undefined;
 		const keptTokens = keptContext
 			? this.#countProjectedMessages(keptContext.messages)
 			: this.#countProjectedMessages(preparation.recentMessages);

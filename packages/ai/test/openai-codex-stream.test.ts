@@ -29,7 +29,8 @@ import type {
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { sse as responsesSse, textEvents } from "./fixtures/openai-responses-server";
 import { withEnv } from "./helpers";
 import {
 	CHATGPT_BACKEND,
@@ -302,6 +303,44 @@ describe("openai-codex streaming", () => {
 		expect(upgrades).toBe(1);
 		expect(onResponse).toHaveBeenCalledTimes(1);
 		expect(onResponse).toHaveBeenCalledWith(expect.objectContaining({ status: 200, requestId: "req_sse" }), model);
+	});
+
+	it("records Codex reports from SSE and WebSocket and shares removal warning state across them", async () => {
+		const removed = { type: "reasoning", action: "removed", id: "rs_1", reason: "prefix_mismatch" };
+		const turnBoundary = { type: "reasoning", action: "removed", reason: "turn_boundary" };
+		const withReport = (id: string, terminalReport?: unknown[]) => [
+			{ type: "response.in_progress", response: { id, input_transformations: [removed] } },
+			...textEvents("answer", id).slice(0, -1),
+			{
+				type: "response.completed",
+				response: { id, status: "completed", input_transformations: terminalReport },
+			},
+		];
+		installScriptedWebSocket(socket => {
+			for (const event of withReport("resp_ws", [removed, turnBoundary])) socket.sendJson(event);
+		});
+		const fetch = captureFetch(() => responsesSse(withReport("resp_sse")));
+		using options = wsSession("input-transformations", { fetch });
+		const warn = vi.spyOn(logger, "warn");
+		const model = createCodexTestModel();
+		for (const preferWebsockets of [false, "only"] as const) {
+			const result = await runCodex(model, createCodexTestContext(), { ...options, preferWebsockets });
+			expect(result.stopReason).toBe("stop");
+			expect(result.responseId).toBe(preferWebsockets ? "resp_ws" : "resp_sse");
+			expect(result.inputTransformations).toEqual(preferWebsockets ? [removed, turnBoundary] : [removed]);
+		}
+		expect(warn.mock.calls.filter(([message]) => message === "OpenAI Responses removed input reasoning")).toEqual([
+			[
+				"OpenAI Responses removed input reasoning",
+				{
+					provider: "openai-codex",
+					model: model.id,
+					count: 1,
+					countsByReason: { prefix_mismatch: 1 },
+					firstItemId: "rs_1",
+				},
+			],
+		]);
 	});
 
 	it.each(["arguments.done", "output_item.done", "terminal"])(
