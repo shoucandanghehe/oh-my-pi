@@ -24,7 +24,8 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { widthEpoch } from "../../text/width";
 import type { FramePlan } from "../contract";
-import { alternatePlacement, rasterDamage } from "../images/viewport";
+import { KITTY_PLACEHOLDER } from "../images/kitty";
+import { alternatePlacements, rasterDamage } from "../images/viewport";
 import type { KeyboardScreenModes } from "../io";
 import {
 	ALT_ENTER,
@@ -88,8 +89,9 @@ export interface FrameImages {
 	/**
 	 * Sequences to write before rows drawn on `screen`. kitty and Ghostty keep
 	 * one image store per screen, so data sent on one is unknown to the other.
+	 * A fullscreen frame supplies its visible Kitty image ids; the alternate screen has no scrollback.
 	 */
-	takeSequences(screen: Screen): string;
+	takeSequences(screen: Screen, visibleImages?: ReadonlySet<number>): string;
 	/** The alternate screen was entered: kitty and Ghostty start it with an empty image store. */
 	enteredAlternate?(): void;
 	/**
@@ -280,6 +282,8 @@ export class FrameWriter {
 	 * so a graceful stop mid-resize still leaves its history and viewport.
 	 */
 	#deferred: FramePlan | undefined;
+	/** The backend prepared new hit geometry, but the driver held its frame for output backlog. */
+	#held = false;
 	/** Viewport rows a height shrink pushed into scrollback, oldest first (see `#pushedBy`). */
 	#pushed: string[] = [];
 	/** Where the cursor report after that shrink must find the cursor for `#pushed` to hold; undefined once checked. */
@@ -309,7 +313,7 @@ export class FrameWriter {
 
 	/** Map a pointer report into the frame actually on screen, never guessing an unknown inline anchor. */
 	viewportRow(screenRow: number): number | null {
-		if (!this.#started || screenRow < 0 || screenRow >= this.#rows) return null;
+		if (!this.#started || this.#held || screenRow < 0 || screenRow >= this.#rows) return null;
 		if (this.#alt) return this.#fullscreen && this.#altShown ? screenRow : null;
 		if (this.#stale || this.#anchoring || this.#deferred || !this.#topKnown()) return null;
 		const row = screenRow - this.#topLo;
@@ -347,6 +351,7 @@ export class FrameWriter {
 		this.#inlineWritten = false;
 		this.#replayAppends = false;
 		this.#deferred = undefined;
+		this.#held = false;
 		this.#pushed = [];
 		this.#pushedCursor = undefined;
 		this.#partialShellLine = deferShellLine && (!cursor || cursor.col > 0);
@@ -371,6 +376,7 @@ export class FrameWriter {
 	 */
 	present(frame: FramePlan): number | undefined {
 		if (!this.#started) return undefined;
+		this.#held = false;
 		if (frame.fullscreen) {
 			this.#deferred = undefined;
 			if (!this.#anchoring) this.#paintAlternate(frame.fullscreen, frame.cursor, "", true);
@@ -407,7 +413,9 @@ export class FrameWriter {
 	 * the writer stops, so a shutdown flush is not lost.
 	 */
 	hold(frame: FramePlan): void {
-		if (this.#started) this.#deferred = frame.fullscreen ? undefined : frame;
+		if (!this.#started) return;
+		this.#held = true;
+		this.#deferred = frame.fullscreen ? undefined : frame;
 	}
 
 	/** Whether a settled width change replays history (the policy rebuilds or appends it, not in place). */
@@ -900,8 +908,9 @@ export class FrameWriter {
 			width === this.#altNormalizedWidth && epoch === this.#altNormalizedEpoch ? this.#altNormalized : undefined;
 		const nextNorm = new Map<string, NormalizedRow>();
 		const next: string[] = [];
-		const nextWidths: (number | undefined)[] = [];
-		let placements: Set<string> | undefined;
+		const nextWidths: number[] = [];
+		const placements = new Set<string>();
+		const visibleImages = new Set<number>();
 		let anchors = false;
 		let altGraphics = false;
 		let altOsc66 = false;
@@ -911,21 +920,24 @@ export class FrameWriter {
 			if (!entry) entry = normalizeRowMeta(raw, width);
 			nextNorm.set(raw, entry);
 			anchors ||= entry.text.includes("\x1b7\x1b[");
-			const placement = alternatePlacement(entry.text, row);
-			next.push(placement?.row ?? entry.text);
-			nextWidths.push(placement ? undefined : entry.width);
-			altGraphics ||= entry.graphics || Boolean(placement);
+			next.push(
+				entry.graphics || entry.text.includes(KITTY_PLACEHOLDER)
+					? alternatePlacements(entry.text, row, visibleImages, placements)
+					: entry.text,
+			);
+			nextWidths.push(entry.width);
+			altGraphics ||= entry.graphics;
 			altOsc66 ||= entry.osc66;
-			if (placement) (placements ??= new Set()).add(placement.deletion);
 		}
 		this.#altNormalized = nextNorm;
 		this.#altNormalizedWidth = width;
 		this.#altNormalizedEpoch = epoch;
 		const hadAltPlacements = Boolean(this.#altPlacements);
 		if (this.#altPlacements) {
-			for (const deletion of this.#altPlacements) if (!placements?.has(deletion)) lead += deletion;
+			for (const deletion of this.#altPlacements) if (!placements.has(deletion)) lead += deletion;
 		}
-		this.#altPlacements = placements;
+		this.#altPlacements = placements.size > 0 ? placements : undefined;
+		altGraphics ||= visibleImages.size > 0;
 		const hadAltAnchors = this.#altAnchors;
 		const damaged = this.#altShown && (anchors || hadAltAnchors) ? rasterDamage(shown, next) : undefined;
 		this.#altAnchors = anchors;
@@ -934,7 +946,7 @@ export class FrameWriter {
 			this.#altShown !== null &&
 			!anchors &&
 			!hadAltAnchors &&
-			!placements &&
+			!this.#altPlacements &&
 			!hadAltPlacements &&
 			!altGraphics &&
 			!this.#altShownGraphics
@@ -967,7 +979,7 @@ export class FrameWriter {
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;
 		const park = show ? position(cursor.row, Math.min(cursor.col, width - 1)) : body ? position(height - 1, 0) : "";
-		this.#write(body, park, show, lead);
+		this.#write(body, park, show, lead, fullscreen ? visibleImages : undefined);
 	}
 
 	/**
@@ -1145,8 +1157,8 @@ export class FrameWriter {
 	 * One frame write: `lead` (a screen switch and erase), images, rows with
 	 * autowrap off, cursor parked and shown/hidden inside the update.
 	 */
-	#write(body: string, park: string, show: boolean, lead = ""): void {
-		const images = this.#options.images?.takeSequences(this.#alt ? "alternate" : "main") ?? "";
+	#write(body: string, park: string, show: boolean, lead = "", visibleImages?: ReadonlySet<number>): void {
+		const images = this.#options.images?.takeSequences(this.#alt ? "alternate" : "main", visibleImages) ?? "";
 		const visibility = show === this.#visible ? "" : show ? CURSOR_SHOW : CURSOR_HIDE;
 		if (!lead && !images && !body && !park && !visibility) return;
 		const sync = this.#options.synchronizedOutput();

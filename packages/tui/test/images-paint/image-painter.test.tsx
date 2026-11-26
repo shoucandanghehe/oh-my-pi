@@ -187,3 +187,37 @@ test("a settled block waits for its kitty PNG conversion before going to in-plac
 		await term.driver.stop();
 	}
 });
+
+test("fullscreen places only the image that intersects the displayed transcript", async () => {
+	const term = await startProcessDriver({ env: { TERM_PROGRAM: "ghostty", PI_NO_KITTY_PLACEHOLDERS: "1" } });
+	const { driver } = term;
+	driver.images.setBudget(1);
+	const older = registerBlob(Buffer.concat([PNG_BYTES, Buffer.from([0])]), "image/png");
+	const surface = createSurface(() => ({
+		main: [
+			<image key="older" blob={older} w={100} h={100} max={{ w: "4ch" }} />,
+			<rows key="text" lines={Array.from({ length: driver.rows }, (_, i) => `record ${i}`)} />,
+			<image key="newer" blob={BLOB} w={100} h={100} max={{ w: "4ch" }} />,
+		],
+	}));
+	const backend = new TermBackend({
+		surface,
+		driver,
+		theme: () => theme,
+		images: driverImages(driver.images, () => driver.capabilities),
+		screen: () => "fullscreen",
+		separator: () => 0,
+	});
+	try {
+		term.output.length = 0;
+		backend.start();
+		const bytes = term.output.join("");
+		expect(bytes.match(/\x1b_Ga=t,/g)).toHaveLength(1);
+		expect(bytes).toContain(PNG_1PX);
+		expect(bytes.match(/\x1b_Ga=p,/g)).toHaveLength(2);
+	} finally {
+		backend.stop();
+		surface.dispose();
+		await driver.stop();
+	}
+});

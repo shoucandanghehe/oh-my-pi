@@ -18,6 +18,9 @@
  * writes everything into history at shutdown. The protocol, its invariants and
  * how they map here: docs/tui-core-renderer.md.
  *
+ * The opt-in app viewport keeps `main` scrollable on the alternate screen
+ * instead, sharing the painters, dock, layers, input router and writer.
+ *
  * Input becomes the same events a Tern terminal sends: keys first offer
  * themselves to `onKey` handlers from the focused node up, then to the
  * focused kind's widget (an editor turns them into `edit` events); clicks
@@ -32,13 +35,13 @@ import type {
 	TerminalCapabilities,
 	TerminalDriver,
 } from "../driver/contract";
-import { dropCutImages, holdsImage } from "../driver/images/anchor";
+import { dropCutImages } from "../driver/images/anchor";
 import { DEFAULT_CELL } from "../driver/images/fit";
-import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
-import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
+import type { TerminalImages } from "../driver/images/store";
+import { maskOverlayImages, splitImageRow } from "../driver/images/viewport";
+import { column, normalizeRow } from "../driver/output/ansi";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
-import type { KeyEvent } from "../events";
 import type { ScrollRequest, UiNode } from "../node";
 import {
 	type Accessor,
@@ -54,27 +57,20 @@ import {
 } from "../reactive";
 import { isSettled, type Surface } from "../surface";
 import type { Theme } from "../theme/contract";
-import { padTo, sliceColumns, truncate, visibleWidth } from "../text/width";
+import { padTo, sliceCells, sliceColumns, truncate, visibleWidth } from "../text/width";
+import type { AnsiWorkspaceRail, WorkspacePaneMinimum, WorkspaceSurface } from "../workspace";
+import { FullscreenWindow, isFullscreen } from "./fullscreen-window";
 import {
 	type Block,
 	type Cell,
 	DEFAULT_SPINNER_INTERVAL_MS,
-	type Hit,
 	type PaintEnvironment,
 	type PaintImages,
 	paintNode,
 	type PointerHover,
 	releasePaintCache,
 } from "./paint";
-import { plainTranscriptText } from "./transcript-cells";
-import {
-	type TranscriptDocument,
-	type TranscriptEntry,
-	type TranscriptIndex,
-	transcriptIndex,
-} from "./transcript-document";
-import { TranscriptSearch } from "./transcript-search";
-import { TranscriptPointer } from "./transcript-pointer";
+import { type FrameHit, type InputFrame, type PointerCover, TerminalWorkspace, type WorkspacePane } from "./workspace";
 import { type WidgetContext, widgetContext, widgetFor } from "./widgets";
 import "./painters";
 
@@ -100,27 +96,6 @@ export type TranscriptScroll =
 	| "next-prompt"
 	| number;
 
-/** The top of the fullscreen transcript window: a `main` node and a row of its entry (separator rows first). */
-interface ScrollAnchor {
-	readonly node: UiNode;
-	readonly row: number;
-	/** Width at which `row` was last placed. */
-	readonly width?: number;
-	/** The reader's original position, not the start of a row it later reflows into. */
-	readonly basis?: { readonly row: number; readonly rows: readonly string[] };
-}
-
-/** The fullscreen transcript window as the last frame drew it. */
-interface SessionWindow {
-	/** Its first row (the tail-following window's too, so scrolling starts from what is on screen). */
-	readonly top: ScrollAnchor | undefined;
-	/** Transcript rows on screen (the indicator row included). */
-	readonly rows: number;
-	readonly width: number;
-	/** The wheel scrolls it: no modal sheet owns the pointer. */
-	readonly wheel: boolean;
-}
-
 /** Options for replaying terminal scrollback from the current transcript. */
 export interface ReplayOptions {
 	/** Keep an inline dock that has already reached the bottom at the same terminal size. */
@@ -128,19 +103,15 @@ export interface ReplayOptions {
 }
 
 /** Options of a {@link TermBackend}. */
-export interface TermBackendOptions {
-	readonly surface: Surface;
+export interface TermBackendOptions extends WorkspaceSurface {
 	readonly driver: TerminalDriver;
 	readonly theme: Accessor<Theme>;
+	readonly ansiWorkspaceMainMinimum?: WorkspacePaneMinimum;
 	/**
 	 * Blank rows between two consecutive non-empty `main` blocks (the
 	 * transcript's separator; compact runs pack with 0). Default 1.
 	 */
 	readonly separator?: (above: UiNode, below: UiNode) => number;
-	/** Keys nothing on the focus path consumed (global shortcuts). Return true when handled. */
-	readonly onKey?: (key: KeyEvent) => boolean;
-	/** Sees every decoded input event before routing; true consumes it. */
-	readonly intercept?: (event: InputEvent) => boolean;
 	/** Shortest gap between frames, ms (a frame-rate cap; may change at runtime). Default 16. */
 	readonly frameInterval?: Reactive<number>;
 	/** Force OSC 8 hyperlinks on or off; undefined follows the terminal's capability. */
@@ -179,8 +150,6 @@ export interface TermBackendOptions {
 	readonly scrollbar?: Accessor<boolean>;
 	/** Append the transcript to normal-screen history on a graceful fullscreen exit (default true). */
 	readonly exitTranscript?: Accessor<boolean>;
-	/** Whether a transcript node starts a semantic prompt. */
-	readonly isPrompt?: (node: UiNode) => boolean;
 }
 
 /** A history batch offered to the driver until it acknowledges the id. */
@@ -265,23 +234,15 @@ interface Placed {
  * and whether an image is still being prepared.
  */
 export function driverImages(
-	images: Pick<TerminalImages, "rows" | "pending">,
+	images: Pick<TerminalImages, "rows" | "measure" | "pending">,
 	capabilities: () => TerminalCapabilities,
-): PaintImages {
+): PaintImages & Pick<TerminalImages, "measure"> {
 	return {
 		rows: (source, request) => images.rows(source, request),
+		measure: (source, request) => images.measure(source, request),
 		cell: () => capabilities().cell ?? DEFAULT_CELL,
 		pending: () => images.pending(),
 	};
-}
-
-const FULLSCREEN_KINDS: ReadonlySet<string> = new Set(["picker", "prefs"]);
-
-function isFullscreen(node: UiNode): boolean {
-	const props = node.props();
-	if (node.kind === "picker") return !("modal" in props && props.modal === false);
-	if (FULLSCREEN_KINDS.has(node.kind)) return true;
-	return node.kind === "overlay" && "size" in props && props.size === "full";
 }
 
 /**
@@ -318,12 +279,15 @@ function composite(
 	left: number,
 	width: number,
 	fullscreenSession: boolean,
+	splitGraphics: boolean,
 ): void {
 	for (let i = 0; i < block.rows.length; i++) {
 		const target = top + i;
 		if (target < 0 || target >= rows.length) continue;
 		const base = padTo(rows[target] ?? "", width);
-		const cell = block.rows[i]!;
+		const raw = block.rows[i]!;
+		const images = splitGraphics ? splitImageRow(raw) : undefined;
+		const cell = images?.text ?? raw;
 		const cellWidth = visibleWidth(cell);
 		const before = padTo(base, left);
 		const afterStart = left + cellWidth;
@@ -338,6 +302,7 @@ function composite(
 					: sliceAfter(full, afterStart);
 		}
 		rows[target] = `${before}\x1b[0m${cell}\x1b[0m${after}`;
+		for (const image of images?.images ?? []) rows[target] += column(left + image.x) + image.bytes;
 	}
 }
 
@@ -402,62 +367,6 @@ function remapEmitted(
 	return { count: mapped, exact: matched === history.length };
 }
 
-/** Map the reading row only if its visible text, or the text before its blank run, still matches. */
-function remapReadingRow(before: readonly string[], row: number, after: readonly string[]): number | undefined {
-	const ink = (line: string): string => plainTranscriptText(line).replace(/\s+/gu, "");
-	let prefix = "";
-	let point = 0;
-	let gap = 0;
-	for (let i = 0; i <= row; i++) {
-		const text = ink(before[i]!);
-		if (text) {
-			point = prefix.length;
-			prefix += text;
-			gap = 0;
-		} else gap++;
-	}
-	if (!prefix) return undefined;
-	let matched = 0;
-	let mapped: number | undefined;
-	for (let i = 0; i < after.length; i++) {
-		const text = ink(after[i]!);
-		const next = matched + text.length;
-		if (!prefix.startsWith(next <= prefix.length ? text : text.slice(0, prefix.length - matched), matched))
-			return undefined;
-		if (mapped === undefined && next > point) mapped = i;
-		if (next >= prefix.length) {
-			if (!gap) return mapped;
-			// Use the end of the preceding text, not its first wrapped row, to locate the gap.
-			if (next !== prefix.length || i + gap >= after.length) return undefined;
-			for (let j = 1; j <= gap; j++) {
-				if (ink(after[i + j]!)) return undefined;
-			}
-			return i + gap;
-		}
-		matched = next;
-	}
-	return undefined;
-}
-
-function placeReadingAnchor(
-	anchor: ScrollAnchor,
-	entry: TranscriptEntry,
-	doc: TranscriptDocument,
-	width: number,
-): ScrollAnchor {
-	if (anchor.width === width) return anchor;
-	const row = Math.min(anchor.row, entry.size - 1);
-	if (row <= entry.lead && !anchor.basis) return anchor;
-	const rows = doc.lines(entry.node);
-	const basis = anchor.basis;
-	if (basis) {
-		const mapped = remapReadingRow(basis.rows, basis.row, rows);
-		if (mapped !== undefined) return { node: anchor.node, row: entry.lead + mapped, width, basis };
-	}
-	// If the old text no longer matches, keep the last displayed row and start from this paint.
-	return { node: anchor.node, row, width, basis: { row: Math.max(0, row - entry.lead), rows } };
-}
-
 /** The first index of ascending `values` holding at least `value`. */
 function lowerBound(values: readonly number[], value: number): number {
 	let lo = 0;
@@ -480,6 +389,9 @@ function releasePaintTree(node: UiNode): void {
 export class TermBackend {
 	readonly #surface: Surface;
 	readonly #driver: TerminalDriver;
+	readonly #workspace: TerminalWorkspace;
+	/** Whether the frame composes multiple panes rather than one full-width surface. */
+	readonly #split = signal(false);
 	readonly #options: TermBackendOptions;
 	readonly #env: PaintEnvironment;
 	// A content frame can absorb a tick in the same millisecond as the last sample. Clock readers
@@ -487,6 +399,7 @@ export class TermBackend {
 	readonly #clock: Signal<number> = signal(Date.now(), { equals: false });
 	/** The hit under the pointer, from the last mouse report. */
 	readonly #hover: Signal<PointerHover | null> = signal<PointerHover | null>(null);
+	#pointerRail: AnsiWorkspaceRail | undefined;
 	readonly #hyperlinks: Signal<boolean>;
 	readonly #textSizing: Signal<boolean>;
 	#tick: Timer | undefined;
@@ -521,21 +434,11 @@ export class TermBackend {
 	readonly #retiring = new Set<UiNode>();
 	#nextPin: Pin | undefined;
 	#nextHistoryId = 1;
-	#hits: { readonly hit: Hit; readonly top: number; readonly left: number }[] = [];
-	/** Layer stack these hits were painted for; queued reports cannot click through a newly opened modal. */
-	#hitLayer: readonly UiNode[] | undefined;
+	/** Input map of a full-width frame; composed panes retain their own. */
+	#inlineInput: InputFrame | undefined;
 	/** The driver lost history: the next frame replays the committed ledger. */
 	#replay = false;
-	/** Fullscreen transcript window top; undefined while it follows the tail. */
-	#anchor: ScrollAnchor | undefined;
-	#search: TranscriptSearch | undefined;
-	/** The fullscreen transcript window the last frame drew; undefined when none is on screen. */
-	#window: SessionWindow | undefined;
-	#index: TranscriptIndex | undefined;
-	#pointer: TranscriptPointer | undefined;
 	#pointerFocused = true;
-	/** Nonmodal sheets and toasts cover transcript cells even where they have no widget hit. */
-	readonly #pointerCovers: { top: number; bottom: number; left: number; right: number; firstHit: number }[] = [];
 	/** Indices of the unsettled `main` nodes, ascending (recomputed when `main` or a settle mark changes). */
 	readonly #unsettled: Accessor<readonly number[]>;
 	#unsubscribe: (() => void)[] = [];
@@ -569,14 +472,57 @@ export class TermBackend {
 				this.#scheduleTick(smooth === true);
 				return (options.clock ?? this.#clock)();
 			},
-			focus: options.surface.focused,
+			focus: () =>
+				this.#split()
+					? this.#workspace.pane(this.#workspace.active())!.mount.surface.focused()
+					: options.surface.focused(),
 			reduceMotion: options.reduceMotion ?? (() => false),
 			spinnerInterval: () => read(options.spinnerInterval ?? DEFAULT_SPINNER_INTERVAL_MS),
 			hover: this.#hover,
 			hyperlinks,
-			...(allowTextSizing ? { textSizing: () => allowTextSizing() && terminalTextSizing() } : {}),
+			...(allowTextSizing ? { textSizing: () => !this.#split() && allowTextSizing() && terminalTextSizing() } : {}),
 			...(options.images ? { images: options.images } : {}),
 		};
+		const split = this.#split;
+		const copyOsc52 = (text: string): void =>
+			options.driver.writeRaw(`\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`);
+		this.#workspace = new TerminalWorkspace(
+			options,
+			({ surface, isPrompt }, id) =>
+				new FullscreenWindow({
+					...options,
+					surface,
+					isPrompt,
+					env: this.#env,
+					get copySelection() {
+						return options.copySelection ?? (split.peek() ? copyOsc52 : undefined);
+					},
+					acceptsPointer: () => {
+						const input = split.peek() ? this.#workspace.pane(id)?.input : this.#inlineInput;
+						return this.#running && this.#pointerFocused && surface.layer() === input?.layer;
+					},
+					requestRender: () => this.requestRender(),
+					settleFrame: () => {
+						if (this.#frameRequested) this.renderNow();
+					},
+					widgetContext: field => this.#widgetContext([field], surface, id),
+					paintDock: (width, height) => this.#paintDock(surface, width, height),
+				}),
+			options.ansiWorkspaceMainMinimum,
+		);
+	}
+
+	get workspace(): TerminalWorkspace | undefined {
+		return this.#options.screen?.() === "fullscreen" ? this.#workspace : undefined;
+	}
+
+	get #activeWindow(): FullscreenWindow {
+		return this.#split.peek() ? this.#workspace.pane(this.#workspace.active())!.window : this.#workspace.main.window;
+	}
+
+	dispose(): void {
+		this.stop();
+		this.#workspace.dispose();
 	}
 
 	/** Start rendering and routing input on a started driver (the host owns the driver's lifecycle). */
@@ -585,12 +531,16 @@ export class TermBackend {
 		this.#running = true;
 		this.#pointerFocused = true;
 		this.#clock.set(Date.now());
+		this.#workspace.resize(this.#driver.columns, this.#driver.rows);
 		// Restarted (after a suspend): what the terminal holds is unknown, history is written again.
 		this.#pin = undefined;
 		if (this.#committed.size > 0 || this.#emitted.size > 0) this.#requestReplay();
 		this.#unsubscribe.push(
 			this.#driver.onInput(event => this.#routeInput(event, true)),
-			this.#driver.onResize(() => this.requestRender()),
+			this.#driver.onResize((width, height) => {
+				this.#workspace.resize(width, height);
+				this.requestRender();
+			}),
 			this.#driver.onCapabilities(capabilities => {
 				this.#hyperlinks.set(capabilities.hyperlinks);
 				this.#textSizing.set(capabilities.textSizing);
@@ -603,8 +553,7 @@ export class TermBackend {
 						? { ...pin, width: this.#driver.columns, height: this.#driver.rows, bottom: true }
 						: undefined;
 				// A batch still unwritten (a replay included) is prepared again for the new display.
-				this.#replay = true;
-				this.#pending = undefined;
+				this.#requestReplay();
 				this.requestRender();
 			}),
 		);
@@ -615,8 +564,6 @@ export class TermBackend {
 	stop(): void {
 		if (!this.#running) return;
 		this.#running = false;
-		this.#leavePointerWindow();
-		this.#closeSearch();
 		clearTimeout(this.#frame);
 		clearTimeout(this.#tick);
 		this.#frame = undefined;
@@ -625,6 +572,7 @@ export class TermBackend {
 		for (const off of this.#unsubscribe.splice(0)) off();
 		this.#disposeWatch?.();
 		this.#disposeWatch = undefined;
+		this.#workspace.pause();
 	}
 
 	/**
@@ -632,7 +580,7 @@ export class TermBackend {
 	 * terminal history (every live `main` block as it is now, settled or not,
 	 * after the ledger a pending replay still owes) and keeps the dock as the
 	 * viewport. A driver that cannot write inline yet (mid-resize) writes it
-	 * when it stops. Call it last, right before {@link stop}.
+	 * when it stops. Side pane transcripts never go into terminal history.
 	 */
 	flush(): void {
 		if (!this.#running) return;
@@ -673,114 +621,12 @@ export class TermBackend {
 	 * on screen (inline mode, a fullscreen layer up): the caller's key goes elsewhere.
 	 */
 	scroll(by: TranscriptScroll): boolean {
-		const view = this.#window;
-		if (!this.#running || !view) return false;
-		const page = Math.max(1, view.rows - 1);
-		if (by === "previous-prompt" || by === "next-prompt") {
-			const main = untrack(() => this.#surface.main());
-			const top = this.#anchor ?? view.top;
-			if (!top || !this.#options.isPrompt) return false;
-			const step = by === "next-prompt" ? 1 : -1;
-			let index = main.indexOf(top.node);
-			if (step > 0 || top.row === 0) index += step;
-			for (; index >= 0 && index < main.length; index += step) {
-				const node = main[index]!;
-				if (!this.#options.isPrompt(node)) continue;
-				this.#anchor = { node, row: 0 };
-				this.requestRender();
-				break;
-			}
-			return true;
-		}
-		if (by === "half-up" || by === "half-down")
-			by = (by === "half-up" ? -1 : 1) * Math.max(1, Math.floor(view.rows / 2));
-		const delta =
-			typeof by === "number"
-				? by
-				: by === "page-up"
-					? -page
-					: by === "page-down"
-						? page
-						: by === "line-up"
-							? -1
-							: by === "line-down"
-								? 1
-								: 0;
-		const doc = this.#index!.read();
-		const maxTop = Math.max(0, doc.rows - view.rows);
-		const origin = this.#anchor && doc.entry(this.#anchor.node);
-		const from = origin ? origin.top + Math.min(this.#anchor!.row, origin.size - 1) : maxTop;
-		this.#seek(by === "start" ? 0 : by === "end" ? maxTop : from + delta, doc);
-		return true;
+		return this.#running && this.#activeWindow.scroll(by);
 	}
 
 	/** Open a terminal-local transcript search without moving focus or editing the composer's draft. */
 	openSearch(): boolean {
-		if (!this.#running || !this.#window || !this.#searchable()) return false;
-		if (!this.#search) {
-			this.#pointer?.reset();
-			this.#search = new TranscriptSearch(this.#anchor, this.#surface.focused(), this.#env, field =>
-				this.#widgetContext([field]),
-			);
-			this.requestRender();
-		}
-		return true;
-	}
-
-	#searchable(): boolean {
-		if (this.#options.screen?.() !== "fullscreen") return false;
-		if (this.#search && this.#search.owner !== this.#surface.focused()) return false;
-		return !this.#surface
-			.layer()
-			.some(
-				node =>
-					isFullscreen(node) || (node.kind === "overlay" && (node.props() as { modal?: boolean }).modal === true),
-			);
-	}
-
-	#closeSearch(accept = false): void {
-		const search = this.#search;
-		if (!search) return;
-		this.#anchor = (accept ? search.selectedAnchor : undefined) ?? search.savedAnchor;
-		search.dispose();
-		this.#search = undefined;
-	}
-
-	#searchInput(event: InputEvent): boolean {
-		const search = this.#search;
-		if (!search) return false;
-		if (!this.#searchable()) {
-			this.#closeSearch();
-			this.requestRender();
-			return false;
-		}
-		if (
-			event.type === "mouse" &&
-			event.mouse.action === "press" &&
-			event.mouse.row < (this.#window?.rows ?? 0) &&
-			(event.mouse.button === "wheel-up" || event.mouse.button === "wheel-down")
-		) {
-			search.browse();
-			this.#pointer?.input(event.mouse, event.mouse.row);
-			return true;
-		}
-		if (
-			event.type === "key" &&
-			event.key.kind !== "release" &&
-			(event.key.id === "pageUp" || event.key.id === "pageDown")
-		) {
-			search.browse();
-			return this.scroll(event.key.id === "pageUp" ? "page-up" : "page-down");
-		}
-		const action = search.input(event);
-		if (!action) return false;
-		if (action !== "handled") {
-			// The terminal may deliver the query, navigation and accept before a coalesced frame.
-			if (action === "accept" && this.#frameRequested) this.renderNow();
-			this.#closeSearch(action === "accept");
-		}
-		this.requestRender();
-		return true;
+		return this.#running && this.#activeWindow.openSearch();
 	}
 
 	/** Schedule a frame (coalesced, at most one per frame interval). */
@@ -902,8 +748,8 @@ export class TermBackend {
 	 * Every height change repaints the subtree, so the painter's last run is the block composed on
 	 * screen.
 	 */
-	#paintDock(width: number, height: number): Block[] {
-		const nodes = this.#surface.dock();
+	#paintDock(surface: Surface, width: number, height: number): Block[] {
+		const nodes = surface.dock();
 		const blocks = nodes.map(node => this.#paint(node, width, this.#dockFit.get(node)?.height));
 		let total = blocks.reduce((sum, block) => sum + block.rows.length, 0);
 		const fittable = (candidate: Block) => Boolean(candidate.covering || candidate.fittable);
@@ -1052,21 +898,53 @@ export class TermBackend {
 	}
 
 	#compose(): FramePlan {
+		const split =
+			this.workspace !== undefined &&
+			!this.#flushing &&
+			this.#workspace.split() &&
+			!this.#surface.layer().some(isFullscreen);
+		if (!split && this.#split.peek()) {
+			this.clearHover();
+			this.#workspace.pause();
+		}
+		this.#split.set(split);
+		if (split) {
+			return this.#workspace.paint(
+				(pane, width, height) => this.#composeSurface(pane.mount.surface, width, height, pane),
+				this.#options.theme(),
+				this.#options.reduceMotion?.() ?? false,
+			);
+		}
 		const width = Math.max(1, this.#driver.columns);
 		const height = Math.max(1, this.#driver.rows);
+		return this.#composeSurface(this.#surface, width, height);
+	}
+
+	#composeSurface(surface: Surface, width: number, height: number, pane?: WorkspacePane): FramePlan {
+		const window = pane?.window ?? this.#workspace.main.window;
 		const flush = this.#flushing;
-		const hits: { hit: Hit; top: number; left: number }[] = [];
+		const hits: FrameHit[] = [];
+		const covers: PointerCover[] = [];
 		let cursor: Cell | null = null;
 
 		// The shutdown flush writes the transcript inline: transient layers are no part of it.
-		const layer = flush ? [] : this.#surface.layer();
-		if (this.#hitLayer !== layer) this.#pointer?.blur();
-		this.#pointerCovers.length = 0;
-		this.#hitLayer = layer;
+		const layer = flush ? [] : surface.layer();
+		const rail = pane?.mount.ansiRail;
+		const railLayout = rail?.layout(width);
+		const inset = railLayout?.inset ?? 0;
+		const contentWidth = width - inset;
+		const input: InputFrame = { layer, hits, covers, rail: railLayout };
+		if ((pane ? pane.input : this.#inlineInput)?.layer !== layer) window.blurPointer();
+		if (pane) pane.input = input;
+		else this.#inlineInput = input;
 		/** Draw a layer node over `rows` (centered, or at its `top`/`bottom` anchor). */
 		const place = (rows: string[], node: UiNode): void => {
 			// Modal sheets own the pointer everywhere, including their margins and non-interactive rows.
-			if (node.kind === "overlay" && (node.props() as { modal?: boolean }).modal) hits.length = 0;
+			const props = node.kind === "overlay" ? node.props() : undefined;
+			if (props && "modal" in props && props.modal) {
+				hits.length = 0;
+				if (pane) cursor = null;
+			}
 			const overlayCols = node.kind === "overlay" ? overlayWidth(node, width) : width;
 			const block = this.#paint(node, overlayCols);
 			const anchor = layerAnchor(node);
@@ -1078,8 +956,8 @@ export class TermBackend {
 						? Math.max(0, rows.length - block.rows.length)
 						: Math.max(0, Math.floor((rows.length - block.rows.length) / 2));
 			const left = Math.max(0, Math.floor((width - overlayCols) / 2));
-			if (this.#window)
-				this.#pointerCovers.push({
+			if (window.painted)
+				covers.push({
 					top,
 					bottom: top + block.rows.length,
 					left,
@@ -1091,16 +969,16 @@ export class TermBackend {
 				fullscreenSession && this.#options.images
 					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.cell().w)
 					: undefined;
-			composite(rows, block, top, left, width, fullscreenSession);
+			composite(rows, block, top, left, width, fullscreenSession, pane !== undefined);
 			restore?.();
 			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};
 		const fullscreenAt = layer.findLastIndex(isFullscreen);
 		const screen = this.#options.screen?.() ?? "inline";
-		if (this.#search && (flush || !this.#searchable())) this.#closeSearch();
+		if (flush || !window.searchable) window.closeSearch();
 		if (fullscreenAt !== -1) {
-			this.#leavePointerWindow();
+			window.hide();
 			const block = this.#paint(layer[fullscreenAt]!, width, height);
 			const rows = block.rows.slice(0, height);
 			while (rows.length < height) rows.push("");
@@ -1108,7 +986,6 @@ export class TermBackend {
 			for (const hit of block.hits ?? []) hits.push({ hit, top: 0, left: 0 });
 			// Sheets opened over a fullscreen layer (a help sheet over an app) draw on top of it.
 			for (const node of layer.slice(fullscreenAt + 1)) place(rows, node);
-			this.#hits = hits;
 			// The normal screen stays as it was under the alternate one: the viewport keeps its place.
 			this.#nextPin = this.#pin;
 			return { viewport: [], cursor, fullscreen: rows };
@@ -1117,28 +994,58 @@ export class TermBackend {
 			const modal = layer.some(
 				node => node.kind === "overlay" && (node.props() as { modal?: boolean }).modal === true,
 			);
-			if (modal) this.#pointer?.blur();
-			const session = this.#composeSession(width, height, hits, !modal);
+			if (modal) window.blurPointer();
+			const session = window.paint(contentWidth, height, hits, !modal);
+			const rows = session.rows;
 			cursor = session.cursor;
-			for (const node of layer) place(session.rows, node);
-			this.#hits = hits;
+			if (rail && railLayout && railLayout.width > 0) {
+				const railWidth = railLayout.width;
+				const block = this.#paint(rail.node, railWidth, height);
+				const cut = railWidth - inset;
+				const restore = this.#options.images
+					? maskOverlayImages(rows, 0, rows.length, 0, cut, this.#options.images.cell().w, inset)
+					: undefined;
+				for (let row = 0; row < rows.length; row++) {
+					const base = rows[row]!;
+					const prefix = padTo(normalizeRow(block.rows[row] ?? "", railWidth), railWidth);
+					if (cut === 0) rows[row] = `${prefix}${base}`;
+					else {
+						const tail = sliceCells(base, cut, width - railWidth);
+						const gap = Math.min(cut - sliceCells(base, 0, cut).width, width - railWidth - tail.width);
+						rows[row] = `${prefix}${" ".repeat(Math.max(0, gap))}${tail.text}`;
+					}
+				}
+				restore?.();
+				for (const hit of hits) hit.left += inset;
+				if (cursor) cursor = cursor.col + inset < railWidth ? null : { ...cursor, col: cursor.col + inset };
+			}
+			for (const node of layer) place(rows, node);
 			// The normal screen stays as it was under the alternate one.
 			this.#nextPin = this.#pin;
-			return { viewport: [], cursor, fullscreen: session.rows };
+			return { viewport: [], cursor, fullscreen: rows };
 		}
-		if (this.#window) this.#leavePointerWindow();
-		if (!flush) this.#anchor = undefined;
+		window.hide(!flush);
 
 		const dock: Placed[] = [];
 		let dockRows = 0;
 		/** Dock rows drawn over the transcript (a completion popup): they take no room from `main`. */
 		let covering = 0;
-		for (const block of this.#paintDock(width, height)) {
+		for (const block of this.#paintDock(surface, width, height)) {
 			dock.push({ block, top: dockRows, left: 0 });
 			dockRows += block.rows.length;
 			covering += Math.min(block.covering ?? 0, block.rows.length);
 		}
 
+		const appendDock = (rows: string[]): void => {
+			const dockTop = rows.length;
+			for (const { block, top } of dock) {
+				const row = dockTop + top;
+				for (let i = Math.max(0, -row); i < block.rows.length; i++) rows.push(block.rows[i]!);
+				if (block.cursor && row + block.cursor.row >= 0)
+					cursor = { row: row + block.cursor.row, col: block.cursor.col };
+				for (const hit of block.hits ?? []) hits.push({ hit, top: row, left: 0 });
+			}
+		};
 		// The committed prefix of main stays in history; the rest is live.
 		const main = this.#surface.main();
 		let start = 0;
@@ -1477,12 +1384,7 @@ export class TermBackend {
 			if (joinedEnd > 0) dropCutImages(viewport, 0, joinedEnd, screenAbove(this.#nextPin, width, height));
 		} else if (joinedEnd > 0) dropCutImages(viewport, 0, joinedEnd);
 		const dockTop = viewport.length;
-		for (const placed of dock) {
-			viewport.push(...placed.block.rows);
-			if (placed.block.cursor)
-				cursor = { row: dockTop + placed.top + placed.block.cursor.row, col: placed.block.cursor.col };
-			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
-		}
+		appendDock(viewport);
 		// Covering dock rows hide the live rows they draw over (still live: they come back when it closes).
 		const hidden = covering > 0 ? Math.min(dockTop, viewport.length - height) : 0;
 		if (hidden > 0) {
@@ -1494,217 +1396,27 @@ export class TermBackend {
 
 		if (layer.length > 0) for (; free > 0; free--) viewport.push("");
 		for (const node of layer) place(viewport, node);
-		this.#hits = hits;
 		return { ...(history ? { history } : {}), viewport, cursor };
 	}
 
 	/** Copy selected fullscreen transcript text. False leaves the key available to the focused widget. */
 	copySelection(): boolean {
-		return this.#pointer?.copy() ?? false;
+		return this.#activeWindow.copySelection();
 	}
 
 	/** Adjust an existing selection without stealing navigation from the composer when none is active. */
 	extendSelection(direction: SelectionMotion): boolean {
-		if (!this.#pointer?.adjust(direction)) return false;
-		this.requestRender();
-		return true;
+		return this.#activeWindow.extendSelection(direction);
 	}
 
-	#leavePointerWindow(): void {
-		this.#window = undefined;
-		this.#pointer?.reset();
-		this.#pointer = undefined;
-		this.#index?.dispose();
-		this.#index = undefined;
-	}
-	#seek(offset: number, doc = this.#index?.read()): void {
-		if (!doc || !this.#window) return;
-		const target = Math.max(0, Math.trunc(offset));
-		const entry = target < doc.rows - this.#window.rows ? doc.at(target) : undefined;
-		this.#anchor = entry
-			? placeReadingAnchor({ node: entry.node, row: target - entry.top }, entry, doc, this.#window.width)
-			: undefined;
-		this.requestRender();
+	#regions(surface: Surface): UiNode[] {
+		return [...surface.layer(), ...surface.dock(), ...surface.main()];
 	}
 
-	#sessionPointer(): TranscriptPointer {
-		const options = this.#options;
-		return (this.#pointer ??= new TranscriptPointer({
-			available: () =>
-				this.#running &&
-				this.#pointerFocused &&
-				!!this.#window?.wheel &&
-				!this.#search &&
-				this.#surface.layer() === this.#hitLayer &&
-				this.#searchable(),
-			document: () => this.#index!.read(),
-			scroll: delta => this.scroll(delta),
-			scrollTo: offset => this.#seek(offset),
-			now: options.clock ?? (() => performance.now()),
-			wheelLines: options.wheelLines ?? (() => 0),
-			copyOnSelect: options.copyOnSelect ?? (() => true),
-			copy: options.copySelection,
-		}));
-	}
-
-	#document(width: number): TranscriptDocument {
-		if (this.#index?.width !== width) {
-			this.#index?.dispose();
-			this.#index = transcriptIndex(
-				width,
-				this.#surface.main,
-				node => this.#paint(node, width).rows,
-				this.#options.separator ?? (() => 1),
-			);
-		}
-		return this.#index.read();
-	}
-
-	/**
-	 * The fullscreen session frame (before layers): the transcript window over the dock pinned to the
-	 * bottom row. The window follows the tail, or starts at {@link #anchor} (clamped to the
-	 * transcript; one that reaches the tail follows it again) with a row counting what is below it.
-	 */
-	#composeSession(
-		screenWidth: number,
-		height: number,
-		hits: { hit: Hit; top: number; left: number }[],
-		wheel: boolean,
-	): { rows: string[]; cursor: Cell | null } {
-		let cursor: Cell | null = null;
-		const search = this.#search;
-		const dock: Placed[] = [];
-		let dockRows = search ? 1 : 0;
-		for (const block of search ? [] : this.#paintDock(screenWidth, height)) {
-			// Inline dock painters include breathing room between the ledger and controls.
-			// On the fixed screen give leading, purely decorative blank rows back to the transcript.
-			let skip = 0;
-			if (!dockRows && block.rows[0] === "" && !block.covering && !block.rows.some(holdsImage)) {
-				while (
-					block.rows[skip] === "" &&
-					block.cursor?.row !== skip &&
-					!block.hits?.some(hit => hit.row <= skip && skip < hit.row + hit.height)
-				)
-					skip++;
-			}
-			dock.push({ block, top: dockRows - skip, left: 0 });
-			dockRows += block.rows.length - skip;
-		}
-		const room = Math.max(0, height - dockRows);
-		const main = this.#surface.main();
-		const lane = screenWidth > 1 && (this.#options.scrollbar?.() ?? true);
-		const width = lane ? screenWidth - 1 : screenWidth;
-		const doc = this.#document(width);
-		const size = (i: number): number => doc.entry(main[i]!)?.size ?? 0;
-
-		if (search) {
-			this.#anchor = search.reveal(main, i => this.#paint(main[i]!, width).rows, size, this.#anchor, room);
-		}
-
-		const maxTop = Math.max(0, doc.rows - room);
-		const anchor = this.#anchor;
-		const anchored = anchor && doc.entry(anchor.node);
-		const placed = anchored && placeReadingAnchor(anchor, anchored, doc, width);
-		const offset =
-			room && anchored && placed ? Math.min(maxTop, anchored.top + Math.min(placed.row, anchored.size - 1)) : maxTop;
-		const first = doc.at(offset);
-		const index = first?.index ?? main.length;
-		const skip = first ? offset - first.top : 0;
-		const below = offset < maxTop ? maxTop - offset + 1 : 0; // The indicator replaces the last content row.
-		this.#anchor =
-			below && first
-				? placed?.node === first.node && placed.row === skip
-					? placed
-					: placeReadingAnchor({ node: first.node, row: skip }, first, doc, width)
-				: undefined;
-
-		// The window: entry rows from the top down, the indicator taking its last row while anchored.
-		const indicator = below > 0 && !lane && room > 1;
-		const content = indicator ? room - 1 : room;
-		const window: string[] = [];
-		for (let i = index; i < main.length && window.length < content; i++) {
-			const rows = size(i);
-			if (rows === 0) continue;
-			const node = main[i]!;
-			const block = this.#paint(node, width);
-			const lead = rows - block.rows.length;
-			// Window row of the block's first row (negative: cut above the window).
-			const top = window.length + lead - (i === index ? skip : 0);
-			for (let r = i === index ? skip : 0; r < rows && window.length < content; r++) {
-				const raw = r < lead ? "" : block.rows[r - lead]!;
-				window.push(search ? search.highlight(node, r, raw) : raw);
-			}
-			if (this.#options.images) {
-				const from = Math.max(0, -top);
-				const to = Math.min(block.rows.length, content - top);
-				clipViewportImages(window, top + from, block.rows, from, to, this.#options.images.cell().h);
-			}
-			if (block.cursor && this.#surface.focused()) {
-				const row = top + block.cursor.row;
-				if (row >= 0 && row < window.length) cursor = { row, col: block.cursor.col };
-			}
-			for (const hit of block.hits ?? []) {
-				if (top + hit.row >= 0 && top + hit.row + hit.height <= window.length) hits.push({ hit, top, left: 0 });
-			}
-		}
-		dropCutImages(window, 0);
-		if (indicator) {
-			const theme = this.#options.theme();
-			window.push(truncate(theme.fg("dim", `↓ ${below} ${below === 1 ? "line" : "lines"} below`), width, ""));
-		}
-		while (window.length < room) window.push("");
-		this.#window = {
-			top: index < main.length ? { node: main[index]!, row: skip } : undefined,
-			rows: room,
-			width,
-			wheel,
-		};
-
-		this.#sessionPointer().update(
-			{
-				doc,
-				top: offset,
-				rows: room,
-				content: Math.min(content, doc.rows - offset),
-				width,
-				scrollbar: lane && room > 0 && doc.rows > room,
-			},
-			window,
-			this.#options.theme(),
-		);
-		const rows = window;
-		if (search) {
-			const bar = search.bar(this.#driver.columns, room);
-			rows.push(bar.text);
-			return { rows, cursor: { row: room, col: bar.col } };
-		}
-		const dockTop = rows.length;
-		for (const placed of dock) {
-			for (let row = Math.max(0, -placed.top); row < placed.block.rows.length; row++)
-				rows.push(placed.block.rows[row]!);
-			if (placed.block.cursor)
-				cursor = { row: dockTop + placed.top + placed.block.cursor.row, col: placed.block.cursor.col };
-			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
-		}
-		// A dock taller than the screen keeps its bottom rows (the editor).
-		const over = rows.length - height;
-		if (over > 0) {
-			rows.splice(0, over);
-			dropCutImages(rows, 0);
-			if (cursor) cursor = cursor.row >= over ? { row: cursor.row - over, col: cursor.col } : null;
-			for (const entry of hits) entry.top -= over;
-		}
-		return { rows, cursor };
-	}
-
-	#regions(): UiNode[] {
-		return [...this.#surface.layer(), ...this.#surface.dock(), ...this.#surface.main()];
-	}
-
-	#widgetContext(path: readonly UiNode[]): WidgetContext {
+	#widgetContext(path: readonly UiNode[], surface: Surface, paneId: string): WidgetContext {
 		return widgetContext(path, {
-			focus: next => this.#surface.focus(next),
-			pageRows: Math.max(1, this.#driver.rows - 2),
+			focus: next => surface.focus(next),
+			pageRows: Math.max(1, (this.#split.peek() ? this.#workspace.bodyHeight(paneId) : this.#driver.rows) - 2),
 		});
 	}
 
@@ -1718,31 +1430,71 @@ export class TermBackend {
 		if (event.type === "focus") {
 			// A focus-in can arrive over a page or during a live screen-mode switch.
 			this.#pointerFocused = event.focused;
-			if (!event.focused && this.#window) this.clearHover();
+			if (!event.focused && this.#activeWindow.painted) this.clearHover();
 		} else if (
 			event.type === "mouse" &&
-			this.#window &&
+			this.#activeWindow.painted &&
 			(!this.#pointerFocused || this.#options.screen?.() !== "fullscreen")
 		)
 			return;
-		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+		this.#onInput(event, intercept);
 	}
 
-	#onInput(event: InputEvent): void {
+	#onInput(event: InputEvent, intercept: boolean, origin?: { id: string; pane?: WorkspacePane }): void {
 		batch(() => {
+			const workspace = this.workspace;
+			const split = this.#split.peek() && !!workspace;
+			let id = origin?.id ?? (split ? workspace.active() : "main");
+			let pane = origin ? origin.pane : split ? workspace.pane(id) : undefined;
+			if (origin && (!this.#running || (pane && workspace?.pane(id) !== pane))) return;
+			if (split && !origin && event.type === "mouse") {
+				const screenRow = this.#driver.viewportRow ? this.#driver.viewportRow(event.mouse.row) : event.mouse.row;
+				const target = screenRow === null ? undefined : workspace.pointer({ ...event.mouse, row: screenRow });
+				const nextRail = target?.pane.mount.ansiRail;
+				if (this.#pointerRail !== nextRail) this.#pointerRail?.leave();
+				this.#pointerRail = nextRail;
+				if (!target) {
+					if (event.mouse.action === "release") workspace.endPointer();
+					this.#hover.set(null);
+					return;
+				}
+				({ id, pane } = target);
+				event = { type: "mouse", mouse: target.mouse };
+			}
+			if (event.type === "focus" && !event.focused) this.clearHover();
+			const mount = pane?.mount ?? this.#options;
+			const { surface } = mount;
+			const window = pane?.window ?? this.#workspace.main.window;
+			const searchEvent =
+				event.type === "mouse" && pane?.input?.rail
+					? { type: "mouse" as const, mouse: { ...event.mouse, col: event.mouse.col - pane.input.rail.inset } }
+					: event;
+			if (window.searchInput(searchEvent)) return;
+			if (split && !origin && event.type === "key" && workspace.key(event.key)) return;
+			if (intercept && mount.intercept?.(event, () => this.#onInput(event, true, { id, pane }))) return;
 			switch (event.type) {
-				case "key":
-					this.#onKey(event.key);
+				case "key": {
+					const focused = surface.focused();
+					const path = focused ? pathTo(this.#regions(surface), focused) : [];
+					if (bubbleKey(path, event.key)) break;
+					if (
+						focused &&
+						path.length > 0 &&
+						widgetFor(focused)?.key?.(focused, event.key, this.#widgetContext(path, surface, id))
+					)
+						break;
+					mount.onKey?.(event.key);
 					break;
+				}
 				case "paste": {
-					const focused = this.#surface.focused();
-					const path = focused ? pathTo(this.#regions(), focused) : [];
+					const focused = surface.focused();
+					const path = focused ? pathTo(this.#regions(surface), focused) : [];
 					if (bubblePaste(path, event.paste)) break;
-					if (focused) widgetFor(focused)?.paste?.(focused, event.paste, this.#widgetContext(path));
+					if (focused) widgetFor(focused)?.paste?.(focused, event.paste, this.#widgetContext(path, surface, id));
 					break;
 				}
 				case "mouse":
-					this.#onMouse(event.mouse);
+					this.#onMouse(event.mouse, surface, id, pane);
 					break;
 				default:
 					break;
@@ -1751,71 +1503,75 @@ export class TermBackend {
 		this.requestRender();
 	}
 
-	#onKey(key: KeyEvent): void {
-		const focused = this.#surface.focused();
-		const path = focused ? pathTo(this.#regions(), focused) : [];
-		if (bubbleKey(path, key)) return;
-		if (focused && path.length > 0) {
-			const widget = widgetFor(focused);
-			if (widget?.key?.(focused, key, this.#widgetContext(path))) return;
-		}
-		this.#options.onKey?.(key);
-	}
-
-	#onMouse(mouse: MouseEvent): void {
-		if (this.#surface.layer() !== this.#hitLayer) {
-			this.clearHover();
+	#onMouse(mouse: MouseEvent, surface: Surface, id: string, pane?: WorkspacePane): void {
+		const input = pane ? pane.input : this.#inlineInput;
+		if (!input || surface.layer() !== input.layer) {
+			if (pane) {
+				pane.window.blurPointer();
+				this.#hover.set(null);
+			} else this.clearHover();
 			return;
 		}
-		const viewportRow = this.#driver.viewportRow ? this.#driver.viewportRow(mouse.row) : mouse.row;
+		const viewportRow = !pane && this.#driver.viewportRow ? this.#driver.viewportRow(mouse.row) : mouse.row;
 		if (viewportRow === null) {
 			this.clearHover();
 			return;
 		}
-		const pointer =
-			this.#window?.wheel && (!this.#hitLayer?.length || this.#searchable()) ? this.#pointer : undefined;
-		if (pointer?.capture(mouse, viewportRow)) return;
+		const window = pane?.window ?? this.#workspace.main.window;
+		const pointer = window.wheel ? window : undefined;
+		const contentMouse = input.rail ? { ...mouse, col: mouse.col - input.rail.inset } : mouse;
+		if (pointer?.capturePointer(contentMouse, viewportRow)) return;
+		const leftPress = mouse.action === "press" && mouse.button === "left";
+		if (!input.layer.length && input.rail?.width && pane?.mount.ansiRail?.pointer(mouse, input.rail.width)) {
+			if (leftPress) pointer?.resetPointer();
+			this.#hover.set(null);
+			return;
+		}
 		const cover =
 			pointer &&
-			this.#pointerCovers.findLast(
+			input.covers.findLast(
 				rect =>
 					viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
 			);
 		const firstHit = cover ? cover.firstHit : 0;
-		this.#trackHover(viewportRow, mouse.col, firstHit);
-		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
-			const { hit, top, left } = this.#hits[i]!;
+		this.#trackHover(input.hits, viewportRow, mouse.col, firstHit);
+		for (let i = input.hits.length - 1; i >= firstHit; i--) {
+			const { hit, top, left } = input.hits[i]!;
 			const row = viewportRow - top - hit.row;
 			const col = mouse.col - left - hit.col;
 			if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
-			const path = pathTo(this.#regions(), hit.node);
+			const path = pathTo(this.#regions(surface), hit.node);
 			if (path.length === 0) continue;
 			const widget = widgetFor(hit.node);
-			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path), hit)) {
-				if (mouse.action === "press" && mouse.button === "left") pointer?.reset();
+			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path, surface, id), hit)) {
+				if (leftPress) pointer?.resetPointer();
 				return;
 			}
-			if (mouse.action === "press" && mouse.button === "left" && hit.act) {
-				pointer?.reset();
+			if (leftPress && hit.act) {
+				pointer?.resetPointer();
 				bubbleEvent(path, { type: "action", key: keypathOf(path), act: hit.act, mods: mouse.mods });
 				return;
 			}
-			if (mouse.action === "press" && mouse.button === "left" && hit.item !== undefined) {
-				pointer?.reset();
+			if (leftPress && hit.item !== undefined) {
+				pointer?.resetPointer();
 				bubbleEvent(path, { type: "select", key: keypathOf(path), item: hit.item });
 				return;
 			}
 		}
-		if (pointer && !cover) {
-			pointer.input(mouse, viewportRow);
+		if (!pointer || cover) return;
+		if (pane && !input.layer.length && mouse.action === "press" && mouse.button === "right") {
+			if (pointer.copySelection()) pointer.resetPointer();
+			else pane.mount.onPasteRequest?.();
+			return;
 		}
+		pointer.pointerInput(contentMouse, viewportRow);
 	}
 
 	/** Point the hover state at the topmost hit under the pointer (painters band it via `cx.hovered`). */
-	#trackHover(viewportRow: number, column: number, firstHit: number): void {
+	#trackHover(hits: readonly FrameHit[], viewportRow: number, column: number, firstHit: number): void {
 		let next: PointerHover | null = null;
-		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
-			const { hit, top, left } = this.#hits[i]!;
+		for (let i = hits.length - 1; i >= firstHit; i--) {
+			const { hit, top, left } = hits[i]!;
 			const row = viewportRow - top - hit.row;
 			const col = column - left - hit.col;
 			if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
@@ -1833,7 +1589,10 @@ export class TermBackend {
 
 	/** Forget the hit under the pointer (pointer tracking went off: no report would ever clear it). */
 	clearHover(): void {
-		if (this.#pointer?.blur()) this.requestRender();
+		if (this.#activeWindow.blurPointer()) this.requestRender();
+		this.#workspace.endPointer();
+		this.#pointerRail?.leave();
+		this.#pointerRail = undefined;
 		if (this.#hover.peek() !== null) this.#hover.set(null);
 	}
 
@@ -1849,6 +1608,6 @@ export class TermBackend {
 
 	/** Whether a fullscreen transcript window is on screen and follows the tail (false while scrolled back). */
 	get following(): boolean {
-		return this.#window !== undefined && this.#anchor === undefined;
+		return this.#workspace.main.window.following;
 	}
 }

@@ -34,6 +34,7 @@ import {
 	type TermBackendOptions,
 	type TranscriptScroll,
 } from "./term/backend";
+import type { AnsiWorkspace, WorkspacePaneMinimum } from "./workspace";
 import type { Theme } from "./theme/contract";
 import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
@@ -70,6 +71,10 @@ export interface HostOptions extends Pick<
 	readonly intercept?: (event: InputEvent) => boolean;
 	/** Render natively when the terminal speaks TSP. Default true. */
 	readonly native?: boolean;
+	/** The main pane's minimum size when the ANSI workspace is split. */
+	readonly ansiWorkspaceMainMinimum?: WorkspacePaneMinimum;
+	/** In a split workspace, paste into Main after a right click without a transcript selection. */
+	readonly onPasteRequest?: () => void;
 	/** Blank rows between two non-empty main blocks in the terminal renderer. Default 1. */
 	readonly separator?: (above: UiNode, below: UiNode) => number;
 	/** Frame-rate cap of the terminal renderer: shortest gap between frames in ms (may change). Default 16. */
@@ -125,12 +130,16 @@ export interface Host {
 	 * terminal renderer (see {@link startHost}, {@link Host.onChange}).
 	 */
 	readonly native: boolean;
+	/** Active renderer (reactive): Tern or the terminal renderer. */
+	readonly renderBackend: "native" | "inline";
+	/** Split independent surfaces when the terminal renderer uses `tui.screen: fullscreen`. */
+	readonly ansiWorkspace: AnsiWorkspace | undefined;
 	/**
 	 * The terminal's clock from the TSP hello (`false`: 24-hour), reactive;
 	 * undefined in the terminal renderer, before an optimistic start's reply, or when Tern doesn't say.
 	 */
 	readonly hour12: boolean | undefined;
-	/** `listener` runs after {@link Host.native} or {@link Host.hour12} changed. Returns the removal. */
+	/** `listener` runs after {@link Host.renderBackend} or {@link Host.hour12} changed. Returns the removal. */
 	onChange(listener: () => void): () => void;
 	readonly driver: ProcessTerminalDriver;
 	/**
@@ -260,6 +269,8 @@ const HELLO_CONFIRM_GRACE_MS = 100;
 type Renderer = Pick<
 	Host,
 	| "native"
+	| "renderBackend"
+	| "ansiWorkspace"
 	| "hour12"
 	| "retired"
 	| "contentInHistory"
@@ -294,10 +305,12 @@ type Renderer = Pick<
  */
 export async function startHost(options: HostOptions): Promise<Host> {
 	const native = options.native ?? true;
+	const env = options.driver?.env ?? Bun.env;
 	const watchdog = new LoopWatchdog();
 	let stopped = false;
 	let haltRenderer: (() => void) | undefined;
 	let cancelConfirmation: (() => void) | undefined;
+	let mouseTracking: MouseTracking | undefined;
 	const driver = createTerminalDriver(
 		{
 			isLoopStalled: () => watchdog.isStalled(),
@@ -314,7 +327,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		},
 	);
 	// Both read the reply to the driver's `hello` probe, so they exist before it starts.
-	const optimistic = native && isTernPane(options.driver?.env ?? Bun.env);
+	const optimistic = native && isTernPane(env);
 	const assumed = optimistic ? TspConnection.assume(driver) : undefined;
 	// A terminal that answers the hello batch's DA1 first speaks no TSP: rows start without waiting out the deadline.
 	const connecting =
@@ -397,6 +410,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		nativeSurface.set(true);
 		return {
 			native: true,
+			renderBackend: "native",
+			ansiWorkspace: undefined,
 			get hour12() {
 				return connection.hello.hour12;
 			},
@@ -430,7 +445,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	};
 
 	const termRenderer = (): Renderer => {
-		let mouse: MouseTracking = "off";
 		options.beforeTerminalRenderer?.();
 		const presenting = tapFrames(driver, frame => {
 			for (const listener of frameListeners) listener(frame);
@@ -440,6 +454,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			driver: debug ? debug.tap(presenting) : presenting,
 			theme: options.theme,
 			images: driverImages(driver.images, () => driver.capabilities),
+			...(options.ansiWorkspaceMainMinimum ? { ansiWorkspaceMainMinimum: options.ansiWorkspaceMainMinimum } : {}),
+			...(options.onPasteRequest ? { onPasteRequest: options.onPasteRequest } : {}),
 			...(options.separator ? { separator: options.separator } : {}),
 			...(options.frameInterval === undefined ? {} : { frameInterval: options.frameInterval }),
 			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
@@ -467,11 +483,15 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		});
 		haltRenderer = () => {
 			debug?.stop();
-			backend.stop();
+			backend.dispose();
 		};
 		backend.start();
 		return {
 			native: false,
+			renderBackend: "inline",
+			get ansiWorkspace() {
+				return backend.workspace;
+			},
 			hour12: undefined,
 			retired: node => backend.retired(node),
 			contentInHistory: node => backend.contentInHistory(node),
@@ -482,7 +502,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			checkoutShown: () => false,
 			requestFrame: () => backend.requestRender(),
 			setMouse(tracking) {
-				mouse = tracking;
 				driver.setMouse(tracking, options.screen?.() === "fullscreen");
 				if (tracking === "off") backend.clearHover();
 			},
@@ -497,21 +516,22 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				try {
 					return await run();
 				} finally {
-					await driver.start();
-					// A fullscreen session that never wrote history has nothing to redraw on the normal
-					// screen (a reset would clear it at exit): its next frame paints the alternate screen whole.
-					const fullscreen = options.screen?.() === "fullscreen";
-					if (fullscreen) driver.setMouse(mouse, true);
-					if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
-					backend.start();
+					if (!stopped) {
+						await driver.start();
+						// Fullscreen-only sessions have no normal-screen content to replay.
+						const fullscreen = options.screen?.() === "fullscreen";
+						if (fullscreen) driver.setMouse(mouseTracking ?? "off", true);
+						if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
+						backend.start();
+					}
 				}
 			},
 			stop() {
-				// Graceful shutdown: the whole transcript goes into terminal history before the terminal is handed back.
+				// Only the original surface is flushed to normal-screen history.
 				try {
 					backend.flush();
 				} finally {
-					backend.stop();
+					backend.dispose();
 				}
 			},
 		};
@@ -522,6 +542,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		get native() {
 			revision();
 			return renderer.native;
+		},
+		get renderBackend() {
+			revision();
+			return renderer.renderBackend;
+		},
+		get ansiWorkspace() {
+			revision();
+			return stopped ? undefined : renderer.ansiWorkspace;
 		},
 		get hour12() {
 			revision();
@@ -545,7 +573,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			changeListeners.add(listener);
 			return () => changeListeners.delete(listener);
 		},
-		setMouse: tracking => renderer.setMouse(tracking),
+		setMouse(tracking) {
+			mouseTracking = tracking;
+			renderer.setMouse(tracking);
+		},
 		scroll: by => renderer.scroll(by),
 		openSearch: () => renderer.openSearch(),
 		copySelection: () => renderer.copySelection(),
