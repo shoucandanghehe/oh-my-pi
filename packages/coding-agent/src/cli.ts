@@ -49,6 +49,7 @@ import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-superv
 import {
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
+	NATIVE_PANE_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	MNEMOPI_STORE_WORKER_ARG,
 	JUDGMENT_CACHE_WORKER_ARG,
@@ -220,6 +221,9 @@ async function runSmokeTest(): Promise<void> {
 			leasePeer.close();
 		}
 		await smokeTestSubagentWorker();
+		// The relay smoke alone needs its PTY launcher.
+		const { smokeTestNativePaneRelay } = await import("./modes/native-workspace/smoke");
+		await smokeTestNativePaneRelay();
 	} finally {
 		await cleanupDaemon();
 	}
@@ -235,7 +239,15 @@ const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
 const STT_WORKER_ARG = "__omp_worker_stt";
 const TTS_WORKER_ARG = "__omp_worker_tts";
 
-async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
+async function runWorkerEntrypoint(args: readonly string[]): Promise<boolean> {
+	const [arg, endpoint] = args;
+	if (arg === NATIVE_PANE_WORKER_ARG) {
+		if (!endpoint) throw new Error("Native workspace pane endpoint is required");
+		// Only a pane worker should load and own a process terminal driver here.
+		const { runNativePaneRelay } = await import("./modes/native-workspace/relay");
+		await runNativePaneRelay(endpoint);
+		return true;
+	}
 	if (arg === TINY_WORKER_ARG) {
 		await runTinyWorker();
 		return true;
@@ -620,7 +632,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		if (!Bun.isMainThread) listenForPerfWindows(workerSelector);
 		// Invoke dispatch first so its inbox is installed before asynchronous
 		// process-name setup yields; neither dependency belongs in prepaint.
-		const [dispatched] = await Promise.all([runWorkerEntrypoint(workerSelector), setFullProcessName()]);
+		const [dispatched] = await Promise.all([runWorkerEntrypoint(resolvedArgv), setFullProcessName()]);
 		if (!dispatched) {
 			process.stderr.write(`Error: unknown worker selector: ${workerSelector}\n`);
 			process.exitCode = 1;
