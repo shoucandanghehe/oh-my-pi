@@ -162,7 +162,11 @@ describe("InputController keybinding setup", () => {
 	] as const)(
 		"%s on the retry key, keeping the draft and its attachments",
 		async (_name, overrides, retried, status) => {
-			const target = { retry: vi.fn(async () => status !== "Nothing to retry"), requests: new RequestMonitor() };
+			const target = {
+				retry: vi.fn(async () => status !== "Nothing to retry"),
+				requests: new RequestMonitor(),
+				prewarmModelConnection: vi.fn(),
+			};
 			const focused = "focusedAgentId" in overrides;
 			const { ctx, editor, press, session } = wired({
 				ctx: focused ? { ...overrides, viewSession: target } : overrides,

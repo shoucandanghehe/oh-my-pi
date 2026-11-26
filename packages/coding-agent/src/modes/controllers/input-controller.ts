@@ -73,7 +73,7 @@ import {
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
 } from "../../utils/clipboard";
-import { sessionCommandQueue } from "../../session/session-command-queue";
+import { queueEntriesForDraft, sessionCommandQueue } from "../../session/session-command-queue";
 import { EnhancedPasteController } from "../../utils/enhanced-paste";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { htmlToPaste } from "../../utils/html-paste";
@@ -3114,8 +3114,6 @@ export class InputController {
 			origin: this.ctx.compactionQueueOrigin,
 		};
 		this.ctx.compactionQueuedMessages = [];
-		const yieldCompaction = this.ctx.yieldCompaction;
-		const deferred = yieldCompaction || this.ctx.compactionQueueOrigin;
 		this.ctx.yieldCompaction = undefined;
 		this.ctx.compactionQueueOrigin = undefined;
 		const entries = queueEntriesForDraft(queued, held);
