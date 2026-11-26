@@ -35,6 +35,7 @@ import type {
 	Context,
 	FetchImpl,
 	Model,
+	OpenAIWebSocketPreference,
 	ProviderSessionState,
 	RawSseEvent,
 	ReasoningSummary,
@@ -215,7 +216,7 @@ export interface OpenAICodexResponsesOptions extends StreamOptions {
 	textVerbosity?: "low" | "medium" | "high";
 	codexMode?: boolean;
 	toolChoice?: ToolChoice;
-	preferWebsockets?: boolean;
+	preferWebsockets?: OpenAIWebSocketPreference;
 	serviceTier?: ServiceTier;
 	/**
 	 * Responses Lite transport opt-in. Defaults to full Responses unless
@@ -268,6 +269,7 @@ export interface OpenAICodexCompatibilityMetadataOptions {
 	sessionId?: string;
 	/** Inherited prompt-cache route of a fork; see {@link OpenAICodexResponsesOptions.cacheAffinitySessionId}. */
 	cacheAffinitySessionId?: string;
+	isolateCompactionTransport?: boolean;
 	providerSessionState?: Map<string, ProviderSessionState>;
 	requestKind: OpenAICodexRequestKind;
 	compaction?: CodexCompactionRequestContext;
@@ -581,13 +583,18 @@ function createCodexMetadataSessionState(sessionId: string): CodexMetadataSessio
 function getOrCreateCodexMetadataSessionState(
 	sessionId: string,
 	providerState: CodexProviderSessionState | undefined,
+	isolate = false,
 ): CodexMetadataSessionState {
 	if (!providerState) return createCodexMetadataSessionState(sessionId);
-	const existing = providerState.metadataSessions.get(sessionId);
-	if (existing) return existing;
-	const created = createCodexMetadataSessionState(sessionId);
-	providerState.metadataSessions.set(sessionId, created);
-	return created;
+	let session = providerState.metadataSessions.get(sessionId);
+	if (!session) {
+		session = createCodexMetadataSessionState(sessionId);
+		providerState.metadataSessions.set(sessionId, session);
+	}
+	// A background turn shares the cache identity, not the live tool loop's turn ID.
+	return isolate
+		? { sessionId, threadId: session.threadId, windowId: session.windowId, turnStates: new Map() }
+		: session;
 }
 
 function getOrCreateCodexTurnState(
@@ -745,7 +752,7 @@ export function createOpenAICodexCompatibilityMetadata(
 ): OpenAICodexCompatibilityMetadata {
 	const providerState = getCodexProviderSessionState(options.providerSessionState);
 	const sessionId = normalizeOpenAIPromptCacheKey(options.sessionId) ?? crypto.randomUUID();
-	const session = getOrCreateCodexMetadataSessionState(sessionId, providerState);
+	const session = getOrCreateCodexMetadataSessionState(sessionId, providerState, options.isolateCompactionTransport);
 	const startNewTurn = resolveCodexStartNewTurn(
 		session,
 		options.requestKind,
@@ -1354,7 +1361,11 @@ function acquireCodexTransportCursor(args: {
 		sessionKey,
 		publicSessionKey,
 	} = args;
-	const sharedMetadataSession = getOrCreateCodexMetadataSessionState(metadataSessionId, providerSessionState);
+	const metadataSession = getOrCreateCodexMetadataSessionState(
+		metadataSessionId,
+		providerSessionState,
+		role === "fork" && !shareLiveMetadata,
+	);
 	if (role === "fork") {
 		const forkState = createCodexProviderSessionState();
 		if (sessionKey && publicSessionKey) {
@@ -1372,14 +1383,6 @@ function acquireCodexTransportCursor(args: {
 			websocketState.disableWebsocket = sharedWebsocketState.disableWebsocket;
 			websocketState.modelsEtag = sharedWebsocketState.modelsEtag;
 		}
-		const metadataSession: CodexMetadataSessionState = shareLiveMetadata
-			? sharedMetadataSession
-			: {
-					sessionId: sharedMetadataSession.sessionId,
-					threadId: sharedMetadataSession.threadId,
-					windowId: sharedMetadataSession.windowId,
-					turnStates: new Map(),
-				};
 		return {
 			websocketState,
 			metadataSession,
@@ -1396,7 +1399,7 @@ function acquireCodexTransportCursor(args: {
 			: undefined;
 	return {
 		websocketState,
-		metadataSession: sharedMetadataSession,
+		metadataSession,
 		close: () => {},
 	};
 }
@@ -1681,6 +1684,10 @@ async function openInitialCodexEventStream(
 	transport: CodexTransport;
 }> {
 	const { transformedBody, websocketState } = requestContext;
+	const websocketOnly = options?.preferWebsockets === "only";
+	if (websocketOnly && !websocketState) {
+		throw new CodexWebSocketTransportError("WebSocket-only mode requires sessionId and providerSessionState");
+	}
 	if (websocketState && shouldUseCodexWebSocket(model, websocketState, options?.preferWebsockets)) {
 		const websocketRetryBudget = CODEX_WEBSOCKET_RETRY_BUDGET;
 		let websocketRetries = 0;
@@ -1698,12 +1705,16 @@ async function openInitialCodexEventStream(
 				if (!(error instanceof CodexWebSocketTransportError)) throw error;
 				// Another request owns the shared socket: send this one over SSE and
 				// leave the socket and session state to that request.
-				if (error instanceof CodexWebSocketBusyError) break;
+				if (error instanceof CodexWebSocketBusyError) {
+					if (websocketOnly) throw error;
+					break;
+				}
 				const fatalWebSocketMessage = error.message.toLowerCase();
 				const isFatal = CODEX_WEBSOCKET_FATAL_PATTERNS.some(pattern =>
 					fatalWebSocketMessage.includes(pattern.toLowerCase()),
 				);
-				const activateFallback = isFatal || websocketRetries >= websocketRetryBudget;
+				const exhausted = websocketRetries >= websocketRetryBudget;
+				const activateFallback = !websocketOnly && (isFatal || exhausted);
 				recordCodexWebSocketFailure(websocketState, activateFallback);
 				CODEX_DEBUG &&
 					logger.debug("[codex] codex websocket fallback", {
@@ -1713,6 +1724,7 @@ async function openInitialCodexEventStream(
 						activated: activateFallback,
 						fatal: isFatal,
 					});
+				if (websocketOnly && exhausted) throw error;
 				if (!activateFallback) {
 					websocketRetries += 1;
 					await scheduler.wait(CODEX_WEBSOCKET_RETRY_DELAY_MS * Math.max(1, websocketRetries), {
@@ -1756,8 +1768,8 @@ export function getOpenAICodexLivePrefix(
 }
 
 /**
- * Open a provider-native V2 compaction stream through Codex's WebSocket-first
- * transport, replaying WebSocket transport failures over SSE.
+ * Background snapshots use their own socket. Blocking V2 compaction can
+ * still append a trigger to the live socket's existing response chain.
  */
 export async function openCodexCompactionEventStream(
 	model: Model<"openai-codex-responses">,
@@ -1809,8 +1821,7 @@ async function* streamCodexCompactionEvents(
 	const previousModelsEtag = websocketState?.modelsEtag;
 	try {
 		if (initial.transport === "websocket") {
-			// Do not expose a WebSocket attempt until it finishes: an SSE replay
-			// must replace, not extend, any partial compaction output.
+			// Buffer an attempt so a replay replaces, rather than extends, its output.
 			const bufferedEvents: Array<Record<string, unknown>> = [];
 			try {
 				for await (const event of initial.eventStream) bufferedEvents.push(event);
@@ -1823,7 +1834,10 @@ async function* streamCodexCompactionEvents(
 					throw error;
 				}
 				const state = requestContext.websocketState;
-				if (state && !(error instanceof CodexWebSocketBusyError)) recordCodexWebSocketFailure(state, true);
+				if (state && !(error instanceof CodexWebSocketBusyError)) {
+					recordCodexWebSocketFailure(state, options.preferWebsockets !== "only");
+				}
+				if (options.preferWebsockets === "only") throw error;
 				const fallback = await openCodexSseTransport(model, requestContext, requestSetup, options, state);
 				if (state) state.lastTransport = fallback.transport;
 				yield* drainCodexCompactionEvents(fallback.eventStream, requestContext);
@@ -1840,9 +1854,12 @@ async function* streamCodexCompactionEvents(
 					createCodexProviderStreamError(failure),
 				)
 			) {
-				const replay = await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState);
+				const replay =
+					options.preferWebsockets === "only"
+						? await openInitialCodexEventStream(model, options, requestSetup, requestContext)
+						: await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState);
 				if (websocketState) websocketState.lastTransport = replay.transport;
-				yield* drainCodexCompactionEvents(replay.eventStream, requestContext);
+				yield* streamCodexCompactionEvents(model, options, requestSetup, requestContext, replay);
 				completed = true;
 				return;
 			}
@@ -2974,7 +2991,7 @@ class CodexStreamProcessor {
 		if (await this.#tryRecoverPreviousResponseNotFound(error)) {
 			return true;
 		}
-		if (await this.#tryReplayWebsocketFailureOverSse(error)) {
+		if (await this.#tryRecoverWebSocketTransportError(error)) {
 			return true;
 		}
 		if (await this.#tryRetryProviderError(error)) {
@@ -3091,9 +3108,9 @@ class CodexStreamProcessor {
 				retry: this.runtime.websocketStreamRetries,
 			});
 
-		if (this.output.content.length > 0) {
-			// Content already emitted to the caller — cannot safely continue on a new WS.
-			// Reset and replay the full request over SSE.
+		const websocketOnly = this.options?.preferWebsockets === "only";
+		if (this.output.content.length > 0 && !websocketOnly) {
+			// Replace the partial response with a full SSE replay.
 			this.runtime.resetAccumulators();
 			resetOutputState(this.output);
 			this.firstTokenTime = undefined;
@@ -3102,15 +3119,13 @@ class CodexStreamProcessor {
 			return true;
 		}
 
-		// No content emitted yet — clear accumulator state from the failed attempt
-		// (blockless native items can exist even with empty content) and reconnect
-		// over websocket, bounded by the shared retry budget: an account-scoped
-		// limit can reject every fresh connection, and an unbounded loop would
-		// hammer the endpoint with zero backoff.
+		// Reconnect with full input, bounded by the shared retry budget.
 		this.runtime.resetAccumulators();
+		if (websocketOnly) resetOutputState(this.output);
 		this.firstTokenTime = undefined;
 		if (this.runtime.websocketStreamRetries >= CODEX_WEBSOCKET_RETRY_BUDGET) {
-			recordCodexWebSocketFailure(websocketState, true);
+			recordCodexWebSocketFailure(websocketState, !websocketOnly);
+			if (websocketOnly) throw error;
 			await this.#reopenSseStream(websocketState);
 			return true;
 		}
@@ -3230,12 +3245,15 @@ class CodexStreamProcessor {
 		return true;
 	}
 
-	async #tryReplayWebsocketFailureOverSse(error: unknown): Promise<boolean> {
+	async #tryRecoverWebSocketTransportError(error: unknown): Promise<boolean> {
 		const websocketState = this.requestContext.websocketState;
+		const websocketOnly = this.options?.preferWebsockets === "only";
 		const canReplay =
 			this.runtime.transport === "websocket" &&
 			websocketState &&
-			isCodexWebSocketRetryableStreamError(error) &&
+			(websocketOnly
+				? error instanceof CodexWebSocketTransportError
+				: isCodexWebSocketRetryableStreamError(error)) &&
 			this.runtime.canSafelyReplayWebsocketOverSse &&
 			!this.runtime.sawTerminalEvent &&
 			!this.options?.signal?.aborted;
@@ -3243,6 +3261,7 @@ class CodexStreamProcessor {
 
 		const state = websocketState;
 		if (error instanceof CodexWebSocketBusyError) {
+			if (websocketOnly) throw error;
 			// Another request claimed the shared socket first. The socket is fine and
 			// belongs to that request: send this one over SSE without closing it or
 			// disabling websockets for the session.
@@ -3253,15 +3272,13 @@ class CodexStreamProcessor {
 			return true;
 		}
 		const streamError = toError(error);
-		const replayingBufferedOutputOverSse = this.output.content.length > 0;
+		const hasBufferedOutput = this.output.content.length > 0;
 		const fatalWebSocketMessage = streamError.message.toLowerCase();
 		const isFatal = CODEX_WEBSOCKET_FATAL_PATTERNS.some(pattern =>
 			fatalWebSocketMessage.includes(pattern.toLowerCase()),
 		);
-		const activateFallback =
-			replayingBufferedOutputOverSse ||
-			isFatal ||
-			this.runtime.websocketStreamRetries >= CODEX_WEBSOCKET_RETRY_BUDGET;
+		const exhausted = this.runtime.websocketStreamRetries >= CODEX_WEBSOCKET_RETRY_BUDGET;
+		const activateFallback = !websocketOnly && (hasBufferedOutput || isFatal || exhausted);
 		recordCodexWebSocketFailure(state, activateFallback);
 		CODEX_DEBUG &&
 			logger.debug("[codex] codex websocket stream fallback", {
@@ -3270,15 +3287,15 @@ class CodexStreamProcessor {
 				retryBudget: CODEX_WEBSOCKET_RETRY_BUDGET,
 				activated: activateFallback,
 				fatal: isFatal,
-				replayedBufferedOutput: replayingBufferedOutputOverSse,
+				replayedBufferedOutput: hasBufferedOutput,
 			});
+		if (websocketOnly && exhausted) throw error;
 
 		if (!activateFallback) {
 			this.runtime.websocketStreamRetries += 1;
-			// Full re-send on a fresh socket: clear accumulator state from the failed
-			// attempt. Content is empty here, but blockless native items (e.g.
-			// web_search_call) may already have accumulated.
+			// A new socket needs a full request, not the failed attempt's partial state.
 			this.runtime.resetAccumulators();
+			if (websocketOnly) resetOutputState(this.output);
 			this.firstTokenTime = undefined;
 			await scheduler.wait(CODEX_WEBSOCKET_RETRY_DELAY_MS * Math.max(1, this.runtime.websocketStreamRetries), {
 				signal: this.requestSetup.requestSignal,
@@ -3391,20 +3408,27 @@ class CodexStreamProcessor {
 
 	async #reopenWebSocketStream(state: CodexWebSocketSessionState): Promise<void> {
 		try {
-			const next = await openCodexWebSocketTransport(
-				this.model,
-				this.options,
-				this.requestContext,
-				this.requestSetup,
-				state,
-				this.runtime.websocketStreamRetries,
-			);
+			const next =
+				this.options?.preferWebsockets === "only"
+					? await openInitialCodexEventStream(this.model, this.options, this.requestSetup, this.requestContext)
+					: await openCodexWebSocketTransport(
+							this.model,
+							this.options,
+							this.requestContext,
+							this.requestSetup,
+							state,
+							this.runtime.websocketStreamRetries,
+						);
 			this.runtime.eventStream = next.eventStream;
 			this.runtime.requestBodyForState = next.requestBodyForState;
 			this.runtime.transport = next.transport;
 			state.lastTransport = next.transport;
 		} catch (error) {
 			if (!(error instanceof CodexWebSocketTransportError)) throw error;
+			if (this.options?.preferWebsockets === "only") {
+				if (!(error instanceof CodexWebSocketBusyError)) recordCodexWebSocketFailure(state, false);
+				throw error;
+			}
 			// Reopen failed at the websocket layer (handshake refused, connect timeout, etc.).
 			// Activate fallback so subsequent turns use SSE, and replay this turn over SSE
 			// instead of surfacing a raw transport error to the caller. A socket busy
@@ -3734,8 +3758,9 @@ function releaseIdleCodexWebSocket(state: CodexWebSocketSessionState): void {
 function shouldUseCodexWebSocket(
 	model: Model<"openai-codex-responses">,
 	state: CodexWebSocketSessionState | undefined,
-	preferWebsockets?: boolean,
+	preferWebsockets?: OpenAIWebSocketPreference,
 ): boolean {
+	if (preferWebsockets === "only") return state !== undefined;
 	// Explicitly disabled by the model or session state.
 	if (model.preferWebsockets === false) return false;
 	// Explicitly disabled by the session state.

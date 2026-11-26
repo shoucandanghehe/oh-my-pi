@@ -7,7 +7,14 @@
  * compaction item as replacement history.
  */
 
-import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	CodexCompactionContext,
+	FetchImpl,
+	Model,
+	OpenAIWebSocketPreference,
+	ProviderSessionState,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
@@ -344,7 +351,7 @@ export async function requestCompactionV2Streaming(
 		retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		codexCompaction?: CodexCompactionContext;
-		preferWebsockets?: boolean;
+		preferWebsockets?: OpenAIWebSocketPreference;
 		codexAccessPrograms?: boolean;
 		isolateCompactionTransport?: boolean;
 	},
@@ -373,6 +380,7 @@ export async function requestCompactionV2Streaming(
 		codexMetadata = createOpenAICodexCompatibilityMetadata({
 			sessionId: request.sessionId,
 			cacheAffinitySessionId: request.cacheAffinitySessionId,
+			isolateCompactionTransport: options?.isolateCompactionTransport,
 			providerSessionState: options?.providerSessionState,
 			requestKind: "compaction",
 			compaction: createOpenAICodexCompactionRequestContext({
@@ -430,7 +438,7 @@ async function attemptCompactionV2Streaming(
 		codexMetadata: OpenAICodexCompatibilityMetadata | undefined;
 		providerSessionState: Map<string, ProviderSessionState> | undefined;
 		codexCompaction: CodexCompactionContext | undefined;
-		preferWebsockets: boolean | undefined;
+		preferWebsockets: OpenAIWebSocketPreference | undefined;
 		codexAccessPrograms: boolean | undefined;
 		isolateCompactionTransport: boolean;
 		callerSignal: AbortSignal | undefined;
@@ -482,7 +490,7 @@ async function attemptCompactionV2Streaming(
 			headers,
 			sessionId: request.sessionId,
 			providerSessionState: options.providerSessionState,
-			preferWebsockets: options.preferWebsockets,
+			preferWebsockets: options.preferWebsockets === "only" ? true : options.preferWebsockets,
 			signal,
 			callerSignal: options.callerSignal,
 			timeoutMs: options.timeoutMs,

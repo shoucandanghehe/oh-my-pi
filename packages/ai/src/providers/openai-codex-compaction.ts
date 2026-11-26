@@ -7,12 +7,5 @@ export function createOpenAICodexCompactionRequestContext(options: {
 }): CodexCompactionRequestContext | undefined {
 	const context = options.context;
 	if (!context) return undefined;
-	return {
-		operationId: context.operationId,
-		trigger: context.trigger,
-		reason: context.reason,
-		implementation: options.implementation,
-		phase: context.phase,
-		strategy: context.strategy,
-	};
+	return { ...context, implementation: options.implementation };
 }
