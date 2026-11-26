@@ -270,14 +270,15 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		opened: (bridge, opened) => bridge.opened(opened),
 		patch: (bridge, key, patch) => bridge.session(key)?.applyPatch(patch),
 		messages: (bridge, key, delta) => bridge.session(key)?.applyMessages(delta),
-		event: (bridge, key, event, tokenRate) => bridge.session(key)?.applyEvent(event, tokenRate),
+		event: (bridge, key, ...frame) => bridge.session(key)?.applyEvent(...frame),
 		streamEvents: (bridge, key, events) => {
 			const session = bridge.session(key);
-			if (session) for (const [event, tokenRate] of events) session.applyEvent(event, tokenRate);
+			if (session) for (const frame of events) session.applyEvent(...frame);
 		},
 		request: (bridge, key, state) => bridge.session(key)?.applyRequest(state),
 		runState: (bridge, key, state) => bridge.session(key)?.applyRunState(state),
-		view: (bridge, key, state, entries, tokenRate) => bridge.session(key)?.applyView(state, entries, tokenRate),
+		view: (bridge, key, state, entries, tokenRate, streamArgs) =>
+			bridge.session(key)?.applyView(state, entries, tokenRate, streamArgs),
 		viewPatch: (bridge, key, patch) => bridge.session(key)?.applyViewPatch(patch),
 		claimQueued: (bridge, key, ids) => bridge.session(key)?.claimQueued(ids) ?? [],
 		entries: (bridge, key, delta) => bridge.session(key)?.applyEntries(delta),

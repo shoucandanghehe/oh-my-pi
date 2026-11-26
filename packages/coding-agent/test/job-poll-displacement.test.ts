@@ -695,6 +695,28 @@ describe("UiHelpers.renderSessionContext folds wait runs", () => {
 			],
 		}) as AgentMessage;
 
+	it("carries job output into a retained live wait without replaying a second card", () => {
+		const { ctx, helpers } = replayContext();
+		const live = ctx.presentToolCall({ name: "wait", args: {}, tool: undefined, id: "w2", cwd: process.cwd() });
+		try {
+			helpers.renderSessionContext(
+				{
+					messages: [
+						assistantCalls([{ id: "w1", name: "wait", arguments: {} }]),
+						toolResult("w1", "wait", interrupted),
+						notify(["KNOB debug=2-split-unpacked"]),
+						assistantCalls([{ id: "w2", name: "wait", arguments: {} }]),
+					],
+				} as SessionContext,
+				{ preservedLiveTools: new Map([["w2", live]]) },
+			);
+			expect(live.call?.run?.waits).toBe(2);
+			expect(rowsWith(renderTranscript(ctx), "2-split-unpacked")).toBe(1);
+		} finally {
+			live.seal();
+		}
+	});
+
 	it.each([
 		{ between: undefined, cards: 1 },
 		{ between: "Two knobs in, two to go.", cards: 2 },

@@ -1,12 +1,12 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import { flattenLine, normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { LIVE_MODEL } from "../../live/protocol";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import { resolveAbortLabel, shouldRenderAbortReason } from "./messages";
-import { canonicalizeMessage } from "./thinking-display";
 
 type AssistantAgentMessage = Extract<AgentMessage, { role: "assistant" }>;
 
@@ -31,6 +31,27 @@ export function spokenAssistantMessage(text: string, timestamp: number): Assista
 		stopReason: "stop",
 		timestamp,
 	};
+}
+
+/** Recover the source and body of older parent steering without changing model context. */
+export function parentIrcForDisplay(message: UserMessage): UserMessage["parentIrc"] {
+	if (message.parentIrc) return message.parentIrc;
+	if (message.attribution !== "agent" || message.steering !== true) return undefined;
+	const legacy =
+		/^\[Wait interrupted by message\]\r?\n<irc from="parent" agent="([^"]+)">\r?\n([\s\S]*)\r?\n<\/irc>\s*$/.exec(
+			userMessageDisplayText(message.content),
+		);
+	return legacy ? { from: legacy[1], body: legacy[2] } : undefined;
+}
+
+/** Streaming and saved snapshots can acquire the provider's response id at different times. */
+export function sameAssistantTurn(left: AssistantAgentMessage, right: AssistantAgentMessage): boolean {
+	return (
+		left.timestamp === right.timestamp &&
+		left.provider === right.provider &&
+		left.model === right.model &&
+		(left.responseId === undefined || right.responseId === undefined || left.responseId === right.responseId)
+	);
 }
 
 /**

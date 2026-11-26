@@ -10,7 +10,7 @@ import {
 	STREAMING_REVEAL_FRAME_MS,
 	StreamingRevealController,
 	visibleUnits,
-} from "@oh-my-pi/pi-coding-agent/modes/controllers/streaming-reveal";
+} from "@oh-my-pi/pi-tui/chat/streaming-reveal";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 
 type TextBlock = Extract<AssistantMessage["content"][number], { type: "text" }>;
