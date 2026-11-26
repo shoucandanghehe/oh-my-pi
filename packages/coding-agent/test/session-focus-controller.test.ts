@@ -80,6 +80,7 @@ function makeHarness(
 			resetTranscriptAnchors: () => counts.resetAnchors++,
 			watchRequests() {},
 			restorePendingReply() {},
+			async syncAssistantMessage() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
