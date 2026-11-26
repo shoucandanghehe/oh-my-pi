@@ -10,6 +10,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AdvisorOutputQuarantinedError, AdvisorRuntime } from "@oh-my-pi/pi-coding-agent/advisor/runtime";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -101,19 +102,70 @@ function runtimeOver(snapshotMessages: () => AgentMessage[], prompt = async (_in
 }
 
 describe("AgentSession per-turn prune persistence", () => {
-	it("persists the pruned rewrite so a from-disk rebuild matches the live context", async () => {
+	it("persists the active prune without changing the original journal, rewound leaf, or sibling branch", async () => {
 		const { session, sessionManager } = setup();
+		const beforePruneLeaf = sessionManager.getLeafId()!;
+		sessionManager.appendLabelChange(beforePruneLeaf, "Before pruning");
+		const originalEntries = structuredClone(sessionManager.getEntries());
+		const sessionFile = sessionManager.getSessionFile()!;
+		await sessionManager.flush();
+		const originalFile = await Bun.file(sessionFile).text();
+		const markerId = sessionManager.appendCustomMessageEntry(
+			"extension-fixture",
+			"Extension metadata stays intact",
+			false,
+			new Proxy({ nested: { value: "preserved" } }, {}),
+		);
 		await commitTurn(session);
 		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
 
 		await sessionManager.flush();
-		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
-		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+		const reloaded = await SessionManager.open(sessionFile, harnessDir().path());
+		try {
+			expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+			expect(sessionManager.getEntries().slice(0, originalEntries.length)).toEqual(originalEntries);
+			expect((await Bun.file(sessionFile).text()).startsWith(originalFile)).toBe(true);
+			expect(reloaded.getEntries().slice(0, originalEntries.length)).toEqual(originalEntries);
+			const revisions = reloaded
+				.getEntries()
+				.flatMap(entry => (entry.type === "context_revision" ? entry.revisions : []));
+			expect(revisions.map(entry => entry.id)).not.toContain(markerId);
+			expect(reloaded.getEntry(markerId)).toMatchObject({ details: { nested: { value: "preserved" } } });
+			expect(resultText(buildSessionContext(sessionManager.getBranch(), beforePruneLeaf).messages)).toBe(BIG_TEXT);
+
+			const prunedLeaf = reloaded.getLeafId()!;
+			reloaded.branch(beforePruneLeaf);
+			reloaded.appendMessage(user("Explore a sibling branch"));
+			expect(resultText(reloaded.buildSessionContext().messages)).toBe(BIG_TEXT);
+
+			const fork = await SessionManager.open(reloaded.createBranchedSession(prunedLeaf)!, harnessDir().path());
+			try {
+				expect(resultText(fork.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+				fork.branch(beforePruneLeaf);
+				expect(resultText(fork.buildSessionContext().messages)).toBe(BIG_TEXT);
+			} finally {
+				await fork.close();
+			}
+		} finally {
+			await reloaded.close();
+		}
+
+		await session.navigateTree(beforePruneLeaf, { summarize: false });
+		expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
+		await sessionManager.flush();
+		const rewound = await SessionManager.open(sessionFile, harnessDir().path());
+		try {
+			expect(resultText(rewound.buildSessionContext().messages)).toBe(BIG_TEXT);
+		} finally {
+			await rewound.close();
+		}
 	});
 
 	it("settles the run and restores the result when persisting the prune fails", async () => {
 		const { session, sessionManager } = setup();
-		const rewrite = vi.spyOn(sessionManager, "rewriteEntries").mockRejectedValueOnce(new Error("rewrite failed"));
+		const revision = vi
+			.spyOn(sessionManager, "appendContextRevision")
+			.mockRejectedValueOnce(new Error("revision failed"));
 		const settles: string[] = [];
 		const notices: string[] = [];
 		session.subscribeRunState(state => settles.push(state));
@@ -124,13 +176,14 @@ describe("AgentSession per-turn prune persistence", () => {
 		await commitTurn(session);
 
 		// The run reports idle and publishes one agent_end, so the UI stops its working indicator.
-		expect(rewrite).toHaveBeenCalledTimes(1);
+		expect(revision).toHaveBeenCalledTimes(1);
 		expect(settles).toEqual(["running", "idle", "agent_end"]);
-		expect(notices.some(message => message.includes("rewrite failed"))).toBe(true);
-		// The blanked result was restored: live context matches durable history.
+		expect(notices.some(message => message.includes("revision failed"))).toBe(true);
+		// The attempted revision did not alter the live context or the durable result.
 		expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
 		const entry = sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "toolResult");
-		expect(entry).toMatchObject({ message: { content: [{ type: "text", text: BIG_TEXT }], prunedAt: undefined } });
+		expect(entry).toMatchObject({ message: { content: [{ type: "text", text: BIG_TEXT }] } });
+		expect(entry?.type === "message" ? entry.message : undefined).not.toHaveProperty("prunedAt");
 	});
 
 	/** Advisor enabled; `reviewedTurn` runs a real primary turn (advisor delta + prune pass). */

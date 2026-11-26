@@ -309,6 +309,44 @@ describe("buildShareSnapshot", () => {
 	const regexSecret = "tok_abc123";
 	const imageData = `binary noise ${regexSecret} more noise`;
 
+	test("redacts nested revision snapshots and pre-scans their regex matches", () => {
+		const original = assistant([{ type: "text", text: "original evidence" }]);
+		const compaction = entry(
+			"compaction",
+			{ type: "compaction", summary: "old", firstKeptEntryId: original.id, tokensBefore: 1 },
+			original.id,
+		);
+		const custom = entry(
+			"custom",
+			{ type: "custom_message", customType: "test", content: "old", display: true },
+			compaction.id,
+		);
+		const revision = entry(
+			"revision",
+			{
+				type: "context_revision",
+				revisions: [
+					assistant([{ type: "text", text: regexSecret }], { providerPayload: { items: ["OPAQUE_REPLAY"] } }),
+					{ ...compaction, summary: `summary ${regexSecret}`, preserveData: { privateReplay: "OPAQUE_REPLAY" } },
+					{ ...custom, content: `custom ${regexSecret}`, details: { privateReplay: "OPAQUE_REPLAY" } },
+				],
+			},
+			custom.id,
+		);
+		const obfuscator = new SecretObfuscator([
+			plain(plainSecret, friendlyName),
+			{ type: "regex", content: "tok_[a-z0-9]+" },
+		]);
+
+		const flat = snapshot([original, compaction, custom, revision], obfuscator, { title: plainSecret });
+
+		for (const forbidden of [plainSecret, regexSecret, `${friendlyName}_`, "OPAQUE_REPLAY"]) {
+			expect(flat).not.toContain(forbidden);
+		}
+		expect(flat).toContain("original evidence");
+		expect(flat).toContain('"type":"context_revision"');
+	});
+
 	test.each([
 		{
 			field: "later bash output",

@@ -144,7 +144,6 @@ function findQueuedMessage(messages: Iterable<AgentMessage>, id: string): AgentM
 }
 
 /** View state without the event-maintained running tool updates, as diffed between flushes. */
-/** View state without the event-maintained running tool updates, as diffed between flushes. */
 type DiffedViewState = Omit<SessionViewState, "activeToolExecutionUpdates">;
 
 /** Live objects behind the wire copies of the heavy view fields; an unchanged source reuses its copy. */

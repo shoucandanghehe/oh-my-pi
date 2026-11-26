@@ -324,9 +324,9 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 				vi.spyOn(sessionManager, "allocateArtifactPath").mockResolvedValue({ id: "x", path: base.dir.path() }),
 		],
 		[
-			"the durable history write fails (in-memory rewrite rolls back)",
+			"the durable context revision fails",
 			({ sessionManager }) =>
-				vi.spyOn(sessionManager, "rewriteEntries").mockRejectedValueOnce(new Error("injected")),
+				vi.spyOn(sessionManager, "appendContextRevision").mockRejectedValueOnce(new Error("injected")),
 		],
 		[
 			"cancelled while artifact reservation is pending",
@@ -343,25 +343,26 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		await harness.prompt();
 		expect(harness.requests).toHaveLength(1);
 		expect(JSON.stringify(harness.sessionManager.getBranch())).toContain("historical tool result");
+		expect(JSON.stringify(harness.session.agent.state.messages)).toContain("historical tool result");
 		expectTerminalError(harness);
 	});
 
-	it("keeps the committed rewrite authoritative after abort during the durable write", async () => {
+	it("keeps the committed context revision authoritative after abort during the durable write", async () => {
 		const harness = await createHarness();
-		const rewriteStarted = Promise.withResolvers<void>();
-		const releaseRewrite = Promise.withResolvers<void>();
-		const originalRewrite = harness.sessionManager.rewriteEntries.bind(harness.sessionManager);
-		vi.spyOn(harness.sessionManager, "rewriteEntries")
-			.mockImplementationOnce(async () => {
-				rewriteStarted.resolve();
-				await releaseRewrite.promise;
-				await originalRewrite();
+		const revisionStarted = Promise.withResolvers<void>();
+		const releaseRevision = Promise.withResolvers<void>();
+		const originalAppend = harness.sessionManager.appendContextRevision.bind(harness.sessionManager);
+		vi.spyOn(harness.sessionManager, "appendContextRevision")
+			.mockImplementationOnce(async (...args) => {
+				revisionStarted.resolve();
+				await releaseRevision.promise;
+				await originalAppend(...args);
 			})
-			.mockImplementation(originalRewrite);
+			.mockImplementation(originalAppend);
 		const firstPrompt = harness.prompt();
-		await rewriteStarted.promise;
-		const abort = harness.session.abort({ reason: "negative-test-abort-during-rewrite" });
-		releaseRewrite.resolve();
+		await revisionStarted.promise;
+		const abort = harness.session.abort({ reason: "negative-test-abort-during-revision" });
+		releaseRevision.resolve();
 		await abort;
 		await firstPrompt;
 

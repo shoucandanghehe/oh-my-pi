@@ -66,6 +66,7 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 		sessionManager: {
 			getTree: () => [root],
 			getLeafId: () => null,
+			getBranch: () => [],
 			appendLabelChange: vi.fn(),
 			getSessionName: () => undefined,
 		},

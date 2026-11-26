@@ -8,6 +8,7 @@ import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -208,15 +209,23 @@ describe("snapcompact archive read by another model", () => {
 		const reader = await setup(claude, undefined, SessionManager.create(harness.harnessDir().path(), sessionDir));
 		const { images } = await turn(reader, undefined, VARIANT);
 
-		// Both archives' frames persist as blob references, and a resume reads the stored variant without re-rendering.
+		// The raw archive stays intact. Both views in its revision reference the frame blobs.
 		await reader.sessionManager.flush();
 		const sessionFile = reader.sessionManager.getSessionFile()!;
-		const lines = (await Bun.file(sessionFile).text()).split("\n").filter(Boolean);
-		const compaction = lines.find(line => line.includes('"type":"compaction"'))!;
-		const slot = JSON.parse(compaction).preserveData[snapcompact.PRESERVE_KEY];
-		const refs: string[] = [...slot.frames, ...slot.withoutThinking.archive.frames].map(frame => frame.data);
-		expect(refs.length).toBeGreaterThan(slot.frames.length);
-		expect(refs.every(data => data.startsWith("blob:sha256:"))).toBe(true);
+		const entries = Bun.JSONL.parse(await Bun.file(sessionFile).text()) as FileEntry[];
+		const original = entries.find(entry => entry.type === "compaction");
+		const originalArchive = snapcompact.getPreservedArchive(original?.preserveData);
+		expect(originalArchive?.withoutThinking).toBeUndefined();
+		const revised = entries
+			.flatMap(entry => (entry.type === "context_revision" ? entry.revisions : []))
+			.find(entry => entry.type === "compaction" && entry.id === original?.id);
+		const archive = revised?.type === "compaction" && snapcompact.getPreservedArchive(revised.preserveData);
+		if (!originalArchive || !archive || !archive.withoutThinking) throw new Error("Expected both archive views");
+		const originalRefs = archive.frames.map(frame => frame.data);
+		const variantRefs = archive.withoutThinking.archive.frames.map(frame => frame.data);
+		expect(originalRefs).toEqual(originalArchive.frames.map(frame => frame.data));
+		expect(variantRefs.length).toBeGreaterThan(0);
+		expect([...originalRefs, ...variantRefs].every(data => data.startsWith("blob:sha256:"))).toBe(true);
 
 		const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
 		const render = vi.spyOn(snapcompact, "compact");

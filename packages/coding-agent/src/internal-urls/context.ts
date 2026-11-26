@@ -11,6 +11,7 @@ import type { LocalProtocolOptions } from "./local-protocol";
 import type { ResolveContext, WriteContext } from "./types";
 
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
+import { rawSessionEntry } from "../session/session-entries";
 
 /**
  * The session's `local://` mapping: its pinned {@link LocalProtocolOptions}
@@ -56,7 +57,7 @@ export function sessionResolveContext(
 		elicit: options.elicit,
 		sessionFile: session.getSessionFile() ?? undefined,
 		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
-		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
+		getSessionBranch: () => getExperimentalContextSession(session).getBranch().map(rawSessionEntry),
 		sessionId: owningSessionId(session),
 		agentRegistry: session.agentRegistry,
 		localProtocolOptions: contextLocalProtocolOptions(session),

@@ -110,6 +110,8 @@ const WIRE_SESSION_ENTRY_TYPES: Record<WireSessionEntry["type"], true> = {
 	custom_message: true,
 	compaction: true,
 	branch_summary: true,
+	context_revision: true,
+	reset_boundary: true,
 	model_change: true,
 	thinking_level_change: true,
 };
@@ -128,9 +130,8 @@ function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEn
 
 /**
  * The nearest of entry `id` and its ancestors that guests receive ({@link isWireSessionEntry}); `id` itself when
- * the host holds no such entry. Null when the walk reaches the root, a `/clear` boundary (the host's context
- * starts after it, and guests never receive it), or the first repeat of a parent cycle, which a corrupt file can
- * hold and where the host's own walks stop too.
+ * the host holds no such entry. Null at the root or the first repeat of a parent cycle.
+ * Guests receive `/clear` boundaries and use them to reset their context.
  */
 function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessionEntry | undefined): string | null {
 	let current = id;
@@ -138,7 +139,6 @@ function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessi
 	while (current !== null) {
 		const entry = getEntry(current);
 		if (!entry || isWireSessionEntry(entry)) return current;
-		if (entry.type === "reset_boundary") return null;
 		seen ??= new Set();
 		if (seen.has(current)) return null;
 		seen.add(current);
@@ -152,8 +152,7 @@ function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessi
  * ancestor guests receive. Guests receive no other entry (the `tool_execution_start` record before each tool
  * result, model usage, a mode change), so a link to one would name an entry no guest holds, and each walk of a
  * guest's parent links (the replica a guest resumes, the context it builds again after a compaction) would stop
- * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move,
- * and is null past a `/clear` boundary, where the host's context starts ({@link wireAncestorId}).
+ * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move.
  * Returns a copy when a link changes, else `entry` itself; never changes `entry`.
  */
 function linkToWireAncestors<E extends StoredSessionEntry>(
@@ -972,11 +971,8 @@ export class CollabHost {
 
 		const socket = this.#socket;
 		if (!socket) return;
-		// Serialize the snapshot synchronously: live traffic queued after this
-		// cannot overtake it, and host rewrites of an entry in place cannot leak
-		// into it later, so the live entries are read without a defensive deep
-		// copy. Chunk frames are assembled from these strings only as the
-		// transport drains.
+		// Serialize the raw journal synchronously before live traffic queues behind
+		// it. Chunk frames use only these strings as the transport drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
 		const snapshotEntries = this.#serializeSnapshotEntries(
 			snapshot.entries
@@ -1069,11 +1065,21 @@ export class CollabHost {
 			let source = entry;
 			// `"image` covers every image carrier the stripper handles: `image`
 			// content blocks, `images` arrays, and file-mention `image` fields.
-			if (stripImages && entry.type === "message" && (text === null || text.includes('"image'))) {
+			if (
+				stripImages &&
+				(entry.type === "message" || entry.type === "context_revision") &&
+				(text === null || text.includes('"image'))
+			) {
 				// The JSON round-trip is exactly what a guest would receive; an entry
 				// that does not serialize goes through the depth-bounded walk instead.
 				const copy: ReplicatedEntry = text === null ? copyForReplication(entry) : JSON.parse(text);
-				const removed = copy.type === "message" ? stripImagesFromMessage(copy.message) : 0;
+				let removed = 0;
+				if (copy.type === "message") removed += stripImagesFromMessage(copy.message);
+				if (copy.type === "context_revision" && Array.isArray(copy.revisions)) {
+					for (const revision of copy.revisions) {
+						if (revision?.type === "message") removed += stripImagesFromMessage(revision.message);
+					}
+				}
 				if (removed > 0) {
 					stripped += removed;
 					source = copy;

@@ -52,7 +52,6 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	DEFAULT_PRUNE_CONFIG,
-	type PruneResult,
 	pruneSupersededToolResults,
 	pruneToolOutputs,
 	readToolSupersedeKey,
@@ -76,7 +75,16 @@ import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-c
 import { usesOpenAIReasoningPrefixBinding } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { isRecord, logger, prompt, Snowflake, spillUrl, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
+import {
+	cloneJsonTree,
+	isRecord,
+	logger,
+	prompt,
+	Snowflake,
+	spillUrl,
+	toError,
+	withLoopPhase,
+} from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
@@ -132,7 +140,7 @@ import {
 	pendingRetainedPromptsBlock,
 	RETAINED_PROMPT_BUDGET_KEY,
 } from "./session-context";
-import type { CompactionEntry, SessionEntry } from "./session-entries";
+import { type CompactionEntry, isContextRevisionValue, type SessionEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
 import type { SessionManager } from "./session-manager";
 import { isPersistenceTruncatedString } from "./session-persistence";
@@ -323,21 +331,18 @@ function findUsageAnchorIndex(branchEntries: readonly SessionEntry[], compaction
 }
 
 /**
- * Usage anchor for a shake pass: the newest anchor index after the latest compaction, and whether a branch index lies
- * in what the anchor's provider-reported prompt carried (before the anchor and, when a remote compaction's
- * replacement history hides the earlier wire, after its cutoff). Only savings there may be subtracted from it.
+ * Whether an entry lies in what the latest usage anchor's provider-reported prompt carried
+ * (before the anchor and, when a remote compaction's replacement history hides the earlier wire,
+ * after its cutoff). Only savings there may be subtracted from the anchor.
  */
 function branchUsageAnchor(
 	branchEntries: readonly SessionEntry[],
 	latestCompaction = getLatestCompactionEntry(branchEntries),
-): { anchorIndex: number; isAnchored: (index: number) => boolean } {
+): (index: number) => boolean {
 	const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
 	const hasRemoteReplacementHistory = getOpenAiRemoteCompactionPayload(latestCompaction) !== undefined;
 	const anchorIndex = findUsageAnchorIndex(branchEntries, compactionIndex);
-	return {
-		anchorIndex,
-		isAnchored: index => index < anchorIndex && (!hasRemoteReplacementHistory || index > compactionIndex),
-	};
+	return index => index < anchorIndex && (!hasRemoteReplacementHistory || index > compactionIndex);
 }
 
 /** A terminal payload rejection may be byte-sized history or irreducible media, not necessarily token overflow. */
@@ -613,7 +618,7 @@ export interface SessionMaintenanceHost {
 	/** Re-aligns advisors after an in-place prune their own contexts already cover (no re-prime). */
 	rebaseAdvisorPrefix(reason: string): void;
 	rebaseAfterCompaction(): void;
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void;
+	recordAnchoredHistoryRewrite(tokensRemoved: number, branchEntries: readonly SessionEntry[]): void;
 	getContextBreakdown(options?: {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
@@ -956,19 +961,27 @@ export class SessionMaintenance {
 		return { ...config, protectedTools: [...config.protectedTools, planMatcher] };
 	}
 
-	/**
-	 * Durably commit a prune pass, restoring the blanked results when the rewrite
-	 * fails so live context never diverges from the history its derived state
-	 * (advisor prefix, todo phases, provider sessions) was built from.
-	 */
-	/** Persists a prune (undoing it if the rewrite fails) and rebuilds the live context from the rewritten branch. */
-	async #persistPrune(result: PruneResult, advisorRebaseReason: string): Promise<void> {
-		try {
-			await this.#host.sessionManager.rewriteEntries();
-		} catch (error) {
-			result.undo();
-			throw error;
-		}
+	/** Take editable copies of the context records, not the branch's prior revision payloads. */
+	#snapshotMaintenanceBranch(): SessionEntry[] {
+		return this.#host.sessionManager
+			.getBranchView()
+			.map(entry => (isContextRevisionValue(entry) ? cloneJsonTree(entry) : entry));
+	}
+
+	/** Commit only changed snapshots from an isolated maintenance branch. */
+	async #persistContextRevision(
+		branchEntries: readonly SessionEntry[],
+		sessionId = this.#host.sessionManager.getSessionId(),
+	): Promise<void> {
+		await this.#host.sessionManager.appendContextRevision(branchEntries.filter(isContextRevisionValue), {
+			sessionId,
+			leafId: branchEntries.at(-1)?.id ?? null,
+		});
+	}
+
+	/** Rebuild derived context after the revised tool outputs are durable. */
+	async #persistPrune(branchEntries: readonly SessionEntry[], advisorRebaseReason: string): Promise<void> {
+		await this.#persistContextRevision(branchEntries);
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAdvisorPrefix(advisorRebaseReason);
@@ -977,7 +990,7 @@ export class SessionMaintenance {
 	}
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
-		const branchEntries = this.#host.sessionManager.getBranchView();
+		const branchEntries = this.#snapshotMaintenanceBranch();
 		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
 		const model = this.#host.model();
 		const result = pruneToolOutputs(
@@ -999,7 +1012,7 @@ export class SessionMaintenance {
 			return undefined;
 		}
 
-		await this.#persistPrune(result, "prune-tool-outputs");
+		await this.#persistPrune(branchEntries, "prune-tool-outputs");
 		return result;
 	}
 
@@ -1011,15 +1024,13 @@ export class SessionMaintenance {
 	 * provider prompt cache is cold), so it is cheap to run every turn. Gated
 	 * on the `compaction.supersedeReads` and `compaction.dropUseless` settings.
 	 *
-	 * Persists via `rewriteEntries` like every other history rewrite — the
-	 * session file must match the live (pruned) context or file-based forks
-	 * (`/fork`, `/tan`) and resume rebuild a divergent prefix and cold-miss the
-	 * provider prompt cache.
+	 * Appends context revisions so forks/resume replay the pruned view while
+	 * rewinding before the revision recovers the original result.
 	 */
 	async #pruneStaleToolResults(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
-		const branchEntries = this.#host.sessionManager.getBranchView();
+		const branchEntries = this.#snapshotMaintenanceBranch();
 		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
 		const model = this.#host.model();
 		const result = pruneSupersededToolResults(
@@ -1043,18 +1054,13 @@ export class SessionMaintenance {
 			return undefined;
 		}
 
-		await this.#persistPrune(result, "prune-stale-tool-results");
+		await this.#persistPrune(branchEntries, "prune-stale-tool-results");
 		return result;
 	}
 
 	/**
-	 * Strip image content blocks from every message on the current branch and
-	 * persist the rewrite. Walks `SessionManager.getBranch()` in place — both
-	 * `SessionMessageEntry.message` and `CustomMessageEntry.content` arrays
-	 * are mutated, then `rewriteEntries` durably commits the new shape. The
-	 * agent's runtime view is rebuilt from the freshly-mutated entries so any
-	 * provider sessions caching message identity (Codex Responses) are torn
-	 * down to force a clean replay on the next turn.
+	 * Strip images on an isolated branch and append its revised context.
+	 * Rebuild the runtime view only after that revision is durable.
 	 *
 	 * Every stripped block is measured with the active tokenizer so callers can
 	 * report real savings, and the share of those savings that predates the
@@ -1066,9 +1072,9 @@ export class SessionMaintenance {
 	 * and skips the disk rewrite.
 	 */
 	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
-		const branchEntries = this.#host.sessionManager.getBranch();
+		const branchEntries = this.#snapshotMaintenanceBranch();
 		const countOptions = { excludeEncryptedReasoning: true } as const;
-		const { isAnchored } = branchUsageAnchor(branchEntries);
+		const isAnchored = branchUsageAnchor(branchEntries);
 		let removed = 0;
 		let tokensFreed = 0;
 		let anchoredTokensRemoved = 0;
@@ -1119,8 +1125,8 @@ export class SessionMaintenance {
 		if (removed === 0) {
 			return { removed: 0, tokensFreed: 0 };
 		}
-		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-		await this.#host.sessionManager.rewriteEntries();
+		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved, branchEntries);
+		await this.#persistContextRevision(branchEntries);
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes("drop-images");
@@ -1151,9 +1157,8 @@ export class SessionMaintenance {
 	 * - `elide` replaces whole tool-call results and large fenced/XML blocks
 	 *   with short placeholders that embed a `local://N.log` recovery link.
 	 *
-	 * Mutates the branch in place, persists via `rewriteEntries`, replays the
-	 * rebuilt context through the agent, and tears down provider sessions that
-	 * cache message identity — same rewrite contract as {@link dropImages}.
+	 * Revises an isolated branch, durably appends the changed snapshots, then
+	 * rebuilds the agent and its provider sessions from the selected context.
 	 *
 	 * No-op (zero counts) when nothing is eligible, and a `thinking` run whose
 	 * every turn is replayed and which has no quotes to clear rewrites nothing.
@@ -1174,8 +1179,8 @@ export class SessionMaintenance {
 		}
 
 		if (mode === "thinking") {
-			const branchEntries = this.#host.sessionManager.getBranch();
-			const { isAnchored } = branchUsageAnchor(branchEntries);
+			const branchEntries = this.#snapshotMaintenanceBranch();
+			const isAnchored = branchUsageAnchor(branchEntries);
 			let removed = 0;
 			let replayedBlocks = 0;
 			let notesDropped = 0;
@@ -1244,8 +1249,8 @@ export class SessionMaintenance {
 				tokensFreed,
 			};
 			if (removed === 0 && notesDropped === 0) return result;
-			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-			await this.#host.sessionManager.rewriteEntries();
+			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved, branchEntries);
+			await this.#persistContextRevision(branchEntries);
 			const sessionContext = this.#host.buildDisplaySessionContext();
 			this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 			this.#host.resetAdvisorRuntimes("shake");
@@ -1257,7 +1262,8 @@ export class SessionMaintenance {
 			if (opts.signal?.aborted || opts.isCurrent?.() === false) throw new CompactionCancelledError();
 		};
 		assertCurrent();
-		const branchEntries = this.#host.sessionManager.getBranch();
+		const sourceSessionId = this.#host.sessionManager.getSessionId();
+		const branchEntries = this.#snapshotMaintenanceBranch();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const config = this.#withPlanProtection({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
@@ -1335,7 +1341,7 @@ export class SessionMaintenance {
 		}
 
 		assertCurrent();
-		const { anchorIndex, isAnchored } = branchUsageAnchor(branchEntries, latestCompaction);
+		const isAnchored = branchUsageAnchor(branchEntries, latestCompaction);
 		const entryIndexes = new Map(branchEntries.map((entry, index) => [entry, index]));
 
 		let toolResultsDropped = 0;
@@ -1357,23 +1363,9 @@ export class SessionMaintenance {
 			return { region, replacement, replacementTokens: replacementTokenCount };
 		});
 
-		const entrySnapshots = new Map<SessionEntry, SessionEntry>();
-		for (const { region } of items) {
-			if (!entrySnapshots.has(region.entry)) entrySnapshots.set(region.entry, structuredClone(region.entry));
-		}
-		const anchorEntry = anchorIndex >= 0 ? branchEntries[anchorIndex] : undefined;
-		if (anchorEntry && !entrySnapshots.has(anchorEntry))
-			entrySnapshots.set(anchorEntry, structuredClone(anchorEntry));
 		applyShakeRegions(items);
-		try {
-			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-			await this.#host.sessionManager.rewriteEntries();
-		} catch (error) {
-			for (const [entry, snapshot] of entrySnapshots) Object.assign(entry, snapshot);
-			// The rewrite just failed, so restore the live history without writing to the session.
-			this.#host.agent.replaceMessages(this.#host.buildDisplaySessionContext().messages);
-			throw error;
-		}
+		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved, branchEntries);
+		await this.#persistContextRevision(branchEntries, sourceSessionId);
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes("shake");
@@ -2353,8 +2345,7 @@ export class SessionMaintenance {
 				const warning = this.#compactionDeadEndWarning("clear large tool output");
 				const entry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 				if (entry) {
-					entry.warning = warning;
-					await this.#host.sessionManager.rewriteEntries();
+					await this.#host.sessionManager.appendContextRevision([{ ...entry, warning }]);
 				}
 				this.#host.emitNotice("warning", warning, "compaction");
 				return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
@@ -5919,6 +5910,8 @@ export class SessionMaintenance {
 		if (archive.withoutThinking || !snapcompact.archiveIncludesThinking(entry.summary, archive) || !archiveText) {
 			return readableView();
 		}
+		const manager = this.#host.sessionManager;
+		const source = { sessionId: manager.getSessionId(), leafId: manager.getLeafId() };
 		let view: snapcompact.ArchiveView;
 		try {
 			view = await this.#rerenderedView(entry, model, archive.frames.length, false);
@@ -5928,16 +5921,20 @@ export class SessionMaintenance {
 			});
 			return readableView();
 		}
-		const preserveData = entry.preserveData;
+		const current = manager.getBranchView().find(candidate => candidate.id === entry.id);
+		if (current?.type !== "compaction") return view;
+		const preserveData = current.preserveData;
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
-		entry.preserveData = {
-			...preserveData,
-			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
+		const revised: CompactionEntry = {
+			...current,
+			preserveData: {
+				...preserveData,
+				[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
+			},
 		};
 		try {
-			await this.#host.sessionManager.rewriteEntries();
+			await manager.appendContextRevision([revised], source);
 		} catch (error) {
-			entry.preserveData = preserveData;
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -6437,8 +6434,9 @@ export class SessionMaintenance {
 					if (deadEndWarning && frameRescueResult) {
 						const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 						if (stampEntry) {
-							stampEntry.warning = deadEndWarning;
-							await this.#host.sessionManager.rewriteEntries();
+							await this.#host.sessionManager.appendContextRevision([
+								{ ...stampEntry, warning: deadEndWarning },
+							]);
 						}
 					}
 					// A successful frame rescue rewrote history and activated a new
@@ -7321,17 +7319,16 @@ export class SessionMaintenance {
 			}
 		}
 
-		if (
-			savedCompactionEntry &&
-			getLatestCompactionEntry(this.#host.sessionManager.getBranch())?.id === savedCompactionEntry.id
-		) {
+		const latestCompactionEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		if (savedCompactionEntry && latestCompactionEntry?.id === savedCompactionEntry.id) {
 			const postRescueTokensAfter =
 				isRecord(args.details) && args.details.kind === "experimental-context-rollover"
 					? this.#projectExperimentalContextRolloverTokens(args)
 					: this.#projectCompactedContextTokens(args);
-			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
-				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				await this.#host.sessionManager.rewriteEntries();
+			if (latestCompactionEntry.tokensAfter !== postRescueTokensAfter) {
+				await this.#host.sessionManager.appendContextRevision([
+					{ ...latestCompactionEntry, tokensAfter: postRescueTokensAfter },
+				]);
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
@@ -7344,8 +7341,7 @@ export class SessionMaintenance {
 			// collapsed transcript badges only the active entry.
 			const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch()) ?? savedCompactionEntry;
 			if (stampEntry) {
-				stampEntry.warning = deadEndWarning;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.appendContextRevision([{ ...stampEntry, warning: deadEndWarning }]);
 			}
 		}
 

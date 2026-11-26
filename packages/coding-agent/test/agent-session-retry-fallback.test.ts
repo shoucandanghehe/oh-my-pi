@@ -514,7 +514,7 @@ interface SagaWriteFailure {
 	// "rewrite": the transcript rewrite annotating retried attempts. "error-turn": the append of an
 	// empty error turn. "error-turn-after-first-retry": that append, failing only once the saga
 	// announced its first retry, so the attempt before it still records.
-	failingWrite: "rewrite" | "error-turn" | "error-turn-after-first-retry";
+	failingWrite: "retry-revision" | "error-turn" | "error-turn-after-first-retry";
 	end: { success: boolean; attempt: number; finalError?: unknown };
 }
 
@@ -525,14 +525,14 @@ const SAGA_WRITE_FAILURES: SagaWriteFailure[] = [
 		name: "closes a saga that exhausted its retry budget",
 		responses: [{ throw: OVERLOADED_503 }, { throw: OVERLOADED_503 }],
 		settings: NO_FALLBACK_RETRY,
-		failingWrite: "rewrite",
+		failingWrite: "retry-revision",
 		end: { success: false, attempt: 1, finalError: OVERLOADED_503 },
 	},
 	{
 		name: "closes a saga whose retry succeeded",
 		responses: [{ throw: OVERLOADED_503 }, { content: ["Recovered after one retry."] }],
 		settings: NO_FALLBACK_RETRY,
-		failingWrite: "rewrite",
+		failingWrite: "retry-revision",
 		end: { success: true, attempt: 1 },
 	},
 	{
@@ -3465,9 +3465,9 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	describe("when a retry saga's session write throws", () => {
-		// Once SessionManager has recorded a disk failure, rewriteEntries rejects on every call, and a
-		// saga rewrites the attempts it annotates on its way out ("rewrite" rows). appendMessage records
-		// its own write failures instead of throwing, so the "error-turn" rows inject a throw there to
+		// The saga revises the attempts it annotates on its way out ("retry-revision" rows).
+		// appendMessage records its own write failures instead of throwing, so the "error-turn"
+		// rows inject a throw there to
 		// cover every other exit. The saga must close anyway and publish its auto_retry_end. Left open,
 		// prompt() hangs as in #5382, `isStreaming` stays true, and every later message (an extension's
 		// wake-up) is queued as a steer that never drains.
@@ -3488,10 +3488,10 @@ describe("AgentSession retry fallback", () => {
 			});
 
 			let failedWrites = 0;
-			if (scenario.failingWrite === "rewrite") {
-				vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+			if (scenario.failingWrite === "retry-revision") {
+				vi.spyOn(sessionManager, "appendContextRevision").mockImplementation(async () => {
 					failedWrites++;
-					throw new Error("EACCES: permission denied, open 'session.jsonl.tmp'");
+					throw new Error("EACCES: permission denied, writing session context revision");
 				});
 			} else {
 				let armed = scenario.failingWrite === "error-turn";

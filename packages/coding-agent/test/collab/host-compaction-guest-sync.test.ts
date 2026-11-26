@@ -1,9 +1,8 @@
 /**
  * Contract: a joined guest's replicated model context matches the host's —
- * after a compaction (#9781), across entries guests never receive (tool start
- * records, /clear boundaries, parent cycles), and on a branch a tree move
- * created. A real host SessionManager broadcasts through CollabHost; a real
- * CollabGuestLink backed by a real AgentSession applies it.
+ * after a compaction (#9781), across omitted tool-start records, after a /clear,
+ * and on a branch a tree move created. A real host SessionManager broadcasts
+ * through CollabHost; a real CollabGuestLink backed by a real AgentSession applies it.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as os from "node:os";
@@ -49,8 +48,8 @@ afterAll(async () => {
 });
 
 /** Host `hostManager` and join it from a real guest session; returns that session. */
-async function joinedGuest(hostManager: SessionManager): Promise<AgentSession> {
-	const host = await startHost(hostContext({ sessionManager: hostManager }));
+async function joinedGuest(hostManager: SessionManager, link?: string): Promise<AgentSession> {
+	const hostLink = link ?? (await startHost(hostContext({ sessionManager: hostManager }))).link;
 	const dir = TempDir.createSync("@pi-collab-guest-sync-");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
@@ -61,7 +60,7 @@ async function joinedGuest(hostManager: SessionManager): Promise<AgentSession> {
 		await session.dispose().catch(() => {});
 		await dir.remove().catch(() => {});
 	});
-	await guest.join(host.link);
+	await guest.join(hostLink);
 	return session;
 }
 
@@ -168,6 +167,31 @@ describe("collab host → guest: entries linked past entries guests never receiv
 		const lastId = manager.appendMessage({ role: "user", content: "after", timestamp: 9 });
 		expect(await expectHostContext(session, manager, lastId)).toEqual(TOOL_TURN_ROLES);
 		expect(contextView(session.buildDisplaySessionContext().messages)).toEqual(contextView(session.messages));
+	});
+
+	it("replays live and snapshot revisions without erasing the raw tool result", async () => {
+		const { manager } = seeded("seed");
+		const resultId = appendToolTurn(manager);
+		const result = manager.getEntry(resultId);
+		if (result?.type !== "message" || result.message.role !== "toolResult") throw new Error("Expected tool result");
+		const { link } = await startHost(hostContext({ sessionManager: manager }));
+		const liveGuest = await joinedGuest(manager, link);
+		await manager.appendContextRevision([{ ...result, message: readResult("short tool output") }]);
+		const revisionId = manager.getLeafId()!;
+		await expectHostContext(liveGuest, manager, revisionId);
+		const snapshotGuest = await joinedGuest(manager, link);
+		await expectHostContext(snapshotGuest, manager, revisionId);
+		for (const guest of [liveGuest, snapshotGuest]) {
+			expect(guest.sessionManager.getEntry(resultId)).toMatchObject({
+				message: { content: [{ type: "text", text: "heavy tool output" }] },
+			});
+		}
+
+		const markerId = manager.branchWithSummary(resultId, "");
+		await expectHostContext(liveGuest, manager, markerId);
+		expect(liveGuest.messages.at(-1)).toMatchObject({
+			content: [{ type: "text", text: "heavy tool output" }],
+		});
 	});
 
 	it("gives a joining guest the whole context of a session whose tool result's parent the host never sends", async () => {

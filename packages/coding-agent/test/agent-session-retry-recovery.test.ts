@@ -32,7 +32,7 @@ function resolveInitialApiKey(apiKey: ApiKey | undefined): string {
 
 function assistantEntries(sessionManager: SessionManager) {
 	return sessionManager
-		.getEntries()
+		.getBranch()
 		.flatMap(entry =>
 			entry.type === "message" && entry.message.role === "assistant" ? [{ entry, message: entry.message }] : [],
 		);
@@ -109,11 +109,11 @@ describe("AgentSession retry recovery", () => {
 		});
 		const rewriteStarted = Promise.withResolvers<void>();
 		const resumeRewrite = Promise.withResolvers<void>();
-		const rewriteEntries = sessionManager.rewriteEntries.bind(sessionManager);
-		vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+		const appendContextRevision = sessionManager.appendContextRevision.bind(sessionManager);
+		vi.spyOn(sessionManager, "appendContextRevision").mockImplementation(async (...args) => {
 			rewriteStarted.resolve();
 			await resumeRewrite.promise;
-			await rewriteEntries();
+			await appendContextRevision(...args);
 		});
 		let idleResolved = false;
 		const completion = (async () => {

@@ -216,10 +216,26 @@ describe("AgentSession shake", () => {
 		}
 	}
 
+	function revisedAssistant(original: AssistantMessage): AssistantMessage {
+		const entry = sessionManager
+			.getBranch()
+			.find(
+				candidate =>
+					candidate.type === "message" &&
+					candidate.message.role === "assistant" &&
+					candidate.message.timestamp === original.timestamp,
+			);
+		if (entry?.type !== "message" || entry.message.role !== "assistant")
+			throw new Error("Expected assistant on branch");
+		return entry.message;
+	}
+
 	describe("elide", () => {
 		it("drops the tool result, offloads to an artifact, and embeds the recovery link", async () => {
 			seedToolResult("X".repeat(4000));
 			appendRecentProtectedTail();
+			const originalEntries = structuredClone(sessionManager.getEntries());
+			const beforeShakeLeaf = sessionManager.getLeafId()!;
 			const replaceSpy = vi.spyOn(session.agent, "replaceMessages");
 
 			const result = await session.shake("elide");
@@ -233,6 +249,42 @@ describe("AgentSession shake", () => {
 			const text = toolResult!.content.map(block => (block.type === "text" ? block.text : "")).join("");
 			expect(text).toContain(`local://${result.artifactId}.log`);
 			expect(text).toContain("shaken");
+			expect(sessionManager.getEntries().slice(0, originalEntries.length)).toEqual(originalEntries);
+			sessionManager.branch(beforeShakeLeaf);
+			expect(branchToolResults()[0].content).toEqual([{ type: "text", text: "X".repeat(4000) }]);
+		});
+
+		it("rejects an elide prepared on a branch that was rewound while its artifact was being allocated", async () => {
+			seedToolResult("X".repeat(4000));
+			appendRecentProtectedTail();
+			const beforeRevisionLeaf = sessionManager.getLeafId()!;
+			const user = sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message.role === "user");
+			if (user?.type !== "message" || user.message.role !== "user") throw new Error("Expected user");
+			await sessionManager.appendContextRevision([
+				{ ...user, message: { ...user.message, content: "future branch context" } },
+			]);
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const allocate = sessionManager.allocateArtifactPath.bind(sessionManager);
+			const allocation = vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
+				started.resolve();
+				await release.promise;
+				return allocate();
+			});
+			try {
+				const shaking = session.shake("elide");
+				await started.promise;
+				sessionManager.branch(beforeRevisionLeaf);
+				release.resolve();
+				await expect(shaking).rejects.toThrow("Active branch changed");
+				expect(branchToolResults()[0].content).toEqual([{ type: "text", text: "X".repeat(4000) }]);
+				expect(sessionManager.getBranch().find(entry => entry.id === user.id)).toEqual(user);
+			} finally {
+				release.resolve();
+				allocation.mockRestore();
+			}
 		});
 
 		it("continues artifact-less when ordinary shake cannot allocate an artifact", async () => {
@@ -273,12 +325,13 @@ describe("AgentSession shake", () => {
 			expect(result.toolResultsDropped).toBe(1);
 			expect(result.imagesDropped).toBeUndefined();
 			if (!result.artifactId) throw new Error("Expected shake artifact");
-			const placeholder = mixedResult!.content[0];
+			const [shaken] = branchToolResults();
+			const placeholder = shaken?.content[0];
 			if (placeholder?.type !== "text") throw new Error("Expected shake placeholder text");
 			expect(placeholder.text).toContain("shaken");
 			expect(placeholder.text).toContain(`local://${result.artifactId}.log`);
-			expect(mixedResult!.content[1]).toBe(image);
-			expect(mixedResult!.content[1]).toEqual(imageSnapshot);
+			expect(shaken?.content[1]).toEqual(imageSnapshot);
+			expect(mixedResult?.content).toEqual([{ type: "text", text: largeText }, imageSnapshot]);
 			const tokenizer = new Tokenizer();
 			expect(result.tokensFreed).toBe(tokenizer.countTokens(largeText) - tokenizer.countTokens(placeholder.text));
 			expect(result.tokensFreed).toBeGreaterThan(0);
@@ -302,7 +355,7 @@ describe("AgentSession shake", () => {
 			expect(persistedImage).toEqual(imageSnapshot);
 
 			expect((await session.shake("images")).imagesDropped).toBe(1);
-			expect(mixedResult!.content.some(block => block.type === "image")).toBe(false);
+			expect(branchToolResults()[0]?.content.some(block => block.type === "image")).toBe(false);
 		});
 
 		it("saves the tokens it elides from an assistant turn with the turn", async () => {
@@ -388,12 +441,16 @@ describe("AgentSession shake", () => {
 				content: [{ type: "text", text: "look" }, PNG],
 				timestamp: Date.now(),
 			};
-			sessionManager.appendMessage(withImage);
+			const originalLeaf = sessionManager.appendMessage(withImage);
+			const originalEntries = structuredClone(sessionManager.getEntries());
 
 			const result = await session.shake("images");
 
 			expect(result).toMatchObject({ mode: "images", imagesDropped: 1 });
 			expect(JSON.stringify(branchUsers()[0]?.content)).not.toContain('"image"');
+			expect(sessionManager.getEntries().slice(0, originalEntries.length)).toEqual(originalEntries);
+			sessionManager.branch(originalLeaf);
+			expect(branchUsers()[0]?.content).toEqual(withImage.content);
 		});
 
 		it.each([true, false])(
@@ -457,17 +514,21 @@ describe("AgentSession shake", () => {
 			sessionManager.appendMessage(mixed);
 			sessionManager.appendMessage(thinkingOnly);
 			syncAgent();
+			const originalLeaf = sessionManager.getLeafId()!;
+			const originalEntries = structuredClone(sessionManager.getEntries());
 			const tokenizer = new Tokenizer();
-			const count = () => tokenizer.countMessage(mixed, PRUNE) + tokenizer.countMessage(thinkingOnly, PRUNE);
-			const before = count();
+			const before = tokenizer.countMessage(mixed, PRUNE) + tokenizer.countMessage(thinkingOnly, PRUNE);
 
 			const result = await session.shake("thinking");
+			const revisedMixed = revisedAssistant(mixed);
+			const revisedThinkingOnly = revisedAssistant(thinkingOnly);
 
 			expect(result.thinkingBlocksDropped).toBe(3);
-			expect(mixed.content).toEqual([{ type: "text", text: "visible answer" }]);
-			expect(thinkingOnly.content).toEqual([]);
-			expect(before - count()).toBeGreaterThan(0);
-			expect(result.tokensFreed).toBe(before - count());
+			expect(revisedMixed.content).toEqual([{ type: "text", text: "visible answer" }]);
+			expect(revisedThinkingOnly.content).toEqual([]);
+			const after = tokenizer.countMessage(revisedMixed, PRUNE) + tokenizer.countMessage(revisedThinkingOnly, PRUNE);
+			expect(before - after).toBeGreaterThan(0);
+			expect(result.tokensFreed).toBe(before - after);
 			expect(formatShakeSummary(result)).toContain(`~${result.tokensFreed} tokens freed`);
 			const runtime = session.agent.state.messages.filter(
 				(message): message is AssistantMessage => message.role === "assistant",
@@ -476,6 +537,14 @@ describe("AgentSession shake", () => {
 				expect(blockTypes(assistants)).toEqual(["text"]);
 				expect(assistants.some(message => message.content.length === 0)).toBe(true);
 			}
+			await withPersisted(persisted => {
+				expect(persisted.getEntries().slice(0, originalEntries.length)).toEqual(originalEntries);
+				persisted.branch(originalLeaf);
+				expect(branchAssistants(persisted).map(message => message.content)).toEqual([
+					mixed.content,
+					thinkingOnly.content,
+				]);
+			});
 		});
 
 		it("durably clears a surviving continuity note after its typed thinking was already shaken", async () => {
@@ -493,7 +562,6 @@ describe("AgentSession shake", () => {
 			);
 			syncAgent();
 			expect(JSON.stringify(convertToLlm(session.agent.state.messages, model))).toContain(quote);
-			const rewrite = vi.spyOn(sessionManager, "rewriteEntries");
 
 			const result = await session.shake("thinking");
 
@@ -504,12 +572,15 @@ describe("AgentSession shake", () => {
 			expect(formatShakeSummary(result)).toContain("Dropped 1 interrupted-thinking note");
 			expect(JSON.stringify(session.agent.state.messages)).not.toContain(quote);
 			expect((await session.shake("thinking")).interruptedThinkingNotesDropped).toBe(0);
-			expect(rewrite).toHaveBeenCalledTimes(1);
-			expect(await Bun.file(sessionManager.getSessionFile()!).text()).not.toContain(quote);
+			const revisions = sessionManager.getEntries().filter(entry => entry.type === "context_revision");
+			expect(revisions).toHaveLength(1);
+			expect(revisions[0]?.parentId).toBe(anchorId);
+			expect(revisions[0]?.revisions.map(entry => entry.id)).toContain(noteId);
+			expect(await Bun.file(sessionManager.getSessionFile()!).text()).toContain(quote);
 			await withPersisted(persisted => {
-				expect(persisted.getLeafId()).toBe(anchorId);
+				expect(persisted.getLeafId()).toBe(revisions[0]?.id);
 				expect(persisted.getEntry(keepId)?.parentId).toBe(noteId);
-				expect(persisted.getBranch(siblingId).map(entry => entry.id)).toContain(noteId);
+				expect(persisted.getBranch(siblingId).find(entry => entry.id === noteId)).toMatchObject({ content: quote });
 				expect(
 					convertToLlm(persisted.buildSessionContext().messages, model).map(message => message.content),
 				).toEqual([[{ type: "text", text: "keep this fact" }], [{ type: "text", text: "latest answer" }]]);
@@ -554,8 +625,9 @@ describe("AgentSession shake", () => {
 			const result = await session.shake("thinking");
 
 			expect(result.thinkingBlocksDropped).toBe(1);
-			expect(result.tokensFreed).toBe(before - tokenizer.countMessage(signed, PRUNE));
-			expect(result.tokensFreed).toBeLessThan(rawBefore - tokenizer.countMessage(signed));
+			const revised = revisedAssistant(signed);
+			expect(result.tokensFreed).toBe(before - tokenizer.countMessage(revised, PRUNE));
+			expect(result.tokensFreed).toBeLessThan(rawBefore - tokenizer.countMessage(revised));
 		});
 
 		it("updates the provider-anchored context meter for earlier thinking", async () => {
@@ -649,7 +721,7 @@ describe("AgentSession shake", () => {
 			expect(session.getContextUsage()?.tokens).toBe(20_000);
 			const contentBefore = structuredClone(replayed.content);
 			const spies = [
-				vi.spyOn(sessionManager, "rewriteEntries"),
+				vi.spyOn(sessionManager, "appendContextRevision"),
 				vi.spyOn(session.agent, "replaceMessages"),
 				vi.spyOn(SessionStatsTracker.prototype, "recordAnchoredHistoryRewrite"),
 			];
@@ -684,9 +756,10 @@ describe("AgentSession shake", () => {
 			const result = await session.shake("thinking");
 
 			expect(result).toMatchObject({ thinkingBlocksDropped: 1, thinkingBlocksKept: 0 });
-			expect(rebuilt.content).toEqual([{ type: "text", text: "answer" }]);
+			const revised = revisedAssistant(rebuilt);
+			expect(revised.content).toEqual([{ type: "text", text: "answer" }]);
 			expect(result.tokensFreed).toBeGreaterThan(0);
-			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(rebuilt, PRUNE));
+			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(revised, PRUNE));
 		});
 
 		it("keeps a replayed turn while dropping a rebuilt one, and persists the payload", async () => {
@@ -705,15 +778,16 @@ describe("AgentSession shake", () => {
 			sessionManager.appendMessage(rebuilt);
 			syncAgent();
 			const before = session.agent.tokenizer.countMessage(rebuilt, PRUNE);
-			const rewriteEntries = vi.spyOn(sessionManager, "rewriteEntries");
+			const revisionCommit = vi.spyOn(sessionManager, "appendContextRevision");
 
 			const result = await session.shake("thinking");
 
 			expect(result).toMatchObject({ thinkingBlocksDropped: 1, thinkingBlocksKept: 1 });
 			expect(replayed.content.map(block => block.type)).toEqual(["thinking", "text"]);
-			expect(rebuilt.content).toEqual([{ type: "text", text: "second answer" }]);
-			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(rebuilt, PRUNE));
-			expect(rewriteEntries).toHaveBeenCalledTimes(1);
+			const revised = revisedAssistant(rebuilt);
+			expect(revised.content).toEqual([{ type: "text", text: "second answer" }]);
+			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(revised, PRUNE));
+			expect(revisionCommit).toHaveBeenCalledTimes(1);
 			const summary = formatShakeSummary(result);
 			expect(summary).toContain("Dropped 1 thinking block");
 			expect(summary).toContain("kept");

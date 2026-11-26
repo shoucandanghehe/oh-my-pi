@@ -112,10 +112,10 @@ describe("SessionManager signature persistence", () => {
 		["strips Copilot", "openai-responses", "github-copilot", false],
 		["keeps openai-codex", "openai-codex-responses", "openai-codex", true],
 	] as const)(
-		"%s replay payload, dropping the duplicated reasoning signature",
+		"%s in the resumed context while preserving the raw payload once",
 		async (_l, api, provider, keeps) => {
 			const session = SessionManager.create(tempDir.path(), tempDir.path());
-			// >MAX_PERSIST_CHARS: regresses persistence truncating providerPayload reasoning items.
+			// Larger than the historical persistence truncation limit.
 			const encrypted = `ENCRYPTED_REASONING_${"E".repeat(600_000)}`;
 			const reasoning = { type: "reasoning", id: "rs_1", encrypted_content: encrypted };
 			const providerPayload: ProviderPayload = { type: "openaiResponsesHistory", provider, items: [reasoning] };
@@ -135,7 +135,9 @@ describe("SessionManager signature persistence", () => {
 			expect(persisted.split(encrypted).length - 1).toBe(1);
 
 			const reloaded = await reload(session);
-			const restored = message(reloaded, "assistant");
+			expect(message(reloaded, "assistant").providerPayload).toEqual(providerPayload);
+			const restored = reloaded.buildSessionContext().messages.find(message => message.role === "assistant");
+			if (restored?.role !== "assistant") throw new Error("Expected resumed assistant");
 			expect(restored.content[0]).toEqual({ ...thinking, thinkingSignature: undefined });
 			expect(restored.providerPayload).toEqual(keeps ? providerPayload : undefined);
 			// Rehydration never rewrites the file.
@@ -146,16 +148,15 @@ describe("SessionManager signature persistence", () => {
 		15_000,
 	);
 
-	it("truncates oversized content in INVALID server-tool blocks instead of preserving them", async () => {
-		// A block failing isAnthropicServerToolHistoryBlock must NOT take the atomic path.
+	it("preserves oversized unrecognized server-tool content in the journal", async () => {
 		const session = SessionManager.create(tempDir.path(), tempDir.path());
 		// Missing id: fails history-block validation.
 		session.appendMessage(
 			assistant([serverTool({ type: "server_tool_use", name: "web_search", input: { oversized } })]),
 		);
 		const raw = await fs.readFile(await flushed(session), "utf-8");
-		expect(raw).not.toContain(oversized);
-		expect(raw).toContain("[Session persistence truncated large content]");
+		expect(raw).toContain(oversized);
+		expect(raw).not.toContain("[Session persistence truncated large content]");
 		await session.close();
 	});
 

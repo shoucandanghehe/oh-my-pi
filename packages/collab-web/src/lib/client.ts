@@ -31,6 +31,48 @@ import { importRoomKey } from "./codec";
 import { COLLAB_PROTO, encodeBase64Url, parseCollabLink } from "./link";
 import { CollabSocket } from "./socket";
 
+/** Apply only revisions belonging to the active journal path; retain other branches as evidence. */
+function projectContextRevisions(entries: readonly SessionEntry[]): SessionEntry[] {
+	if (!entries.some(entry => entry.type === "context_revision")) return [...entries];
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const path: SessionEntry[] = [];
+	const seen = new Set<string>();
+	const last = entries.at(-1);
+	const activeLeafId = last?.activeLeafId;
+	let entry = last;
+	if (activeLeafId === null) entry = undefined;
+	else if (activeLeafId !== undefined) {
+		entry =
+			byId.get(activeLeafId) ??
+			entries.findLast(row => row.activeLeafId === undefined || row.activeLeafId === row.id);
+	}
+	while (entry && !seen.has(entry.id)) {
+		path.push(entry);
+		seen.add(entry.id);
+		entry = entry.parentId === null ? undefined : byId.get(entry.parentId);
+	}
+	const revised = new Map<string, SessionEntry>();
+	const ancestors = new Set<string>();
+	for (const current of path.reverse()) {
+		if (current.type === "context_revision" && Array.isArray(current.revisions)) {
+			for (const revision of current.revisions) {
+				if (!revision || !ancestors.has(revision.id)) continue;
+				const original = byId.get(revision.id);
+				if (original?.type !== revision.type) continue;
+				revised.set(revision.id, {
+					...revision,
+					id: original.id,
+					parentId: original.parentId,
+					timestamp: original.timestamp,
+					activeLeafId: original.activeLeafId,
+				});
+			}
+		}
+		ancestors.add(current.id);
+	}
+	return entries.map(current => revised.get(current.id) ?? current);
+}
+
 export type ConnectionPhase = "connecting" | "waiting" | "live" | "reconnecting" | "ended";
 
 export interface ActiveTool {
@@ -450,7 +492,7 @@ export class GuestClient {
 				}
 				this.#entries = pending.entries;
 				this.#entries.push(...pending.live);
-				this.#publishedEntries = [...this.#entries];
+				this.#publishedEntries = projectContextRevisions(this.#entries);
 				this.#pendingSnapshot = null;
 				this.#clearSnapshotProgressTimer();
 				this.#phase = "live";
@@ -468,7 +510,7 @@ export class GuestClient {
 					break;
 				}
 				this.#entries.push(frame.entry);
-				this.#publishedEntries = [...this.#entries];
+				this.#publishedEntries = projectContextRevisions(this.#entries);
 				break;
 			case "event":
 				this.#applyEvent(frame.event);

@@ -257,6 +257,7 @@ describe("SessionManager JSONL software-crash durability", () => {
 			const discardedId = manager.appendMessage(discarded);
 			const childId = appendChildren(manager);
 			const usageBefore = manager.getUsageStatistics();
+			const originalEntries = structuredClone(manager.getEntries());
 			await manager.discardEntryDurably(discardedId);
 			await manager.close();
 			const reloaded = await SessionManager.open(sessionFile, sessionDir);
@@ -266,23 +267,23 @@ describe("SessionManager JSONL software-crash durability", () => {
 				summary: "",
 				details: { kind: "discarded-entry-branch", discardedEntryId: discardedId },
 			};
-			return { reloaded, branch, priorId, discarded, discardedId, childId, usageBefore, marker };
+			return { reloaded, branch, priorId, discarded, discardedId, childId, usageBefore, marker, originalEntries };
 		}
 
-		it("reparents metadata children and keeps billed usage", async () => {
-			const r = await discardAfter(manager => manager.appendServiceTierChange(null));
-			expect(r.branch.some(entry => entry.id === r.discardedId || entry.type === "model_usage")).toBe(false);
-			expect(r.branch).toContainEqual(expect.objectContaining({ id: r.childId, parentId: r.priorId }));
-			expect(r.reloaded.getEntries()).toContainEqual(
-				expect.objectContaining({
-					type: "model_usage",
-					parentId: r.childId,
-					provider: r.discarded.provider,
-					model: r.discarded.model,
-					usage: r.discarded.usage,
-				}),
-			);
-			expect(r.branch.at(-1)).toMatchObject({ ...r.marker, parentId: r.childId });
+		it("preserves failed evidence and copies service-tier metadata onto the active retry branch", async () => {
+			const serviceTier = { openai: "priority" } as const;
+			const r = await discardAfter(manager => manager.appendServiceTierChange(serviceTier));
+			expect(r.branch.some(entry => entry.id === r.discardedId || entry.id === r.childId)).toBe(false);
+			expect(r.branch).toContainEqual(expect.objectContaining({ ...r.marker, parentId: r.priorId }));
+			expect(r.branch.at(-1)).toMatchObject({ type: "service_tier_change", serviceTier });
+			expect(r.reloaded.getEntries().slice(0, r.originalEntries.length)).toEqual(r.originalEntries);
+			expect(r.reloaded.getEntry(r.childId)).toMatchObject({ parentId: r.discardedId });
+			expect(r.reloaded.getEntry(r.discardedId)).toMatchObject({
+				type: "message",
+				parentId: r.priorId,
+				message: r.discarded,
+			});
+			expect(r.reloaded.buildSessionContext().serviceTier).toEqual(serviceTier);
 			expect(r.reloaded.getUsageStatistics()).toEqual(r.usageBefore);
 			await r.reloaded.close();
 		});
