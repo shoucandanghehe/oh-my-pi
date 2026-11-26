@@ -7,7 +7,7 @@ import type {
 	Api,
 	AssistantMessage,
 	Context,
-	ImageContent,
+	MediaContent,
 	Message,
 	Model,
 	StreamFunction,
@@ -33,9 +33,9 @@ import {
 	StreamMarkupHealing,
 	type StreamMarkupHealingEvent,
 } from "../utils/stream-markup-healing";
+import { failStream } from "./assistant-stream";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
-import { failStream } from "./assistant-stream";
 
 export interface OllamaChatOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -178,7 +178,7 @@ function selectToolsForToolChoice(tools: Tool[] | undefined, toolChoice: ToolCho
 }
 
 function toPlainContent(
-	content: string | ReadonlyArray<TextContent | ImageContent>,
+	content: string | ReadonlyArray<TextContent | MediaContent>,
 	supportsImages: boolean,
 ): {
 	content: string;
@@ -186,6 +186,12 @@ function toPlainContent(
 } {
 	if (typeof content === "string") {
 		return { content };
+	}
+	const unsupportedMedia = content.find(block => block.type === "audio" || block.type === "video");
+	if (unsupportedMedia) {
+		throw new AIError.ValidationError(
+			`Ollama Chat cannot encode ${unsupportedMedia.type}; routed media preflight must reject it`,
+		);
 	}
 	const { textBlocks, imageBlocks, omittedImages } = partitionVisionContent(content, supportsImages);
 	const text = textBlocks.map(block => block.text).join("\n");

@@ -38,6 +38,7 @@ import {
 	SAMPLING_PARAMETER_NAMES,
 	type Api,
 	type FetchImpl,
+	type InputModality,
 	type Model,
 	type ModelKind,
 	type ModelSpec,
@@ -124,8 +125,15 @@ function toModelName(value: unknown, fallback: string): string {
 	return typeof value === "string" && value.trim() ? value.trim() : fallback;
 }
 
-function toInputCapabilities(value: unknown): ("text" | "image")[] {
-	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
+function toInputCapabilities(value: unknown): InputModality[] {
+	if (!Array.isArray(value)) {
+		return ["text"];
+	}
+	const modalities: InputModality[] = ["text"];
+	if (value.includes("image")) modalities.push("image");
+	if (value.includes("audio")) modalities.push("audio");
+	if (value.includes("video")) modalities.push("video");
+	return modalities;
 }
 
 /**
@@ -547,7 +555,7 @@ interface OllamaResolvedMetadata {
 	maxTokens: number;
 	capabilities?: string[];
 	reasoning?: boolean;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 }
 
 /** Native `/api/show` context and capability metadata; `undefined` when the endpoint is unavailable. */
@@ -1118,7 +1126,7 @@ export function novitaModelManagerOptions(config?: ProviderConfig): ModelManager
 				...model,
 				reasoning: Array.isArray(entry.features) ? entry.features.includes("reasoning") : model.reasoning,
 				supportsTools: Array.isArray(entry.features) && entry.features.includes("function-calling"),
-				input: toInputCapabilities(entry.input_modalities),
+				input: toInputCapabilities(entry.input_modalities).filter(modality => modality !== "video"),
 				cost: {
 					input: toNovitaCostPerMillion(entry.input_token_price_per_m),
 					output: toNovitaCostPerMillion(entry.output_token_price_per_m),
@@ -1282,7 +1290,7 @@ function mapCoralbricksModel(
 			compat = { ...compat, reasoningDisableMode: "none-effort" };
 		}
 	}
-	const input: ("text" | "image")[] =
+	const input: InputModality[] =
 		entry.supports_image_input === true
 			? ["text", "image"]
 			: entry.supports_image_input === false
@@ -2374,7 +2382,7 @@ export function fetchOpenRouterChatModels(
 				: [];
 			const thinking = mapOpenRouterThinking(entry, baseModel);
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
-			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
+			const input: InputModality[] = Array.isArray(architecture?.input_modalities)
 				? toInputCapabilities(architecture.input_modalities)
 				: String(architecture?.modality ?? "").includes("image")
 					? ["text", "image"]
@@ -2596,7 +2604,9 @@ export function zenmuxModelManagerOptions(config?: ProviderConfig): ModelManager
 				api: isAnthropicModel ? "anthropic-messages" : "openai-completions",
 				baseUrl: isAnthropicModel ? anthropicBaseUrl : openAiBaseUrl,
 				reasoning: typeof capabilities?.reasoning === "boolean" ? capabilities.reasoning : defaults.reasoning,
-				input: toInputCapabilities(entry.input_modalities),
+				input: toInputCapabilities(entry.input_modalities).filter(
+					modality => isAnthropicModel || modality !== "video",
+				),
 				cost: {
 					input: getZenMuxPricingValue(pricings, "prompt"),
 					output: getZenMuxPricingValue(pricings, "completion"),
@@ -2807,7 +2817,7 @@ export function kimiCodeModelManagerOptions(
 
 /** Native LM Studio metadata keyed by model id from `/api/v0/models` and `/api/v1/models`. */
 export interface LmStudioNativeModelMetadata {
-	input: ("text" | "image")[];
+	input: InputModality[];
 	contextWindow?: number;
 	/** A decision model: answers on `/v1/decisions` and rejects chat completions. */
 	decision?: true;
@@ -2819,7 +2829,7 @@ function getLmStudioModelType(entry: Record<string, unknown>): string {
 	return typeof entry.type === "string" ? entry.type.toLowerCase() : "";
 }
 
-function getLmStudioNativeInput(entry: Record<string, unknown>): ("text" | "image")[] {
+function getLmStudioNativeInput(entry: Record<string, unknown>): InputModality[] {
 	const modelType = getLmStudioModelType(entry);
 	// A decision model that reads images reports it via `has_vision_adapter`, not its type.
 	if (modelType === "decision") {
@@ -4982,6 +4992,7 @@ export function mapModelsDevToModels(
 				baseUrl: resolved.baseUrl,
 				reasoning: kind === undefined ? m.reasoning : false,
 				input: toInputCapabilities(m.modalities?.input),
+				vendorInput: toInputCapabilities(m.modalities?.input),
 				cost: {
 					input: toNumber(m.cost?.input) ?? 0,
 					output: toNumber(m.cost?.output) ?? 0,

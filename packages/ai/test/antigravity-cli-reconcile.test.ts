@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import {
+	inputBlocks,
+	ledgerEntries,
+	planTurn,
+	replayPrompt,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { Message, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
@@ -37,4 +42,16 @@ describe("antigravity-cli planTurn", () => {
 		foreign[2] = toolResultMessage("agy_2", "[Uneventful result elided]", { prunedAt: 1 });
 		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
 	});
+});
+
+it("rejects unsupported media instead of sending it to ACP as an image", () => {
+	const audio = { type: "audio" as const, data: "YXVkaW8=", mimeType: "audio/wav" };
+	const video = { type: "video" as const, data: "dmlkZW8=", mimeType: "video/mp4" };
+	expect(() => inputBlocks({ role: "user", content: [audio], timestamp: 0 })).toThrow("does not support audio input");
+	expect(() =>
+		replayPrompt([
+			{ role: "toolResult", toolCallId: "a", toolName: "read", isError: false, content: [video], timestamp: 0 },
+			{ role: "user", content: "continue", timestamp: 0 },
+		]),
+	).toThrow("does not support video input");
 });

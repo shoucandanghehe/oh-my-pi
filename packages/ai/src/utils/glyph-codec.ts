@@ -3,7 +3,7 @@ import type {
 	AssistantMessageEvent,
 	Context,
 	CursorExecHandlers,
-	ImageContent,
+	MediaContent,
 	Message,
 	TextContent,
 	ToolCall,
@@ -227,9 +227,9 @@ function transformTextBlock(block: TextContent, transform: GlyphTextTransform): 
 }
 
 function transformTextBlocks(
-	content: Array<TextContent | ImageContent>,
+	content: Array<TextContent | MediaContent>,
 	transform: GlyphTextTransform,
-): Array<TextContent | ImageContent> {
+): Array<TextContent | MediaContent> {
 	return mapChangedBlocks(content, block => (block.type === "text" ? transformTextBlock(block, transform) : block));
 }
 

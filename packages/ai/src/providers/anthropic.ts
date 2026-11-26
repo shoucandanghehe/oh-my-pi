@@ -48,7 +48,7 @@ import type {
 	Context,
 	DeveloperMessage,
 	FetchImpl,
-	ImageContent,
+	MediaContent,
 	Message,
 	Model,
 	ProviderInputTransformation,
@@ -555,7 +555,7 @@ type AnthropicToolResultContent = string | AnthropicTextOrImageBlock[];
  * the attaching turn (`rejectUnsupportedMedia`); older turns keep their stub.
  */
 function convertContentBlocks(
-	content: (TextContent | ImageContent)[],
+	content: (TextContent | MediaContent)[],
 	options: { supportsImages: boolean; rejectUnsupportedMedia?: boolean },
 ): AnthropicToolResultContent {
 	const { supportsImages, rejectUnsupportedMedia = false } = options;
@@ -569,6 +569,12 @@ function convertContentBlocks(
 			sawText = true;
 			blocks.push({ type: "text", text });
 			continue;
+		}
+
+		if (block.type === "audio" || block.type === "video") {
+			throw new AIError.ValidationError(
+				`Anthropic Messages cannot encode ${block.type}; routed media preflight must reject it`,
+			);
 		}
 		if (!supportsImages) {
 			blocks.push({ type: "text", text: NON_VISION_IMAGE_PLACEHOLDER });

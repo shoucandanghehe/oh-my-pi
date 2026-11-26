@@ -37,6 +37,7 @@ import { getEnvApiKey } from "./env-api-key";
 import * as AIError from "./error";
 import { ProviderHttpError } from "./error";
 import { assertProviderEnabled } from "./registry/oauth";
+import { validateContextMedia } from "./media-input";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import { reachesOfficialEndpoint } from "./providers/anthropic-state";
@@ -430,16 +431,33 @@ function streamUnguarded<TApi extends Api>(
 			streamUnguarded(resolvedModel, context, options),
 		);
 	}
-	if (!model.requiresGlyphTokenization) {
-		return withProviderInFlightLimit(model, options, limited => streamDispatch(model, context, options, limited));
+	const directOptions = options as
+		| {
+				effort?: Effort;
+				reasoning?: Effort;
+				requestModelId?: string;
+				chatModelUid?: string;
+				wireModelId?: string;
+		  }
+		| undefined;
+	const routedModel = validateContextMedia(
+		model,
+		context,
+		directOptions?.effort ?? directOptions?.reasoning,
+		directOptions?.requestModelId ?? directOptions?.chatModelUid ?? directOptions?.wireModelId,
+	);
+	if (!routedModel.requiresGlyphTokenization) {
+		return withProviderInFlightLimit(routedModel, options, limited =>
+			streamDispatch(routedModel, context, options, limited),
+		);
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options?.execHandlers;
 	const wireOptions: OptionsForApi<TApi> | undefined =
 		execHandlers === undefined ? options : { ...options, execHandlers: codec.wrapCursorExecHandlers(execHandlers) };
 	return codec.wrap(
-		withProviderInFlightLimit(model, wireOptions, limited =>
-			streamDispatch(model, codec.context, wireOptions, limited),
+		withProviderInFlightLimit(routedModel, wireOptions, limited =>
+			streamDispatch(routedModel, codec.context, wireOptions, limited),
 		),
 	);
 }
@@ -781,8 +799,25 @@ function streamSimpleAttempt<TApi extends Api>(
 	// Requests without an effort keep unknown thinking controls off the wire.
 	const effortRequested = options.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff;
 	if (!effortRequested) model = withoutUnverifiedThinking(model);
-	if (!model.requiresGlyphTokenization) {
-		return streamSimpleRequest(model, context, options);
+	const directOptions = options as
+		| {
+				effort?: Effort;
+				reasoning?: Effort;
+				requestModelId?: string;
+				chatModelUid?: string;
+				wireModelId?: string;
+		  }
+		| undefined;
+	const routedModel = validateContextMedia(
+		model,
+		context,
+		options.disableReasoning || options.forceReasoningOff
+			? undefined
+			: (directOptions?.effort ?? directOptions?.reasoning),
+		directOptions?.requestModelId ?? directOptions?.chatModelUid ?? directOptions?.wireModelId,
+	);
+	if (!routedModel.requiresGlyphTokenization) {
+		return streamSimpleRequest(routedModel, context, options);
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options.cursorExecHandlers ?? options.execHandlers;
@@ -795,7 +830,7 @@ function streamSimpleAttempt<TApi extends Api>(
 					execHandlers: wrappedExecHandlers,
 					cursorExecHandlers: wrappedExecHandlers,
 				};
-	return codec.wrap(streamSimpleRequest(model, codec.context, wireOptions));
+	return codec.wrap(streamSimpleRequest(routedModel, codec.context, wireOptions));
 }
 
 /**

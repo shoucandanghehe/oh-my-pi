@@ -7,6 +7,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type Context,
 	type ImageContent,
+	type MediaContent,
 	type Message,
 	type Model,
 	messageImageBlocks,
@@ -175,11 +176,11 @@ async function resizeAnthropicImageBlock(block: ImageContent, caps: AnthropicIma
 }
 
 async function resizeAnthropicImageContent(
-	content: (TextContent | ImageContent)[],
+	content: (TextContent | MediaContent)[],
 	state: { resized: number },
 	limit: ResizeLimiter,
 	caps: AnthropicImageCaps,
-): Promise<(TextContent | ImageContent)[]> {
+): Promise<(TextContent | MediaContent)[]> {
 	let changed = false;
 	const cache = anthropicImageResizeCache(caps);
 	const next = await Promise.all(

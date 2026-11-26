@@ -236,7 +236,13 @@ describe("generated model policies", () => {
 					[
 						`pins ${provider} glm-5.3-flash`,
 						spec("glm-5.3-flash", api, provider, { maxTokens: 8192 }),
-						{ contextWindow: 1_000_000, maxTokens: 131_072, input: ["text", "image"], ...glm53Ladder },
+						{
+							contextWindow: 1_000_000,
+							maxTokens: 131_072,
+							vendorInput: ["text", "image", "video"],
+							input: api === "openai-completions" ? ["text", "image", "video"] : ["text", "image"],
+							...glm53Ladder,
+						},
 					],
 				] as [string, ModelSpec<Api>, Record<string, unknown>][],
 		),
@@ -499,6 +505,12 @@ describe("generated model policies", () => {
 			expect(api.cost.longContext?.cacheWrite).toBe(shortInput * 2.5);
 			expect(pricedUsage(buildGenerated(codex(id)), 72_001, 200_000).input).toBeCloseTo((shortInput * 72_001) / 1e6);
 		}
+	});
+
+	it("restores Gemini 3.8 Flash native audio and video input", () => {
+		const model = buildGenerated(spec("gemini-3.8-flash", "google-generative-ai", "google"));
+		expect(model.vendorInput).toEqual(["text", "image", "audio", "video"]);
+		expect(model.input).toEqual(["text", "image", "audio", "video"]);
 	});
 
 	it("prices MiniMax-M3's whole request at the doubled standard rate above 512K on its own hosts", () => {

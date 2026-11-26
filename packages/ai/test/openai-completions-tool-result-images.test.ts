@@ -69,6 +69,14 @@ describe("openai-completions convertMessages", () => {
 		expect(imageParts(messages.at(-1)?.content)).toEqual([dataUri, dataUri]);
 	});
 
+	it("honors toolResultInput restrictions without stripping supported user images", () => {
+		const model = { ...vision, toolResultInput: ["text"] } satisfies Model<"openai-completions">;
+		const messages = convert(model, userWithImage("Take a screenshot"), callTurn({}), imageResult());
+		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "tool"]);
+		expect(imageParts(messages[0]?.content)).toEqual([dataUri]);
+		expect(messages[2]?.content).toContain(NON_VISION_IMAGE_PLACEHOLDER);
+	});
+
 	it("serializes assistant tool-call turns with string content for strict OpenAI-compatible backends", () => {
 		const messages = convert(gpt4oMini, callTurn({}), toolResult("tool-1", "", { toolName: "read" }));
 		expect(messages[0]).toMatchObject({ role: "assistant", content: "", tool_calls: [{ id: "tool-1" }] });

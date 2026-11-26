@@ -54,6 +54,7 @@ import type {
 	CursorTodoSyncHandler,
 	CursorToolResultHandler,
 	ImageContent,
+	MediaContent,
 	Message,
 	Model,
 	ProviderSessionState,
@@ -2986,7 +2987,15 @@ async function applyToolResultHandler(
 }
 
 function toolResultToText(toolResult: ToolResultMessage): string {
-	return toolResult.content.map(item => (item.type === "text" ? item.text : `[${item.mimeType} image]`)).join("\n");
+	return toolResult.content
+		.map(item => {
+			if (item.type === "text") return item.text;
+			if (item.type === "image") return `[${item.mimeType} image]`;
+			throw new AIError.ValidationError(
+				`Cursor tool results cannot encode ${item.type}; routed media preflight must reject it`,
+			);
+		})
+		.join("\n");
 }
 
 /** The catalog as the paired transcript result records it. */
@@ -3815,8 +3824,13 @@ function buildTodoToolResult(toolCallId: string, snapshot: CursorTodoSnapshot | 
 
 function buildMcpSuccess(content: ToolResultMessage["content"]) {
 	return create(proto.McpSuccessSchema, {
-		content: content.map(item =>
-			create(proto.McpToolResultContentItemSchema, {
+		content: content.map(item => {
+			if (item.type !== "text" && item.type !== "image") {
+				throw new AIError.ValidationError(
+					`Cursor MCP results cannot encode ${item.type}; routed media preflight must reject it`,
+				);
+			}
+			return create(proto.McpToolResultContentItemSchema, {
 				content:
 					item.type === "image"
 						? {
@@ -3827,8 +3841,8 @@ function buildMcpSuccess(content: ToolResultMessage["content"]) {
 								}),
 							}
 						: { case: "text", value: create(proto.McpTextContentSchema, { text: item.text }) },
-			}),
-		),
+			});
+		}),
 		isError: false,
 	});
 }
@@ -4300,7 +4314,7 @@ interface CursorTurnBinding {
 
 /** Chains `Bun.hash` over message parts from `seed`, without copying them. */
 function hashCursorParts(
-	parts: string | readonly (TextContent | ImageContent)[],
+	parts: string | readonly (TextContent | MediaContent)[],
 	seed: number | bigint,
 ): number | bigint {
 	if (typeof parts === "string") return Bun.hash(parts, seed);
@@ -4522,14 +4536,19 @@ export function buildMcpToolDefinitions(
 	});
 }
 
-type CursorUserContent = string | (TextContent | ImageContent)[];
+type CursorUserContent = string | (TextContent | MediaContent)[];
 
 /** A user message's text: a string trimmed, text parts joined by newlines. */
 function userContentText(content: CursorUserContent): string {
 	if (typeof content === "string") return content.trim();
 	return content
-		.filter((c): c is TextContent => c.type === "text")
-		.map(c => c.text)
+		.flatMap(item => {
+			if (item.type === "text") return item.text ? [item.text] : [];
+			if (item.type === "image") return [];
+			throw new AIError.ValidationError(
+				`Cursor transport cannot encode ${item.type}; routed media preflight must reject it`,
+			);
+		})
 		.join("\n");
 }
 
@@ -4545,10 +4564,16 @@ function buildCursorRootPromptContent(content: CursorUserContent): CursorRootPro
 		if (item.type === "text") {
 			const text = item.text.trim();
 			if (text) parts.push({ type: "text", text });
-		} else if (isUnresolvedBlobRef(item.data) && !item.url) {
-			parts.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
+		} else if (item.type === "image") {
+			if (isUnresolvedBlobRef(item.data) && !item.url) {
+				parts.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
+			} else {
+				parts.push({ type: "image", image: `data:${item.mimeType};base64,${item.data}`, mediaType: item.mimeType });
+			}
 		} else {
-			parts.push({ type: "image", image: `data:${item.mimeType};base64,${item.data}`, mediaType: item.mimeType });
+			throw new AIError.ValidationError(
+				`Cursor root prompts cannot encode ${item.type}; routed media preflight must reject it`,
+			);
 		}
 	}
 	return parts;
