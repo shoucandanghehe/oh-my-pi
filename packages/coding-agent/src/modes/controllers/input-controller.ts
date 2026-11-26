@@ -70,7 +70,7 @@ import {
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
 } from "../../utils/clipboard";
-import { sessionCommandQueue } from "../../session/session-command-queue";
+import { queueEntriesForDraft, sessionCommandQueue } from "../../session/session-command-queue";
 import { EnhancedPasteController } from "../../utils/enhanced-paste";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { htmlToPaste } from "../../utils/html-paste";
@@ -2766,32 +2766,19 @@ export class InputController {
 
 	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
-		// On Esc (abort) the abort below records queued extension/agent messages in the
-		// transcript without a turn, so the post-abort drain can't auto-resume on them;
-		// plain Alt+Up dequeue leaves them queued for the continuing stream.
-		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt: options?.abort });
-		// Messages typed while compacting live in `compactionQueuedMessages`, not the
-		// agent queue `clearQueue()` drains — but the pending bar shows the same
-		// "Alt+Up to edit" hint for them (ui-helpers `updatePendingMessagesDisplay`).
-		// Drain them here too so the restore recovers every message the hint
-		// advertises; otherwise a skill/text queued during compaction is stranded.
-		const compactionQueued = this.ctx.compactionQueuedMessages;
+		const queued = this.ctx.session.clearQueue({ forInterrupt: options?.abort });
+		const held = {
+			request: this.ctx.yieldCompaction,
+			messages: this.ctx.compactionQueuedMessages,
+			origin: this.ctx.compactionQueueOrigin,
+		};
 		this.ctx.compactionQueuedMessages = [];
-		const yieldCompaction = this.ctx.yieldCompaction;
-		const deferred = yieldCompaction || this.ctx.compactionQueueOrigin;
 		this.ctx.yieldCompaction = undefined;
 		this.ctx.compactionQueueOrigin = undefined;
-		const allQueued = deferred
-			? [...steering, ...followUp, ...(yieldCompaction ? [yieldCompaction] : []), ...compactionQueued]
-			: [
-					...steering,
-					...compactionQueued.filter(e => e.mode === "steer"),
-					...followUp,
-					...compactionQueued.filter(e => e.mode === "followUp"),
-				];
-		const restored = this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
+		const entries = queueEntriesForDraft(queued, held);
+		const restored = this.#restoreEntriesToEditor(entries, { currentText: options?.currentText });
 		if (options?.abort) {
-			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: allQueued.length > 0 });
+			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: entries.length > 0 });
 		}
 		return restored;
 	}

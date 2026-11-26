@@ -2,6 +2,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { type ConversationPosition, continuesConversation } from "../modes/utils/conversation-position";
 import type { AgentViewSession } from "./agent-session-handle";
+import type { RestoredQueuedInput, RestoredQueuedMessage } from "./agent-session-types";
 import type { CompactMode } from "./compact-modes";
 
 export interface CompactionQueuedMessage {
@@ -20,6 +21,21 @@ export interface YieldCompaction extends ConversationPosition {
 	imageLinks?: (string | undefined)[];
 	instructions?: string;
 	mode?: CompactMode;
+}
+
+export function queueEntriesForDraft(
+	{ steering, followUp }: RestoredQueuedInput,
+	{ request, messages, origin }: Pick<SessionCommandQueue, "request" | "messages" | "origin">,
+): (RestoredQueuedMessage & { imageLinks?: (string | undefined)[] })[] {
+	if (request || origin) {
+		return [...steering, ...followUp, ...(request ? [request] : []), ...messages];
+	}
+	return [
+		...steering,
+		...messages.filter(message => message.mode === "steer"),
+		...followUp,
+		...messages.filter(message => message.mode === "followUp"),
+	];
 }
 
 interface CommandQueueHost {
@@ -64,12 +80,12 @@ export class SessionCommandQueue {
 		void admission.then(remove, remove);
 	}
 
-	takeForRestore(): { request: YieldCompaction | undefined; messages: CompactionQueuedMessage[] } {
-		const { request, messages } = this;
+	takeForRestore(): Pick<SessionCommandQueue, "request" | "messages" | "origin"> {
+		const { request, messages, origin } = this;
 		this.request = undefined;
 		this.messages = [];
 		this.origin = undefined;
-		return { request, messages };
+		return { request, messages, origin };
 	}
 
 	/** An active request or another consumer's drain owns delivery. Reentrant flushes do not join it. */
