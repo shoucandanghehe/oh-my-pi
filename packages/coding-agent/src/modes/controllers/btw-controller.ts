@@ -1,9 +1,13 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { serializeConversation } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { jsx, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "../../utils/text-width";
 import type { RichTextPart, TspMenuEntry } from "@oh-my-pi/pi-wire";
-import { logger, Snowflake, toError, withTimeout } from "@oh-my-pi/pi-utils";
+import { logger, prompt, Snowflake, toError, withTimeout } from "@oh-my-pi/pi-utils";
+import btwConversationPrompt from "../../prompts/system/btw-conversation.md" with { type: "text" };
+import btwHandoffPrompt from "../../prompts/system/btw-handoff.md" with { type: "text" };
+import type { AgentSession } from "../../session/agent-session";
 import {
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
@@ -19,14 +23,23 @@ import {
 import {
 	beginBtwTurn,
 	btwPromptMessage,
+	type BtwTurnCheckpoint,
 	type BtwTurnStart,
 	patchLatestBtwTurn,
 	renderBtwSteerPrompt,
-	runBtwTurn,
+	runTextOnlyBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { BtwAside, type BtwAsideDelivery, type BtwAsideHandBack, showInAsideCard } from "../../ui/transcript/btw-aside";
+import { BtwManager, type BtwThread } from "../../session/btw-manager";
+import { BtwSessionStore } from "../../session/btw-session-store";
+import type { BtwPromotionLifecycle, BtwPromotionRequest } from "../../session/btw-thread";
+import { projectBtwMessages } from "../../session/ephemeral-conversation";
+import { parseCompactArgs } from "../../session/compaction";
+import { type CompactionQueuedMessage, sessionCommandQueue } from "../../session/session-command-queue";
+import { lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { copyToClipboard } from "../../utils/clipboard";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
@@ -34,6 +47,11 @@ import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-mode
 import { btwQuestionText } from "../../ui/overlays/panels/btw-question";
 import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
 import { BtwNote } from "../../ui/overlays/panels/btw-note";
+import {
+	BtwConversationPane,
+	type BtwPaneDraft,
+	type BtwQueueEdit,
+} from "../../ui/overlays/panels/btw-conversation-pane";
 import type { OverlayHandle, TranscriptBlock } from "../../ui/shell";
 import { actionKey } from "../../ui/keys/hints";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
@@ -42,10 +60,45 @@ import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/bt
 import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
-import type { DroppedPrompt } from "../../session/agent-session-types";
+import type { DroppedPrompt, PausedExitParticipant } from "../../session/agent-session-types";
 import { cfgBtwInject } from "../settings";
+import type { NativeWorkspaceSurface } from "../native-workspace/workspace";
+import { conversationPosition } from "../utils/conversation-position";
+import { shiftImageMarkers } from "../view-model/prompt/composer-attachments";
+import { parseQueueShorthand, splitQueuedMessages } from "../view-model/prompt/queue-input";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
+
+export interface BtwWorkspaceAdapter {
+	available?(): boolean;
+	open(create: (close: () => void, rows: () => number) => NativeWorkspaceSurface): Promise<boolean>;
+	close(): void;
+}
+
+type BtwHost = InteractiveModeContext & {
+	handleBtwPromotion?(request: BtwPromotionRequest, lifecycle: BtwPromotionLifecycle): Promise<boolean>;
+};
+
+interface DurableWorkspace {
+	readonly owner: AgentSession;
+	readonly sessionId: string;
+	readonly artifactsDir: string | null;
+	readonly manager: BtwManager;
+}
+
+interface BtwSubmissionState {
+	tail: Promise<void>;
+	generation: number;
+}
+
+interface QuickAnswer {
+	readonly workspace: DurableWorkspace;
+	readonly key: string;
+	readonly panel: BtwPanelState;
+}
+
+const memoryStores = new WeakMap<object, { sessionId: string; store: BtwSessionStore }>();
+const threadSubmissions = new WeakMap<BtwThread, BtwSubmissionState>();
 
 interface BtwRequest extends BtwTurnStart {
 	/** The inline panel's state (also drives copy/branch eligibility). */
@@ -188,7 +241,6 @@ export class BtwController {
 	readonly #noteHost: BtwNoteHost = {
 		menu: (record, folded) => this.#noteMenu(record, folded),
 		injectState: (record, turnIndex) => this.#noteInjectState(record, turnIndex),
-		canSteer: record => this.#canSteer(record),
 		run: (record, action) => this.#runNoteAction(record, action),
 	};
 	readonly #writes = new Set<Promise<boolean>>();
@@ -216,7 +268,50 @@ export class BtwController {
 	/** Placed cards' blocks: a card placed at the same spot later goes after them, keeping send order. */
 	readonly #asideBlocks = new WeakSet<TranscriptBlock>();
 
-	constructor(private readonly ctx: InteractiveModeContext) {}
+	#durable: DurableWorkspace | undefined;
+	#openingDurable: Promise<DurableWorkspace> | undefined;
+	#pane: BtwConversationPane | undefined;
+	#quick: QuickAnswer | undefined;
+	readonly #durableRevision = signal(0);
+	readonly #pausedExit: PausedExitParticipant = {
+		label: "BTW",
+		prepareForPausedExit: () => {
+			this.#pane?.saveDraft();
+			this.#durable?.manager.prepareForPausedExit();
+		},
+		continuePaused: async () => (await this.#durableWorkspace()).manager.continuePaused(),
+	};
+	constructor(
+		private readonly ctx: BtwHost,
+		private readonly workspace?: BtwWorkspaceAdapter,
+	) {
+		this.#notes = new BtwTranscriptNotes(ctx, {
+			menu: (record, folded) => this.#noteMenu(record, folded),
+			injectState: (record, turnIndex) => this.#noteInjectState(record, turnIndex),
+			canSteer: record => this.#canSteer(record),
+			run: (record, action) => this.#runNoteAction(record, action),
+		});
+		this.#threadNotes = new BtwTranscriptNotes(
+			ctx,
+			{
+				toolActivity: record => {
+					const thread = this.#durable?.manager.thread(record.id);
+					if (!thread?.request || cfgDisplayToolActivity.get(this.ctx.settings) === "hidden") return;
+					return this.#toolActivity(thread, true);
+				},
+				menu: (record, folded) => this.#threadNoteMenu(record, folded),
+				injectState: () => undefined,
+				// Independent threads deliver context through their own handoff flow.
+				canSteer: () => false,
+				run: (record, action) => void this.#runThreadNoteAction(record, action),
+			},
+			false,
+		);
+	}
+
+	getPausedExitParticipants(): readonly PausedExitParticipant[] {
+		return this.workspace ? [this.#pausedExit] : [];
+	}
 
 	readonly #showImages = () => this.ctx.assistantImagesVisible;
 
@@ -257,7 +352,7 @@ export class BtwController {
 
 	/** Whether /btw owns Escape: the inline panel, or a note the composer talks to. */
 	hasActiveRequest(): boolean {
-		return this.#visible || this.#focus() !== undefined;
+		return this.#quick !== undefined || this.#visible || this.#focus() !== undefined;
 	}
 
 	/** Whether the composer talks to a note: its drafts go to {@link submitFollowUp}. */
@@ -272,6 +367,7 @@ export class BtwController {
 	}
 
 	canBranch(): boolean {
+		if (this.#quick) return isCopyable(this.#quick.panel) && this.#canPromote(this.#quick.workspace, this.#quick.key);
 		return this.#branchUnavailableReason() === undefined;
 	}
 
@@ -282,6 +378,7 @@ export class BtwController {
 
 	/** Whether plain `b` is currently reserved for a completed or pending branch action. */
 	handlesBranchKey(): boolean {
+		if (this.#quick) return this.canBranch();
 		if (this.#branchInFlight) return true;
 		const request = this.#activeRequest;
 		if (!this.#answerShown() || !request || !isCopyable(request.panel)) return false;
@@ -313,20 +410,26 @@ export class BtwController {
 	}
 
 	canCopy(): boolean {
+		if (this.#quick) return !this.#copyInFlight && isCopyable(this.#quick.panel);
 		const request = this.#activeRequest;
 		return this.#visible && !this.#copyInFlight && request?.completed !== undefined && isCopyable(request.panel);
 	}
 
-	async #copyAnswer(answer: string, historyRecordId?: string, what = "answer"): Promise<boolean> {
+	async #copyAnswer(
+		answer: string,
+		source?: { historyRecordId?: string; quick?: QuickAnswer; what?: "answer" | "conversation" },
+	): Promise<boolean> {
 		if (this.#copyInFlight || !answer.trim()) return false;
 		this.#copyInFlight = true;
 		// Clipboard writes settle asynchronously; the user may close this panel or
 		// start another /btw before they do. Confirm only the still-active surface.
-		const inlineRequest = historyRecordId === undefined ? this.#activeRequest : undefined;
+		const { historyRecordId, quick, what = "answer" } = source ?? {};
+		const inlineRequest = source ? undefined : this.#activeRequest;
 		try {
 			await copyToClipboard(replaceTabs(answer).trim());
 			this.ctx.showStatus(`Copied /btw ${what} to clipboard`, feedback.receipt);
 			if (historyRecordId !== undefined) this.#historyPanel?.markCopied(historyRecordId, answer);
+			else if (quick && this.#quick === quick) quick.panel.markCopied();
 			else if (inlineRequest && this.#visible && this.#activeRequest === inlineRequest)
 				inlineRequest.panel.markCopied();
 		} catch (error) {
@@ -338,12 +441,16 @@ export class BtwController {
 	}
 
 	async handleCopy(): Promise<boolean> {
+		const quick = this.#quick;
+		if (quick?.panel) return this.canCopy() && this.#copyAnswer(visibleAnswer(quick.panel), { quick });
 		const completed = this.#activeRequest?.completed;
 		if (!completed || !this.canCopy()) return false;
 		return this.#copyAnswer(completed.copyText);
 	}
 
 	async handleBranch(): Promise<boolean> {
+		const quick = this.#quick;
+		if (quick) return this.#promote(quick.workspace, quick.key);
 		const unavailableReason = this.#branchUnavailableReason();
 		if (unavailableReason) return this.#hint(`/btw branch unavailable: ${unavailableReason}`);
 		const request = this.#activeRequest;
@@ -368,6 +475,10 @@ export class BtwController {
 	handleEscape(): boolean {
 		if (this.#branchInFlight) {
 			this.#hint("/btw branch is in progress");
+			return true;
+		}
+		if (this.#quick) {
+			this.#dismissQuick(true);
 			return true;
 		}
 		if (this.#focus.peek() !== undefined) {
@@ -784,19 +895,15 @@ export class BtwController {
 		const conversation = this.#conversation(record);
 		if (!conversation) return;
 		const key = getBtwTurnKey(record);
-		const refresh = (): void => {
-			const note = this.#notes.get(record.id);
-			if (note) note.revision.set(note.revision.peek() + 1);
-		};
 		this.#steers.set(key, "sending");
-		refresh();
+		this.#notes.refresh(record.id);
 		await this.#sendToMain(
 			renderBtwSteerPrompt(conversation),
 			`steer:${key}`,
 			(sent, reason) => {
 				if (sent) this.#steers.set(key, "sent");
 				else this.#steers.delete(key);
-				refresh();
+				this.#notes.refresh(record.id);
 				if (sent) this.ctx.showStatus("Steered the main chat with the /btw conversation", feedback.receipt);
 				else if (reason) this.#error(`Cannot steer with /btw: ${reason}`);
 				else this.#hint("/btw conversation not sent");
@@ -915,6 +1022,15 @@ export class BtwController {
 	}
 
 	handleCancel(): boolean {
+		const quick = this.#quick;
+		if (quick?.workspace.manager.thread(quick.key)?.phase === "running") {
+			void quick.workspace.manager.abort(quick.key).catch(error => this.ctx.showError(sanitizeErrorLine(error)));
+			return true;
+		}
+		return this.#cancelLegacyRequest();
+	}
+
+	#cancelLegacyRequest(): boolean {
 		const request = this.#activeRequest;
 		if (!request || !isRunning(request.record)) return false;
 		this.#updateRequest(request, { status: "cancelled", updatedAt: Date.now() });
@@ -926,10 +1042,26 @@ export class BtwController {
 		return true;
 	}
 
-	async dispose(): Promise<void> {
+	#invalidateRequests(): void {
 		this.#generation++;
 		for (const cancel of this.#awaitingExtensions.values()) cancel();
 		this.#awaitingExtensions.clear();
+	}
+
+	#resetLegacyView(): void {
+		this.#historyOverlay?.close();
+		if (!this.#quick) this.#hideInline();
+		this.#focus.set(undefined);
+		this.#notes.clear();
+		this.#activeRequest?.panel.close();
+		this.#activeRequest = undefined;
+		this.#store = undefined;
+		this.#storePromise = undefined;
+		this.#storeKey = undefined;
+	}
+
+	async dispose(): Promise<void> {
+		this.#invalidateRequests();
 		this.#transitionCount++;
 		try {
 			// Main moved to another session mid-run (no `agent_end`): its span goes back to the composer, its held
@@ -939,19 +1071,13 @@ export class BtwController {
 				this.#span = undefined;
 				this.#closeSpan(span, "stopped");
 			}
+			await this.#openingDurable?.catch(() => undefined);
 			this.handleCancel();
 			// A timeout must stop the caller before it moves/deletes the old path.
 			// Keep the current view/store available until outstanding writes settle.
 			await this.flush();
-			this.#historyOverlay?.close();
-			this.#hideInline();
-			this.#focus.set(undefined);
-			this.#notes.clear();
-			this.#activeRequest?.panel.close();
-			this.#activeRequest = undefined;
-			this.#store = undefined;
-			this.#storePromise = undefined;
-			this.#storeKey = undefined;
+			await this.#disposeDurable();
+			this.#resetLegacyView();
 		} finally {
 			this.#transitionCount--;
 		}
@@ -959,7 +1085,7 @@ export class BtwController {
 
 	async flush(timeoutMs = 10_000): Promise<void> {
 		await withTimeout(
-			this.#drainWrites(),
+			Promise.all([this.#drainWrites(), this.#durable?.manager.flushEvents()]).then(() => undefined),
 			timeoutMs,
 			"BTW history is still being saved. The session operation was stopped; retry when storage responds.",
 		);
@@ -983,7 +1109,11 @@ export class BtwController {
 
 	async withSessionMove(operation: () => Promise<boolean>): Promise<boolean> {
 		// An aside has no panel to cancel it from: the move stops it and hands its message back (see `dispose`).
-		if (this.#busy() || (this.#answering() && !this.#activeRequest?.span))
+		if (
+			this.#busy() ||
+			(this.#answering() && !this.#activeRequest?.span) ||
+			(this.#durable && this.#hasDurableWork(this.#durable))
+		)
 			return this.#hint("Wait for the current /btw answer to finish or cancel it before moving.");
 		this.#transitionCount++;
 		try {
@@ -1003,7 +1133,10 @@ export class BtwController {
 		const artifactsDir = this.#sessionManager.getArtifactsDir() ?? undefined;
 		const scope = this.#historyScope;
 		if (this.#storeKey !== key) {
-			await this.dispose();
+			this.#invalidateRequests();
+			this.#cancelLegacyRequest();
+			await this.flush();
+			this.#resetLegacyView();
 			if (this.#viewStoreKey() !== key) throw new Error("The session changed while opening BTW history.");
 			this.#storeKey = key;
 		}
@@ -1024,7 +1157,765 @@ export class BtwController {
 	 * `title` heads the topic instead of the question, e.g. `/sitrep` rather than its expanded template.
 	 */
 	start(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
-		return this.#start(question, undefined, undefined, images, title);
+		const input = question.trim();
+		if (input === "--history") return this.#start("").then(opened => opened && !images?.length);
+		if (!this.workspace || this.workspace.available?.() === false || this.ctx.focusedAgentId || this.ctx.collabGuest)
+			return this.#start(question, undefined, undefined, images, title);
+		return this.#startDurable(input, images, title);
+	}
+
+	async #durableWorkspace(): Promise<DurableWorkspace> {
+		const owner = this.ctx.session;
+		const sessionManager = owner.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		const artifactsDir = sessionManager.getArtifactsDir();
+		const current = this.#durable;
+		if (current?.owner === owner && current.sessionId === sessionId && current.artifactsDir === artifactsDir)
+			return current;
+		if (this.#openingDurable) return this.#openingDurable;
+		const opening = (async () => {
+			await this.#disposeDurable();
+			const memory = memoryStores.get(sessionManager);
+			const store =
+				!artifactsDir && memory?.sessionId === sessionId
+					? memory.store
+					: await BtwSessionStore.open(artifactsDir ?? undefined, sessionManager.getCwd());
+			try {
+				if (owner !== this.ctx.session || sessionId !== sessionManager.getSessionId())
+					throw new Error("Main session changed while opening BTW");
+				const manager = new BtwManager({
+					restoredThreads: store.getRecords(),
+					appendEvent: event => store.appendEvent(event),
+					removeSession: key => store.removeSession(key),
+					flushEvents: () => store.flush(),
+					closeEvents: () => store.close(),
+					createConversation: (ref, checkpoint, sideOptions) => {
+						const active = owner.model;
+						const model =
+							active?.provider === ref.provider && active.id === ref.id
+								? active
+								: owner.findModel(ref.provider, ref.id);
+						if (!model) throw new Error(`BTW model is unavailable: ${ref.provider}/${ref.id}`);
+						return owner.createEphemeralConversation(btwConversationPrompt, checkpoint, model, sideOptions);
+					},
+					createSideOptions: key => ({
+						sessionManager: store.getSessionManager(key),
+						onSessionClosed: closed => store.adoptClosedSession(key, closed),
+						approveSummary: (summary, signal) => this.#approveSummary(workspace, key, summary, signal),
+						sendToMainSession: summary => {
+							if (!this.#owns(workspace)) throw new Error("Main session changed before BTW summary delivery");
+							return owner.publishBtwSummary({
+								threadKey: key,
+								threadTitle: manager.thread(key)?.title ?? "BTW",
+								summary,
+							});
+						},
+					}),
+					generateTitle: input => owner.generateTitle(input),
+					nextKey: () => `btw-${Snowflake.next()}`,
+					now: Date.now,
+					onChange: () => {
+						this.#refreshDurable();
+						this.#pane?.syncDraft();
+						if (this.#transitionCount > 0) return;
+						for (const thread of manager.children) {
+							const session = thread.conversation.session;
+							if (!session || session.isCompacting) continue;
+							const queue = sessionCommandQueue(session);
+							if (queue.messages.length && !queue.holdsInput)
+								void this.#flushThreadQueue(workspace, thread, session);
+						}
+					},
+				});
+				const workspace = { owner, sessionId, artifactsDir, manager };
+				if (!artifactsDir) memoryStores.set(sessionManager, { sessionId, store });
+				this.#durable = workspace;
+				return workspace;
+			} catch (error) {
+				await store.close();
+				throw error;
+			}
+		})();
+		this.#openingDurable = opening;
+		try {
+			return await opening;
+		} finally {
+			if (this.#openingDurable === opening) this.#openingDurable = undefined;
+		}
+	}
+
+	#owns(workspace: DurableWorkspace): boolean {
+		return (
+			this.#durable === workspace &&
+			this.ctx.session === workspace.owner &&
+			workspace.owner.sessionManager.getSessionId() === workspace.sessionId
+		);
+	}
+
+	#refreshDurable(): void {
+		this.#durableRevision.set(this.#durableRevision.peek() + 1);
+	}
+
+	closeView(): void {
+		this.workspace?.close();
+	}
+
+	async #disposeDurable(): Promise<void> {
+		const workspace = this.#durable;
+		if (!workspace) return;
+		this.#dismissQuick(false);
+		this.closeView();
+		for (const thread of workspace.manager.children) {
+			const session = thread.conversation.session;
+			if (session) this.#restoreThreadQueue(workspace, thread.key, session);
+		}
+		if (this.#owns(workspace)) await workspace.manager.dispose();
+		else await workspace.manager.abandon();
+		if (this.#durable === workspace) this.#durable = undefined;
+	}
+
+	async #startDurable(input: string, images?: ImageContent[], title?: string): Promise<boolean> {
+		if (this.#starting || this.#branchInFlight || this.#transitionCount > 0) return false;
+		const legacy = this.#activeRequest;
+		if (legacy && getBtwLatestTurn(legacy.record).status === "running") {
+			this.ctx.showStatus("A /btw question is still running. Wait for it or cancel it first.", { dim: true });
+			return false;
+		}
+		if (input === "--clear" || input === "clear") {
+			this.#dismissQuick(true);
+			if (this.ctx.shell.native()) this.closeView();
+			this.ctx.showStatus("Dismissed the inline BTW panel; the thread is kept", { dim: true });
+			return !images?.length;
+		}
+		this.#starting = true;
+		const generation = this.#generation;
+		try {
+			await this.ctx.sessionManager.ensureOnDisk();
+			if (generation !== this.#generation) return false;
+			const workspace = await this.#durableWorkspace();
+			if (generation !== this.#generation || !this.#owns(workspace)) return false;
+			this.#historyOverlay?.close();
+			this.#focus.set(undefined);
+			if (!input && !images?.length) return await this.#openDurable(workspace, this.#quick?.key);
+			const { manager } = workspace;
+			const previous = manager.activeKey;
+			this.#dismissQuick(true);
+			const key = this.#createThread(workspace, input, title);
+			if (!key) return false;
+			if (this.#pane && previous) manager.select(previous);
+			const quick = { workspace, key, panel: new BtwPanelState(title) };
+			this.#quick = quick;
+			this.#hideInline();
+			this.ctx.shell.dock.slot("btw").set(() =>
+				BtwPanel({
+					question: input,
+					state: quick.panel,
+					canFollowUp: () => false,
+					canBranch: () => this.canBranch(),
+					onOpenThread: () => void this.handleOpenThread(),
+					onClose: () => this.handleEscape(),
+					onCancel: () => this.handleEscape(),
+					onCopy: () => void this.handleCopy(),
+					onBranch: () => void this.handleBranch(),
+				}),
+			);
+			this.ctx.terminalActivity.set(quick, "working");
+			const turn = manager.prompt(key, input, delta => quick.panel.appendText(delta), undefined, images);
+			void turn
+				.then(
+					result => {
+						if (!result) return;
+						quick.panel.setAnswer(result.replyText);
+						quick.panel.markComplete();
+						if (this.#quick === quick || (manager.activeKey === key && this.#pane)) manager.markRead(key);
+					},
+					error => {
+						if (manager.thread(key)?.phase === "error") quick.panel.markError(toError(error).message);
+						else quick.panel.markAborted();
+					},
+				)
+				.finally(() => this.ctx.terminalActivity.release(quick));
+			await manager.flushEvents();
+			return true;
+		} catch (error) {
+			this.ctx.showError(sanitizeErrorLine(`Cannot open /btw: ${toError(error).message}`));
+			return false;
+		} finally {
+			this.#starting = false;
+		}
+	}
+
+	handlesOpenThreadKey(): boolean {
+		return this.#quick !== undefined && !this.#branchInFlight;
+	}
+
+	async handleOpenThread(): Promise<boolean> {
+		const quick = this.#quick;
+		return quick && this.handlesOpenThreadKey() ? this.#openDurable(quick.workspace, quick.key) : false;
+	}
+
+	#dismissQuick(cancel: boolean): void {
+		const quick = this.#quick;
+		if (!quick) return;
+		if (cancel) this.handleCancel();
+		this.#quick = undefined;
+		quick.panel.close();
+		this.ctx.shell.dock.slot("btw").clear();
+	}
+
+	async #openDurable(workspace: DurableWorkspace, key?: string): Promise<boolean> {
+		if (!this.workspace || !this.#owns(workspace)) return false;
+		const { manager } = workspace;
+		try {
+			if (key && !manager.select(key)) return false;
+			const opened = await this.workspace.open((close, rows) => {
+				const pane = new BtwConversationPane({
+					cwd: workspace.owner.sessionManager.getCwd(),
+					rows,
+					keybindings: this.ctx.keybindings,
+					revision: this.#durableRevision,
+					threads: () => manager.children,
+					selected: () => (manager.activeKey === undefined ? undefined : manager.thread(manager.activeKey)),
+					select: key => {
+						manager.select(key);
+						manager.markRead(key);
+					},
+					setDraft: (key, draft) => manager.setDraft(key, draft.text, draft.images, draft.imageLinks),
+					persistDraft: key => manager.persistDraft(key),
+					submit: (key, input, mode) => this.#sendThreadInput(workspace, key, input, mode),
+					newThread: () => void this.#createThread(workspace, ""),
+					cancel: key => this.#stopThread(workspace, key),
+					dequeue: key => this.#dequeueThread(workspace, key),
+					editQueued: (key, message) => this.#editThreadQueue(workspace, key, message),
+					delete: key => void this.#deleteThread(workspace, key),
+					copy: key => {
+						const reply = manager.thread(key)?.turns.at(-1)?.replyText;
+						if (reply) void this.#copyAnswer(reply);
+					},
+					canPromote: key => this.#canPromote(workspace, key),
+					promote: key => void this.#promote(workspace, key),
+					close,
+					showError: error => this.ctx.showError(sanitizeErrorLine(error)),
+					dictation: this.ctx.dictationSpaceHold ? target => this.ctx.dictationSpaceHold(target) : undefined,
+					hideThinking: () => this.ctx.hideThinkingBlock,
+					proseOnlyThinking: () => this.ctx.proseOnlyThinking,
+				});
+				this.#pane = pane;
+				return {
+					surface: pane.surface,
+					onKey: pane.onKey,
+					intercept: pane.intercept,
+					onPasteRequest: pane.onPasteRequest,
+					dispose: () => {
+						if (this.#pane === pane) this.#pane = undefined;
+						pane.dispose();
+						void manager.flushEvents().catch(error => this.ctx.showError(sanitizeErrorLine(error)));
+					},
+				};
+			});
+			if (!opened || !this.#owns(workspace) || !this.#pane) return false;
+			this.#dismissQuick(false);
+			if (manager.activeKey) manager.markRead(manager.activeKey);
+			return true;
+		} catch (error) {
+			if (this.#owns(workspace))
+				this.ctx.showError(sanitizeErrorLine(`Could not open BTW pane: ${toError(error).message}`));
+			return false;
+		}
+	}
+
+	#createThread(workspace: DurableWorkspace, input: string, title?: string): string | undefined {
+		if (!this.#owns(workspace) || this.#branchInFlight || this.#transitionCount > 0) return undefined;
+		const model = workspace.owner.model;
+		const leafId = workspace.owner.sessionManager.getLeafId();
+		if (!model || !leafId) {
+			this.ctx.showError(!model ? "No active model available for BTW." : "Cannot start BTW before Main has a leaf");
+			return undefined;
+		}
+		return workspace.manager.createChild(input, leafId, { provider: model.provider, id: model.id }, title);
+	}
+
+	async #deleteThread(workspace: DurableWorkspace, key: string): Promise<void> {
+		if (!this.#owns(workspace) || this.#branchInFlight || this.#transitionCount > 0) return;
+		try {
+			if ((await workspace.manager.remove(key, "deleted")) && this.#owns(workspace)) {
+				if (this.#quick?.key === key) this.#dismissQuick(false);
+				if (workspace.manager.children.length === 0) this.closeView();
+			}
+		} catch (error) {
+			this.ctx.showError(sanitizeErrorLine(`Could not delete BTW thread: ${toError(error).message}`));
+		}
+	}
+
+	#sendThreadInput(
+		workspace: DurableWorkspace,
+		source: string | undefined,
+		input: BtwPaneDraft,
+		mode: "steer" | "followUp",
+	): boolean {
+		if (!this.#owns(workspace) || this.#branchInFlight || this.#transitionCount > 0) return false;
+		const text = input.text.trim();
+		if (!text && !input.images.length) return false;
+		const { manager } = workspace;
+		const command = parseSlashCommand(text);
+		let key = source;
+		let question = text;
+		if (command?.name === "new") {
+			if (source) {
+				manager.setDraft(source, "");
+				manager.persistDraft(source);
+			}
+			question = command.args;
+			key = this.#createThread(workspace, question);
+			if (!key) return false;
+			if (!question && !input.images.length) return true;
+		} else if (command) {
+			switch (command.name) {
+				case "help":
+					this.ctx.showStatus(
+						"BTW: /new · /queue · /stop · /retry · /compact · /tree · /continue · /handoff · /promote · /delete",
+					);
+					return false;
+				case "queue":
+				case "compact":
+				case "tree":
+					break;
+				case "delete":
+					if (!key) return false;
+					void this.#deleteThread(workspace, key);
+					return true;
+				case "stop":
+					if (!key) return false;
+					this.#stopThread(workspace, key);
+					return true;
+				case "continue":
+					void this.#pausedExit
+						.continuePaused()
+						.then(result => {
+							this.ctx.showStatus(`Resumed ${result.continued} paused BTW threads`);
+							if (result.skipped.length) this.ctx.showError(result.skipped.join("; "));
+						})
+						.catch(error => this.ctx.showError(sanitizeErrorLine(error)));
+					return true;
+				case "retry":
+					if (!key) return false;
+					void manager
+						.session(key)
+						.then(session => session.retry())
+						.catch(error => this.ctx.showError(sanitizeErrorLine(error)));
+					return true;
+				case "handoff":
+					if (!key) return false;
+					void this.#handoff(workspace, key, command.args);
+					return true;
+				case "promote":
+					if (!key || !this.#canPromote(workspace, key)) return false;
+					void this.#promote(workspace, key);
+					return true;
+				default:
+					if (lookupBuiltinSlashCommand(command.name) || this.ctx.isKnownSlashCommand(text)) {
+						this.ctx.showError(`This command is not available in BTW: /${command.name}`);
+						return false;
+					}
+			}
+		}
+		if (!key && (command?.name === "tree" || command?.name === "compact")) return false;
+		key ??= this.#createThread(workspace, question);
+		const thread = key && manager.thread(key);
+		if (!thread) return false;
+		const shorthand = parseQueueShorthand(question);
+		const queueBody = command?.name === "queue" ? command.args : shorthand;
+		const parts = queueBody === undefined ? [question] : splitQueuedMessages(queueBody);
+		if (!parts.length && input.images.length) parts.push("");
+		if (!parts.length) {
+			this.ctx.showError("Usage: /queue <message>");
+			return false;
+		}
+		const messages: CompactionQueuedMessage[] = parts.map((part, index) => ({
+			text: part,
+			mode: queueBody === undefined ? mode : "followUp",
+			images: index === 0 ? input.images : undefined,
+			imageLinks: index === 0 ? input.imageLinks : undefined,
+		}));
+		for (const message of messages) {
+			const parsed = parseSlashCommand(message.text);
+			if (!parsed) continue;
+			if (parsed.name === "compact") {
+				const compact = parseCompactArgs(parsed.args);
+				const error =
+					"error" in compact
+						? compact.error
+						: message.images?.length
+							? "/compact does not accept attachments"
+							: undefined;
+				if (error) {
+					this.ctx.showError(error);
+					return false;
+				}
+			} else if (parsed.name === "tree" && queueBody === undefined && message.mode === "steer") {
+				if (parsed.args || message.images?.length) {
+					this.ctx.showError("Usage: /tree");
+					return false;
+				}
+			} else if (
+				queueBody !== undefined &&
+				(lookupBuiltinSlashCommand(parsed.name) || this.ctx.isKnownSlashCommand(message.text))
+			) {
+				this.ctx.showError(`This command cannot be queued in BTW: /${parsed.name}`);
+				return false;
+			}
+		}
+		const state = threadSubmissions.get(thread) ?? { tail: Promise.resolve(), generation: 0 };
+		threadSubmissions.set(thread, state);
+		const generation = state.generation;
+		const stillCurrent = () =>
+			this.#owns(workspace) &&
+			this.#transitionCount === 0 &&
+			manager.thread(thread.key) === thread &&
+			generation === state.generation;
+		const dispatch = state.tail.then(async () => {
+			if (!stillCurrent()) throw new Error("BTW input interrupted before submission");
+			const session = await manager.session(thread.key);
+			if (!stillCurrent()) throw new Error("BTW input interrupted before submission");
+			for (const [index, message] of messages.entries()) {
+				try {
+					if (!stillCurrent()) throw new Error("BTW input interrupted before submission");
+					await this.#dispatchThread(workspace, thread, session, message);
+				} catch (error) {
+					if (index === 0) throw error;
+					for (const remaining of messages.slice(index).reverse())
+						this.#restoreThreadDraft(workspace, thread.key, remaining);
+					this.ctx.showError(sanitizeErrorLine(error));
+					return;
+				}
+			}
+		});
+		state.tail = dispatch.catch(error => {
+			this.#restoreThreadDraft(workspace, thread.key, input);
+			if (this.#owns(workspace)) this.ctx.showError(sanitizeErrorLine(error));
+		});
+		return true;
+	}
+
+	#restoreThreadDraft(
+		workspace: DurableWorkspace,
+		key: string,
+		input: { text: string; images?: ImageContent[]; imageLinks?: (string | undefined)[] },
+	): void {
+		const { manager } = workspace;
+		const thread = manager.thread(key);
+		if (!this.#owns(workspace) || !thread) return;
+		const images = input.images ?? [];
+		manager.setDraft(
+			key,
+			[shiftImageMarkers(input.text, thread.draftImages.length, images.length), thread.draft]
+				.filter(Boolean)
+				.join("\n\n"),
+			[...thread.draftImages, ...images],
+			[...thread.draftImageLinks, ...(input.imageLinks ?? images.map(() => undefined))],
+		);
+		manager.persistDraft(key);
+		this.#pane?.restoreDraft(key);
+	}
+
+	async #dispatchThread(
+		workspace: DurableWorkspace,
+		thread: BtwThread,
+		session: AgentSession,
+		message: CompactionQueuedMessage,
+		draining = false,
+	): Promise<void> {
+		const queue = sessionCommandQueue(session);
+		const command = parseSlashCommand(message.text);
+		if (command?.name === "tree") {
+			if (message.mode !== "steer" || session.isStreaming || session.isCompacting || queue.holdsInput)
+				throw new Error("Wait for this BTW thread before navigating its tree");
+			if (
+				!this.#pane?.showTree(thread.key, session, draft => {
+					if (draft) this.#restoreThreadDraft(workspace, thread.key, draft);
+					this.#refreshDurable();
+				})
+			)
+				throw new Error("Open this BTW thread to navigate its tree");
+			return;
+		}
+		if (!draining && (queue.holdsInput || session.isCompacting)) {
+			queue.origin ??= conversationPosition(session.sessionManager);
+			queue.messages.push(message);
+			this.#refreshDurable();
+			return;
+		}
+		if (command?.name === "compact") {
+			const args = parseCompactArgs(command.args);
+			if ("error" in args) throw new Error(args.error);
+			const position = conversationPosition(session.sessionManager);
+			if (message.mode === "followUp" || draining) {
+				queue.request = { ...position, text: message.text, ...args };
+				this.#refreshDurable();
+				this.#watchThreadQueue(workspace, thread, session);
+			} else {
+				queue.origin = position;
+				void session.compact(args.instructions, { mode: args.mode }).then(
+					() => this.#flushThreadQueue(workspace, thread, session),
+					error => {
+						this.#restoreThreadQueue(workspace, thread.key, session);
+						this.#restoreThreadDraft(workspace, thread.key, message);
+						this.ctx.showError(sanitizeErrorLine(error));
+					},
+				);
+				this.#refreshDurable();
+			}
+			return;
+		}
+		await this.#admitThread(workspace, thread, message);
+	}
+
+	#admitThread(workspace: DurableWorkspace, thread: BtwThread, message: CompactionQueuedMessage): Promise<void> {
+		const { manager } = workspace;
+		if (!this.#owns(workspace) || this.#transitionCount > 0 || manager.thread(thread.key) !== thread)
+			return Promise.reject(new Error("BTW input interrupted before submission"));
+		const admitted = Promise.withResolvers<void>();
+		this.ctx.terminalActivity.set(message, "working");
+		let accepted = false;
+		void manager
+			.prompt(
+				thread.key,
+				message.text,
+				undefined,
+				undefined,
+				message.images,
+				message.mode,
+				() => {
+					accepted = true;
+					admitted.resolve();
+				},
+				false,
+			)
+			.then(
+				() => {
+					admitted.resolve();
+					if (this.#pane && manager.activeKey === thread.key) manager.markRead(thread.key);
+				},
+				error => {
+					admitted.reject(error);
+					if (accepted && this.#owns(workspace)) this.ctx.showError(sanitizeErrorLine(error));
+				},
+			)
+			.finally(() => this.ctx.terminalActivity.release(message));
+		return admitted.promise;
+	}
+
+	#watchThreadQueue(workspace: DurableWorkspace, thread: BtwThread, session: AgentSession): void {
+		const queue = sessionCommandQueue(session);
+		if (queue.isRunning) return;
+		const state = threadSubmissions.get(thread);
+		void queue
+			.run(session, {
+				settleSubmissions: () => state?.tail ?? Promise.resolve(),
+				hasPendingSubmission: () => false,
+				isCurrent: () =>
+					this.#owns(workspace) && workspace.manager.thread(thread.key)?.conversation.session === session,
+				restore: () => this.#restoreThreadQueue(workspace, thread.key, session),
+				changed: () => this.#refreshDurable(),
+				execute: async request => {
+					try {
+						await session.compact(request.instructions, { mode: request.mode });
+					} catch (error) {
+						this.#restoreThreadQueue(workspace, thread.key, session);
+						this.#restoreThreadDraft(workspace, thread.key, { text: `/queue ${request.text}` });
+						throw error;
+					}
+				},
+				flush: () => this.#flushThreadQueue(workspace, thread, session),
+			})
+			.catch(error => this.ctx.showError(sanitizeErrorLine(error)));
+	}
+
+	async #flushThreadQueue(workspace: DurableWorkspace, thread: BtwThread, session: AgentSession): Promise<void> {
+		try {
+			await sessionCommandQueue(session).drain(session, {
+				execute: message => this.#dispatchThread(workspace, thread, session, message, true),
+				restore: () => this.#restoreThreadQueue(workspace, thread.key, session),
+				changed: () => this.#refreshDurable(),
+			});
+		} catch (error) {
+			this.#restoreThreadQueue(workspace, thread.key, session);
+			this.ctx.showError(sanitizeErrorLine(error));
+		}
+	}
+
+	#restoreThreadQueue(workspace: DurableWorkspace, key: string, session: AgentSession): void {
+		const { request, messages } = sessionCommandQueue(session).takeForRestore();
+		for (const message of messages.reverse()) this.#restoreThreadDraft(workspace, key, message);
+		if (request) this.#restoreThreadDraft(workspace, key, { text: `/queue ${request.text}` });
+		this.#refreshDurable();
+	}
+
+	#stopThread(workspace: DurableWorkspace, key: string): void {
+		const thread = workspace.manager.thread(key);
+		if (!this.#owns(workspace) || !thread) return;
+		const state = threadSubmissions.get(thread);
+		if (state) state.generation++;
+		const session = thread.conversation.session;
+		if (session) this.#restoreThreadQueue(workspace, key, session);
+		void workspace.manager.abort(key).catch(error => this.ctx.showError(sanitizeErrorLine(error)));
+	}
+
+	#dequeueThread(workspace: DurableWorkspace, key: string): void {
+		const session = workspace.manager.thread(key)?.conversation.session;
+		if (!this.#owns(workspace) || !session) return;
+		const queue = sessionCommandQueue(session);
+		if (queue.isFlushing) return;
+		const held = queue.messages.pop();
+		const request = held ? undefined : queue.request;
+		if (request) queue.request = undefined;
+		const message = held ?? (request ? { text: `/queue ${request.text}` } : session.popLastQueuedMessage());
+		if (message) this.#restoreThreadDraft(workspace, key, message);
+		this.#refreshDurable();
+	}
+
+	#editThreadQueue(workspace: DurableWorkspace, key: string, edit: BtwQueueEdit): void {
+		const session = workspace.manager.thread(key)?.conversation.session;
+		if (!this.#owns(workspace) || !session) return;
+		const queue = sessionCommandQueue(session);
+		switch (edit.kind) {
+			case "held": {
+				const index = queue.messages.indexOf(edit.message);
+				if (index < 0 || (index === 0 && queue.isFlushing)) return;
+				queue.messages.splice(index, 1);
+				this.#restoreThreadDraft(workspace, key, edit.message);
+				break;
+			}
+			case "compact":
+				if (queue.request !== edit.request) return;
+				queue.request = undefined;
+				this.#restoreThreadDraft(workspace, key, { text: `/queue ${edit.request.text}` });
+				break;
+			case "steering":
+			case "followUp": {
+				const message = session.takeQueuedMessage(edit.text, edit.kind);
+				if (message) this.#restoreThreadDraft(workspace, key, message);
+				break;
+			}
+		}
+		this.#refreshDurable();
+	}
+
+	#completedMessages(thread: BtwThread) {
+		if (thread.phase !== "ready") return undefined;
+		const messages = projectBtwMessages(thread.conversation.sessionManager, thread.conversation.session);
+		if (!messages.some(message => message.role === "user")) return undefined;
+		const last = messages.findLast(message => message.role === "user" || message.role === "assistant");
+		return last?.role === "assistant" && (last.stopReason === "stop" || last.stopReason === "length")
+			? messages
+			: undefined;
+	}
+
+	async #approveSummary(
+		workspace: DurableWorkspace,
+		key: string,
+		summary: string,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		if (signal?.aborted || !this.#owns(workspace) || workspace.owner.getSleepModeState()) return false;
+		if (!(await this.#openDurable(workspace, key))) return false;
+		const thread = workspace.manager.thread(key);
+		if (!thread || !this.#owns(workspace) || workspace.owner.getSleepModeState()) return false;
+		const approved = await this.#pane?.approve(thread.title, summary, signal);
+		return approved === true && !signal?.aborted && this.#owns(workspace) && !workspace.owner.getSleepModeState();
+	}
+
+	async #handoff(workspace: DurableWorkspace, key: string, instruction: string): Promise<void> {
+		const thread = workspace.manager.thread(key);
+		const messages = thread && this.#completedMessages(thread);
+		if (!messages) {
+			this.ctx.showError("Wait for a completed BTW reply before handing off to Main");
+			return;
+		}
+		const transcript: Message[] = [];
+		for (const message of messages) {
+			if (message.role === "user") transcript.push(message);
+			else if (message.role === "assistant")
+				transcript.push({ ...message, content: message.content.filter(block => block.type === "text") });
+		}
+		const handoff = prompt.render(btwHandoffPrompt, {
+			conversation: serializeConversation(transcript),
+			instruction: instruction || undefined,
+		});
+		try {
+			if (!(await this.#approveSummary(workspace, key, handoff))) return;
+			await workspace.owner.sendUserMessage(handoff, { deliverAs: "followUp" });
+			this.ctx.showStatus("Handed BTW context to Main", { dim: true });
+		} catch (error) {
+			this.ctx.showError(sanitizeErrorLine(`Failed to hand off BTW context: ${toError(error).message}`));
+		}
+	}
+
+	#canPromote(workspace: DurableWorkspace, key: string): boolean {
+		if (
+			!this.ctx.handleBtwPromotion ||
+			!this.#owns(workspace) ||
+			this.ctx.focusedAgentId ||
+			this.#branchInFlight ||
+			this.#transitionCount > 0 ||
+			workspace.owner.isStreaming ||
+			this.#hasDurableWork(workspace)
+		)
+			return false;
+		const thread = workspace.manager.thread(key);
+		return (
+			thread !== undefined &&
+			this.#completedMessages(thread) !== undefined &&
+			workspace.owner.sessionManager.getEntry(thread.anchorLeafId) !== undefined
+		);
+	}
+
+	#hasDurableWork(workspace: DurableWorkspace): boolean {
+		return workspace.manager.children.some(thread => {
+			const session = thread.conversation.session;
+			return (
+				thread.phase === "running" ||
+				Boolean(session && (session.isCompacting || sessionCommandQueue(session).holdsInput))
+			);
+		});
+	}
+
+	async #promote(workspace: DurableWorkspace, key: string): Promise<boolean> {
+		if (!this.#canPromote(workspace, key)) return false;
+		const { manager } = workspace;
+		const thread = manager.thread(key)!;
+		const messages = this.#completedMessages(thread)!;
+		const quick = this.#quick;
+		this.#branchInFlight = true;
+		quick?.panel.markBranching();
+		try {
+			await this.flush();
+			const promoted = await this.ctx.handleBtwPromotion?.(
+				{ anchorLeafId: thread.anchorLeafId, sessionId: workspace.sessionId, turns: [...thread.turns], messages },
+				{
+					prepare: async () => {
+						if (!manager.preparePromotion(key)) throw new Error("BTW thread is no longer promotable");
+						await manager.flushEvents();
+					},
+					rollback: async () => {
+						if (manager.rollbackPromotion(key)) await manager.flushEvents();
+					},
+				},
+			);
+			if (!promoted) return false;
+			try {
+				await manager.completePromotion(key);
+			} finally {
+				await this.#disposeDurable();
+			}
+			return true;
+		} catch (error) {
+			this.ctx.showError(sanitizeErrorLine(`Cannot branch /btw: ${toError(error).message}`));
+			return false;
+		} finally {
+			this.#branchInFlight = false;
+			if (quick && this.#quick === quick) quick.panel.markComplete();
+		}
 	}
 
 	async startFollowUp(
@@ -1033,7 +1924,7 @@ export class BtwController {
 		signal?: AbortSignal,
 		images?: ImageContent[],
 	): Promise<boolean> {
-		if (!question.trim()) return false;
+		if (!question.trim() && !images?.length) return false;
 		return this.#start(question, recordId, signal, images);
 	}
 
@@ -1059,7 +1950,7 @@ export class BtwController {
 				// Opening this view's store would dispose (cancel) the other view's live question.
 				return refuse("A /btw question is still running in another session view. Wait for it or cancel it first.");
 			}
-			if (trimmedQuestion && active.sessionId === sessionId)
+			if ((trimmedQuestion || images?.length) && active.sessionId === sessionId)
 				return refuse("A /btw question is still running. Open /btw to view it or cancel it first.");
 		}
 		this.#starting = true;
@@ -1072,7 +1963,8 @@ export class BtwController {
 				store !== this.#store ||
 				sessionId !== this.#sessionManager.getSessionId();
 			if (stale()) return false;
-			if (!trimmedQuestion) {
+			if (!trimmedQuestion && !images?.length) {
+				this.#dismissQuick(false);
 				const panel = this.#showHistory(store);
 				// Tern: reopening lands on the side question put away while it answered.
 				const active = this.#activeRequest;
@@ -1090,6 +1982,7 @@ export class BtwController {
 			if (!viewSession.model) return fail("No active model available for /btw.");
 			await this.#sessionManager.ensureOnDisk();
 			if (stale()) return false;
+			this.#dismissQuick(false);
 			if (!previous) this.#historyOverlay?.close();
 			this.#activeRequest?.panel.close();
 			const leafId = this.#sessionManager.getLeafId();
@@ -1175,7 +2068,7 @@ export class BtwController {
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
 				const answer = getBtwCopyText(record);
-				if (answer !== undefined) void this.#copyAnswer(answer, record.id);
+				if (answer !== undefined) void this.#copyAnswer(answer, { historyRecordId: record.id });
 			},
 			onCancel: record => {
 				if (isActive(record)) this.handleCancel();
@@ -1459,7 +2352,7 @@ export class BtwController {
 	#noteMenu(record: BtwHistoryRecord, folded: boolean): TspMenuEntry[] {
 		const entries: TspMenuEntry[] = [];
 		const status = getBtwLatestTurn(record).status;
-		if (status !== "running" && this.#focus.peek() !== record.id)
+		if (status !== "running" && this.#notes.focusedId.peek() !== record.id)
 			entries.push({ id: "btw-reply", label: "Follow up", icon: "corner-down-right" });
 		if (this.#canSteer(record)) entries.push({ id: "btw-steer", label: "Steer with this", icon: "send" });
 		if (this.#canSend(record)) entries.push({ id: "btw-inject", label: BTW_INJECT_LABEL });
@@ -1498,7 +2391,6 @@ export class BtwController {
 				if (focused) this.#focus.set(undefined);
 				return;
 			case "btw-expand":
-			case "btw-reply":
 				this.#notes.get(record.id)?.folded.set(false);
 				this.#focus.set(record.id);
 				return;
@@ -1513,7 +2405,7 @@ export class BtwController {
 			}
 			case "btw-copy-conversation": {
 				const conversation = this.#conversation(record);
-				if (conversation !== undefined) void this.#copyAnswer(conversation, undefined, "conversation");
+				if (conversation !== undefined) void this.#copyAnswer(conversation, { what: "conversation" });
 				return;
 			}
 			case "btw-inject":
@@ -1531,6 +2423,82 @@ export class BtwController {
 			case "btw-history":
 				if (this.#store) this.#showHistory(this.#store).showRecord(record.id);
 				return;
+		}
+	}
+
+	#threadNoteMenu(record: BtwHistoryRecord, folded: boolean): TspMenuEntry[] {
+		const entries: TspMenuEntry[] = [{ id: "btw-open-thread", label: "Open thread" }];
+		if (getBtwCopyText(record) !== undefined) entries.push({ id: "btw-copy", label: "Copy answer", icon: "copy" });
+		if (this.#conversation(record) !== undefined)
+			entries.push({ id: "btw-copy-conversation", label: "Copy conversation", icon: "copy" });
+		if (isRunning(record)) entries.push({ id: "btw-stop", label: "Stop answer", icon: "stop" });
+		else if (this.#durable && this.#canPromote(this.#durable, record.id)) {
+			entries.push({ id: "btw-branch", label: "Branch into chat", icon: "branch" });
+		}
+		entries.push("-", folded ? { id: "btw-expand", label: "Expand" } : { id: "btw-fold", label: "Fold to one line" });
+		return entries;
+	}
+
+	async #runThreadNoteAction(record: BtwHistoryRecord, action: BtwNoteCommand): Promise<void> {
+		if (this.ctx.focusedAgentId || this.ctx.collabGuest) return;
+		const workspace = this.#durable;
+		switch (action) {
+			case "btw-copy-conversation":
+				return this.#runNoteAction(record, action);
+			case "btw-open-thread":
+				try {
+					const owner = this.ctx.session;
+					const sessionId = owner.sessionManager.getSessionId();
+					const target = await this.#durableWorkspace();
+					if (target.owner === owner && target.sessionId === sessionId && !this.ctx.focusedAgentId) {
+						await this.#openDurable(target, record.id);
+					}
+				} catch (error) {
+					this.#error(error);
+				}
+				return;
+			case "btw-copy": {
+				const answer = getBtwCopyText(record);
+				if (answer !== undefined) await this.#copyAnswer(answer, { historyRecordId: record.id });
+				return;
+			}
+			case "btw-stop":
+				if (workspace && workspace.manager.thread(record.id)?.phase === "running") {
+					this.#stopThread(workspace, record.id);
+				}
+				return;
+			case "btw-branch":
+				if (workspace) await this.#promote(workspace, record.id);
+				return;
+		}
+	}
+
+	async #placeThreadNotes(): Promise<void> {
+		if (!this.workspace || this.workspace.available?.() === false || this.ctx.focusedAgentId || this.ctx.collabGuest)
+			return;
+		const owner = this.ctx.session;
+		const manager = owner.sessionManager;
+		const sessionId = manager.getSessionId();
+		const artifacts = manager.getArtifactsDir();
+		const ownedWorkspace = () => {
+			const workspace = this.#durable;
+			return workspace && this.#owns(workspace) ? workspace : undefined;
+		};
+		try {
+			const workspace = ownedWorkspace();
+			const saved = !workspace && artifacts ? await BtwSessionStore.readRecords(artifacts, manager.getCwd()) : [];
+			if (
+				owner !== this.ctx.session ||
+				sessionId !== manager.getSessionId() ||
+				artifacts !== manager.getArtifactsDir() ||
+				this.ctx.focusedAgentId
+			)
+				return;
+			const threads = ownedWorkspace()?.manager.children ?? saved;
+			const records = threads.map(projectBtwThreadNote).filter(record => record !== undefined);
+			this.#threadNotes.place(records, manager.getBranch());
+		} catch (error) {
+			logger.warn("BTW thread notes not restored", { error: toError(error).message });
 		}
 	}
 
