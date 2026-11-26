@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { runCli } from "../src/cli";
+import { NATIVE_PANE_WORKER_ARG } from "../src/cli/worker-selectors";
 
 const repoRoot = path.resolve(__dirname, "../../..");
 const cli = "packages/coding-agent/src/cli.ts";
@@ -29,6 +30,11 @@ describe("worker selector dispatch", () => {
 			"Windows console input requires a worker thread",
 		);
 	});
+
+	it("rejects a native pane relay launch without its websocket endpoint", async () => {
+		await expect(runCli([NATIVE_PANE_WORKER_ARG])).rejects.toThrow("Native workspace pane endpoint is required");
+	});
+
 	it("declares workerHostEntry in process entry before dispatching worker selector", async () => {
 		const proc = Bun.spawn({
 			cmd: [
