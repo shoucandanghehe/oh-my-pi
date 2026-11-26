@@ -9,6 +9,8 @@
 export const AUTO_UPDATE_WORKER_ARG = "__omp_worker_auto_update";
 /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
 export const COMPUTER_WORKER_ARG = "__omp_worker_computer";
+/** Tern pane relay subprocess selector shared by the CLI dispatcher and launcher. */
+export const NATIVE_PANE_WORKER_ARG = "__omp_worker_native_pane";
 /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */
 export const PARENT_WATCHDOG_WORKER_ARG = "__omp_worker_parent_watchdog";
 /** Subagent host worker selector shared by the CLI dispatcher and `SubagentWorker`. */

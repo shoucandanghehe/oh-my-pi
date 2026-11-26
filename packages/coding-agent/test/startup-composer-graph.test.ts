@@ -40,6 +40,7 @@ describe("startup composer prepaint graph", () => {
 			/provider-models/,
 			/providers\/.*auth/,
 			/modes\/interactive-mode/,
+			/modes\/native-workspace/,
 			/postmortem/,
 			/node:inspector/,
 			/node:readline/,
