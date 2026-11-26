@@ -17,9 +17,17 @@ import type { UiNode } from "./node";
 import { type Accessor, createRoot, type Signal, signal } from "./reactive";
 import type { JSXNode } from "./types";
 
+/** The fullscreen viewport remembers each document's reading point independently. */
+export interface MainScrollScope {
+	readonly key: string;
+	/** Read the saved position, but do not write it back when leaving. */
+	readonly preview?: boolean;
+}
+
 /** What a program declares for each region. */
 export interface SurfaceTemplate {
 	readonly main?: JSXNode;
+	readonly mainScrollScope?: Accessor<MainScrollScope | undefined>;
 	readonly dock?: JSXNode;
 	readonly layer?: JSXNode;
 	readonly coverInline?: Accessor<boolean>;
@@ -53,6 +61,7 @@ export function isSettled(node: UiNode): boolean {
 /** A mounted program UI. */
 export interface Surface {
 	readonly main: Accessor<readonly UiNode[]>;
+	readonly mainScrollScope?: Accessor<MainScrollScope | undefined>;
 	readonly dock: Accessor<readonly UiNode[]>;
 	readonly layer: Accessor<readonly UiNode[]>;
 	/** Show the active regions on a screen while preserving the previous inline document. */
@@ -72,6 +81,7 @@ export function createSurface(template: () => SurfaceTemplate): Surface {
 		const focused = signal<UiNode | null>(null);
 		return {
 			main: resolveChildren(regions.main),
+			mainScrollScope: regions.mainScrollScope,
 			dock: resolveChildren(regions.dock),
 			layer: resolveChildren(regions.layer),
 			coverInline: regions.coverInline,

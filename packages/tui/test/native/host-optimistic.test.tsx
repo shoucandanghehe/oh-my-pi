@@ -120,8 +120,8 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		expect(before).not.toContain("\x1b[?1049h");
 	});
 
-	it("renders natively before the hello reply and stays native once it arrives", async () => {
-		const h = await start(TERN);
+	it("renders natively before and after the hello reply even with fullscreen configured", async () => {
+		const h = await start(TERN, () => "fullscreen");
 		// Nothing answered yet: the surface is already open and drawn natively.
 		expect([h.host.native, nativeRendering(), h.host.hour12, h.sent("o")]).toEqual([true, true, undefined, 1]);
 		await Bun.sleep(5);
@@ -167,6 +167,18 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		expect([h.host.native, nativeRendering(), h.changes()]).toEqual([false, false, 1]);
 		expect(h.out()).toContain('\x1b_tsp;x;{"id"');
 		await Bun.sleep(40);
+		expect(rows(h.out())).toContain("hello there");
+	});
+
+	it("exposes the fullscreen workspace only after Tern declines", async () => {
+		const h = await start(TERN, () => "fullscreen");
+		expect(h.host.renderBackend).toBe("native");
+		expect(h.host.ansiWorkspace).toBeUndefined();
+		h.feed(DA1 + DA1 + DA1);
+		expect(h.host.renderBackend).toBe("inline");
+		expect(h.host.ansiWorkspace).toBeDefined();
+		expect(h.changes()).toBe(1);
+		expect(h.out()).toContain("\x1b[?1049h");
 		expect(rows(h.out())).toContain("hello there");
 	});
 
