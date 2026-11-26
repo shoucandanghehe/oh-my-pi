@@ -31,11 +31,11 @@
  * and its settle replays again; a stop writes the rest at once.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import { widthEpoch } from "../../text/width";
+import { visibleWidth, widthEpoch } from "../../text/width";
 import type { FramePlan, HistoryBatch } from "../contract";
 import { dropCutImages, RESERVED_ROW } from "../images/anchor";
-import { kittyReferences } from "../images/kitty";
-import { type PlacedBand, placeBand, rasterDamage } from "../images/viewport";
+import { KITTY_PLACEHOLDER, kittyReferences } from "../images/kitty";
+import { alternatePlacements, type PlacedBand, placeBand, rasterDamage } from "../images/viewport";
 import type { ScreenSwitch } from "../io";
 import {
 	ALT_ENTER,
@@ -110,8 +110,9 @@ export interface ImageSequences {
 export interface FrameImages {
 	/**
 	 * Sequences for a write drawing `rows` on `screen`: only images those rows
-	 * draw are sent. kitty and Ghostty keep one image store per screen, so data
-	 * sent on one is unknown to the other.
+	 * draw are sent. On the alternate screen, `rows` is the complete frame.
+	 * kitty and Ghostty keep one image store per screen, so data sent on one
+	 * is unknown to the other.
 	 */
 	takeSequences(screen: Screen, rows: readonly string[]): ImageSequences;
 	/** The alternate screen was entered: kitty and Ghostty start it with an empty image store. */
@@ -178,8 +179,7 @@ function schedule(callback: () => void, ms: number): () => void {
 
 /** A row that never equals a real one: screen content whose text is unknown. */
 const UNKNOWN_ROW = "\u0000?";
-/** Kitty placement ids: the alternate screen's are by screen row, the main screen's are never reused. */
-const FIRST_ALT_PLACEMENT = 0x100_0000;
+/** Main screen placement ids are never reused. */
 const FIRST_MAIN_PLACEMENT = 0x200_0000;
 
 /**
@@ -358,6 +358,8 @@ export class FrameWriter {
 	#refill: Fill["kind"] | undefined;
 	/** Measured drain rate, bytes per ms: sizes fill chunks (kept across fills). */
 	#fillRate = FILL_INITIAL_RATE;
+	/** The backend prepared new hit geometry, but the driver held its frame for output backlog. */
+	#held = false;
 	/** Viewport rows a height shrink pushed into scrollback, oldest first (see `#pushedBy`). */
 	#pushed: string[] = [];
 	/** Where the cursor report after that shrink must find the cursor for `#pushed` to hold; undefined once checked. */
@@ -387,7 +389,7 @@ export class FrameWriter {
 
 	/** Map a pointer report into the frame actually on screen, never guessing an unknown inline anchor. */
 	viewportRow(screenRow: number): number | null {
-		if (!this.#started || screenRow < 0 || screenRow >= this.#rows) return null;
+		if (!this.#started || this.#held || screenRow < 0 || screenRow >= this.#rows) return null;
 		if (this.#alt) return this.#fullscreen && this.#altShown ? screenRow : null;
 		if (this.#stale || this.#anchoring || this.#deferred || !this.#topKnown()) return null;
 		const row = screenRow - this.#topLo;
@@ -436,6 +438,7 @@ export class FrameWriter {
 		this.#deferred = undefined;
 		this.#fill = undefined;
 		this.#refill = undefined;
+		this.#held = false;
 		this.#pushed = [];
 		this.#pushedCursor = undefined;
 		this.#partialShellLine = deferShellLine && (!cursor || cursor.col > 0);
@@ -460,6 +463,7 @@ export class FrameWriter {
 	 */
 	present(frame: FramePlan): number | undefined {
 		if (!this.#started) return undefined;
+		this.#held = false;
 		if (frame.fullscreen) {
 			this.#deferred = undefined;
 			if (!this.#anchoring) this.#paintAlternate(frame.fullscreen, frame.cursor, "", true);
@@ -496,7 +500,9 @@ export class FrameWriter {
 	 * the writer stops, so a shutdown flush is not lost.
 	 */
 	hold(frame: FramePlan): void {
-		if (this.#started) this.#deferred = frame.fullscreen ? undefined : frame;
+		if (!this.#started) return;
+		this.#held = true;
+		this.#deferred = frame.fullscreen ? undefined : frame;
 	}
 
 	/** Whether a settled width change replays history (the policy rebuilds or appends it, not in place). */
@@ -619,6 +625,13 @@ export class FrameWriter {
 	#dropPushed(): void {
 		this.#pushed = [];
 		this.#pushedCursor = undefined;
+	}
+
+	/** Hand off to the native renderer without flushing queued history or a held frame. */
+	handoff(): void {
+		this.#deferred = undefined;
+		this.#fill = undefined;
+		this.stop();
 	}
 
 	/**
@@ -1346,8 +1359,8 @@ export class FrameWriter {
 			width === this.#altNormalizedWidth && epoch === this.#altNormalizedEpoch ? this.#altNormalized : undefined;
 		const nextNorm = new Map<string, NormalizedRow>();
 		const next: string[] = [];
-		const nextWidths: (number | undefined)[] = [];
-		let placements: Set<string> | undefined;
+		const nextWidths: number[] = [];
+		const placements = new Set<string>();
 		let anchors = false;
 		let altGraphics = false;
 		let altOsc66 = false;
@@ -1357,21 +1370,19 @@ export class FrameWriter {
 			if (!entry) entry = normalizeRowMeta(raw, width);
 			nextNorm.set(raw, entry);
 			anchors ||= entry.text.includes("\x1b7\x1b[");
-			const placement = placeBand(entry.text, FIRST_ALT_PLACEMENT + row);
-			next.push(placement?.row ?? entry.text);
-			nextWidths.push(placement ? undefined : entry.width);
-			altGraphics ||= entry.graphics || Boolean(placement);
+			next.push(entry.graphics ? alternatePlacements(entry.text, row, placements) : entry.text);
+			nextWidths.push(entry.width);
+			altGraphics ||= entry.graphics || entry.text.includes(KITTY_PLACEHOLDER);
 			altOsc66 ||= entry.osc66;
-			if (placement) (placements ??= new Set()).add(placement.deletion);
 		}
 		this.#altNormalized = nextNorm;
 		this.#altNormalizedWidth = width;
 		this.#altNormalizedEpoch = epoch;
 		const hadAltPlacements = Boolean(this.#altPlacements);
 		if (this.#altPlacements) {
-			for (const deletion of this.#altPlacements) if (!placements?.has(deletion)) lead += deletion;
+			for (const deletion of this.#altPlacements) if (!placements.has(deletion)) lead += deletion;
 		}
-		this.#altPlacements = placements;
+		this.#altPlacements = placements.size > 0 ? placements : undefined;
 		const hadAltAnchors = this.#altAnchors;
 		const damaged = this.#altShown && (anchors || hadAltAnchors) ? rasterDamage(shown, next) : undefined;
 		this.#altAnchors = anchors;
@@ -1380,7 +1391,7 @@ export class FrameWriter {
 			this.#altShown !== null &&
 			!anchors &&
 			!hadAltAnchors &&
-			!placements &&
+			!this.#altPlacements &&
 			!hadAltPlacements &&
 			!altGraphics &&
 			!this.#altShownGraphics

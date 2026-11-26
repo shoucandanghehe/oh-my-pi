@@ -111,6 +111,15 @@ describe("history fill", () => {
 		expect(vt.transcript()).toEqual([...history, "live"]);
 	});
 
+	it("leaves queued history unwritten when handing an active fill to the native renderer", async () => {
+		const vt = new Vt({ columns: 200, rows: 8 });
+		const history = longHistory(400);
+		vt.present({ history: { id: 1, rows: history, kind: "replay" }, viewport: ["live"], cursor: null });
+		vt.writer.handoff();
+		await drain(vt);
+		expect(vt.transcript()).toEqual([...history.slice(-7), "live"]);
+	});
+
 	it("writes a replay that fits one budget in a single update", () => {
 		const vt = new Vt({ columns: 20, rows: 8 });
 		const mark = vt.writes.length;

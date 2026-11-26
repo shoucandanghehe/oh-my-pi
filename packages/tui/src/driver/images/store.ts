@@ -31,7 +31,8 @@
  *
  * Budget: at most `budget` images are drawn at once, the most recently
  * added ones; older referenced images show their text fallback in the rows
- * the image took, so nothing below moves. Kitty keeps transmitted data
+ * the image took, so nothing below moves. The alternate screen retains
+ * only the Kitty images its rows draw. On the normal screen Kitty keeps transmitted data
  * (so scrollback copies stay visible) for at most `budget` images; the
  * oldest images no longer drawn are freed first. iTerm2 images are not
  * budgeted: they are text cells that stay drawn with the scrollback.
@@ -227,19 +228,31 @@ export class TerminalImages {
 		this.#dirty = true;
 	}
 
-	/**
-	 * The rows `source` takes under `request`, for the current terminal.
-	 * Must run inside a reactive owner (a painter): the image stays
-	 * referenced until that computation reruns or is disposed, and the rows
-	 * depend on the capabilities, the budget and pending SIXEL encodes.
-	 */
-	rows(source: ImageSource, request: ImageRequest): ImageRows {
-		if (!getOwner()) throw new Error("pi-tui: TerminalImages.rows must run inside a painter (a reactive owner)");
-		const caps = this.#capabilities();
+	#fallback(request: ImageRequest, rows = 1): ImageRows {
 		const label =
 			request.maxColumns === undefined ? request.fallback : truncate(request.fallback, request.maxColumns);
+		return {
+			rows: [label, ...Array.from({ length: rows - 1 }, () => RESERVED_ROW)],
+			columns: visibleWidth(label),
+			state: "fallback",
+		};
+	}
+
+	/** Measure a potential placement without holding an image id or starting an encode. */
+	measure(source: ImageSource, request: ImageRequest): ImageRows {
+		const layout = this.#layout(source, request, this.#capabilities());
+		return layout
+			? { rows: reservedRows(layout.box.rows), columns: layout.box.columns, state: "pending" }
+			: this.#fallback(request);
+	}
+
+	#layout(
+		source: ImageSource,
+		request: ImageRequest,
+		caps: TerminalCapabilities,
+	): { box: ImageBox; placeholders: boolean; protocol: NonNullable<TerminalCapabilities["images"]> } | undefined {
 		const protocol = caps.images;
-		if (protocol === null) return { rows: [label], columns: visibleWidth(label), state: "fallback" };
+		if (protocol === null) return;
 		const raster = caps.cell ?? DEFAULT_CELL;
 		const cell = layoutCell(raster, caps.cellAspect);
 		let box = fitImage(source.widthPx, source.heightPx, request, cell, raster);
@@ -251,14 +264,24 @@ export class TerminalImages {
 			}
 		}
 		const placeholders = protocol === "kitty" && this.#placeholders() && kittyPlaceholdersFit(box.columns, box.rows);
-		// Placements and SIXEL/iTerm2 sequences address the screen: nothing else can share their rows.
-		if (request.cells && !placeholders) return { rows: [label], columns: visibleWidth(label), state: "fallback" };
+		if (request.cells && !placeholders) return;
+		return { box, placeholders, protocol };
+	}
+
+	/**
+	 * The rows `source` takes under `request`, for the current terminal.
+	 * Must run inside a reactive owner (a painter): the image stays
+	 * referenced until that computation reruns or is disposed, and the rows
+	 * depend on the capabilities, the budget and pending SIXEL encodes.
+	 */
+	rows(source: ImageSource, request: ImageRequest): ImageRows {
+		if (!getOwner()) throw new Error("pi-tui: TerminalImages.rows must run inside a painter (a reactive owner)");
+		const caps = this.#capabilities();
+		const layout = this.#layout(source, request, caps);
+		if (!layout) return this.#fallback(request);
+		const { box, placeholders, protocol } = layout;
 		const entry = this.#acquire(source);
-		const fallback = (): ImageRows => ({
-			rows: [label, ...Array.from({ length: box.rows - 1 }, () => RESERVED_ROW)],
-			columns: visibleWidth(label),
-			state: "fallback",
-		});
+		const fallback = () => this.#fallback(request, box.rows);
 		if (!entry.live()) return fallback();
 		switch (protocol) {
 			case "kitty": {
@@ -347,24 +370,30 @@ export class TerminalImages {
 			const multiplexer = caps.multiplexer;
 			const ordered = [...this.#entries.values()].sort((a, b) => a.seq - b.seq);
 			const drawn = kittyReferences(rows);
-			if (drawn.size > 0) {
-				for (const entry of ordered) {
-					const placements = drawn.get(entry.id);
-					if (!placements || entry.refs === 0 || !entry.live.peek()) continue;
-					const data = this.#kittyData(entry, false);
-					if (!data) continue;
-					if (!entry.held.has(screen)) {
-						uploads += this.#transmit(entry, data, multiplexer);
-						entry.held.add(screen);
+			for (const entry of ordered) {
+				const placements = drawn.get(entry.id);
+				if (!placements) {
+					// The alternate frame is complete; the main screen may still show the image in scrollback.
+					if (screen === "alternate" && entry.held.delete(screen)) {
+						commands += kittyDelete(entry.id, multiplexer);
+						entry.virtual[screen].clear();
 					}
-					const virtual = entry.virtual[screen];
-					for (const [box, slot] of entry.slots) {
-						if (virtual.has(slot) || !placements.has(slot + 1)) continue;
-						const [columns, rows] = box.split("x").map(Number) as [number, number];
-						if (!kittyPlaceholdersFit(columns, rows)) continue;
-						commands += kittyVirtualPlace({ id: entry.id, placement: slot + 1, columns, rows }, multiplexer);
-						virtual.add(slot);
-					}
+					continue;
+				}
+				if (entry.refs === 0 || !entry.live.peek()) continue;
+				const data = this.#kittyData(entry, false);
+				if (!data) continue;
+				if (!entry.held.has(screen)) {
+					uploads += this.#transmit(entry, data, multiplexer);
+					entry.held.add(screen);
+				}
+				const virtual = entry.virtual[screen];
+				for (const [box, slot] of entry.slots) {
+					if (virtual.has(slot) || !placements.has(slot + 1)) continue;
+					const [columns, rows] = box.split("x").map(Number) as [number, number];
+					if (!kittyPlaceholdersFit(columns, rows)) continue;
+					commands += kittyVirtualPlace({ id: entry.id, placement: slot + 1, columns, rows }, multiplexer);
+					virtual.add(slot);
 				}
 			}
 			this.#trimResidents(ordered, multiplexer);
