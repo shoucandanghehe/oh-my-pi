@@ -81,6 +81,7 @@ import {
 	canCacheTurnEndHandoff,
 	canCacheTurnEndSideTurn,
 } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
+import { usesOpenAIReasoningPrefixBinding } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
@@ -1127,10 +1128,9 @@ export class SessionMaintenance {
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,
 				protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools],
-				// Never re-write summarized-away entries; only flush the whole sent
-				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
+				// Cold caches usually permit deeper pruning, but OpenAI's encrypted reasoning still binds its prefix.
 				keepBoundaryId,
-				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
+				idleFlushMs: usesOpenAIReasoningPrefixBinding(model) ? Number.POSITIVE_INFINITY : PRUNE_IDLE_FLUSH_MS,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
 				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,

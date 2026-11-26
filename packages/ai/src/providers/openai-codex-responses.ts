@@ -151,6 +151,7 @@ import {
 	applyOpenAIServiceTier,
 	applyReasoningSummaryDone,
 	buildResponsesDeltaInput,
+	collectOpenAIResponsesInputTransformations,
 	computerCallMetadata,
 	convertResponsesAssistantMessage,
 	convertResponsesInputContent,
@@ -167,13 +168,13 @@ import {
 	getOpenAIPromptCacheKey,
 	hasExecutableIncompleteResponsesToolCalls,
 	hasResponsesVideoItems,
+	logOpenAIResponsesReasoningRemovals,
 	mapOpenAIResponsesStopReason,
 	modelSupportsVideoRead,
 	normalizeOpenAIPromptCacheKey,
 	pickUnrecordedResponsesToolCalls,
 	populateResponsesUsageFromResponse,
 	parseAssistantMessagePhase,
-	recordResponsesInputTransformations,
 	promoteResponsesToolUseStopReason,
 	type ResponsesCacheWriteTtlDetails,
 	type ResponsesVideoCallIds,
@@ -506,6 +507,8 @@ export interface CodexProviderSessionState extends ProviderSessionState {
 	effortControls: Map<string, OpenAIEffortControlState<ReasoningConfig["effort"]>>;
 	/** Frozen cache-defining root + encoding recorded by the last live main turn per `(baseUrl, model, session)`. */
 	livePrefixes: Map<string, CodexLivePrefix>;
+	/** Reasoning item removals already reported in this provider session. */
+	reportedReasoningRemovalIds: Set<string>;
 }
 
 /** Request classification encoded in Codex turn metadata. */
@@ -2365,6 +2368,7 @@ class CodexStreamProcessor {
 					await this.#settleSteering(false);
 					throw error;
 				}
+				output.inputTransformations = undefined;
 				stream.push({ type: "start", partial: output });
 			}
 		}
@@ -2377,6 +2381,11 @@ class CodexStreamProcessor {
 
 		if (eventType === "response.created") {
 			this.#startSteering(rawEvent);
+			return firstTokenTime;
+		}
+
+		if (eventType === "response.in_progress") {
+			collectOpenAIResponsesInputTransformations(output, rawEvent.response);
 			return firstTokenTime;
 		}
 
@@ -2857,6 +2866,7 @@ class CodexStreamProcessor {
 		runtime.sawTerminalEvent = true;
 		const rawResponse = rawEvent.response;
 		const response = rawResponse && typeof rawResponse === "object" ? rawResponse : undefined;
+		collectOpenAIResponsesInputTransformations(output, response);
 		const responseId = response && "id" in response && typeof response.id === "string" ? response.id : undefined;
 		const usage = response && "usage" in response ? parseCodexResponseUsage(response.usage) : undefined;
 		const serviceTier = response && "service_tier" in response ? parseServiceTier(response.service_tier) : undefined;
@@ -2864,9 +2874,6 @@ class CodexStreamProcessor {
 		const endTurn = response && "end_turn" in response ? response.end_turn : undefined;
 
 		populateResponsesUsageFromResponse(output, usage);
-		if (response && "input_transformations" in response) {
-			recordResponsesInputTransformations(output, response.input_transformations);
-		}
 		recordCodexTurnUsageDiagnostics(runtime.websocketState, usage, output.usage);
 		if (responseId) {
 			output.responseId = responseId;
@@ -3455,6 +3462,11 @@ class CodexStreamProcessor {
 		if (output.stopReason === "aborted" || output.stopReason === "error") {
 			throw new CodexProviderStreamError("Codex response failed", false);
 		}
+
+		logOpenAIResponsesReasoningRemovals(
+			output,
+			this.requestContext.providerSessionState?.reportedReasoningRemovalIds,
+		);
 
 		output.providerPayload = createOpenAIResponsesHistoryPayload(
 			this.model.provider,

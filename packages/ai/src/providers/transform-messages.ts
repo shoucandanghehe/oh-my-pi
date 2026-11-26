@@ -3,8 +3,9 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { usesOpenAIReasoningPrefixBinding } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { CatalogPolicyInputs, ResolvedOpenAICompat, ResolvedOpenAISharedCompat } from "@oh-my-pi/pi-catalog/types";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type {
@@ -1113,7 +1114,10 @@ export function transformMessages<TApi extends Api>(
 
 	const latestSurvivingAssistantIndex = getLatestSurvivingAssistantIndex(messages, model, declaredToolNames);
 	const invalidBoundThinkingAssistantIndexes = new Set<number>();
-	if (model.thinking?.prefixBinding) {
+	// OpenAI checks each native reasoning item against its actual wire prefix. A
+	// transcript rewrite timestamp cannot locate the affected items in a native
+	// snapshot, and foreign thinking demoted to text is not a reasoning item.
+	if (model.thinking?.prefixBinding && !usesOpenAIReasoningPrefixBinding(model)) {
 		let latestRewriteAt = Number.NEGATIVE_INFINITY;
 		for (let index = 0; index < messages.length; index++) {
 			const message = messages[index]!;

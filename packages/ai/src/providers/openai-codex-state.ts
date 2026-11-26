@@ -46,6 +46,7 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 		metadataSessions: new Map(),
 		effortControls: new Map(),
 		livePrefixes: new Map(),
+		reportedReasoningRemovalIds: new Set(),
 		releaseSession: sessionId => {
 			const normalizedSessionId = normalizeOpenAIPromptCacheKey(sessionId);
 			if (!normalizedSessionId) return;
@@ -72,6 +73,7 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 			state.metadataSessions.clear();
 			state.effortControls.clear();
 			state.livePrefixes.clear();
+			state.reportedReasoningRemovalIds.clear();
 		},
 	};
 	return state;
