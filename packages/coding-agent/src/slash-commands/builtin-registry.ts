@@ -248,6 +248,8 @@ async function dispatchBuiltinSlashCommand(
 				runtime.input?.richText ?? parsed.text,
 				runtime.input?.images,
 				runtime.input?.imageLinks,
+				runtime.input?.audios,
+				runtime.input?.audioLinks,
 			);
 		} else {
 			clearSubmittedText(runtime);

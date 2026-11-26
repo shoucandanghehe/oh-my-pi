@@ -28,7 +28,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
-import { createInputContext, pngImage, submitDraft } from "./helpers/tcodingagen16";
+import { createInputContext, pngImage } from "./helpers/tcodingagen16";
 
 type SkillMessage = {
 	customType?: string;
@@ -64,7 +64,6 @@ function createStub(opts: { isStreaming?: boolean; isCompacting?: boolean; loopM
 			setLoopPrompt: vi.fn((_prompt: string) => {}),
 			armLoopAutoSubmit: vi.fn(),
 			handleGoalModeCommand: vi.fn(async (_rest?: string) => {}),
-			queueCompactionMessage: vi.fn(),
 			optimisticSkillMessagePending: false,
 			renderOptimisticSkillMessage: vi.fn(),
 			clearOptimisticSkillMessage: vi.fn(),
@@ -76,11 +75,14 @@ function createStub(opts: { isStreaming?: boolean; isCompacting?: boolean; loopM
 			promptCustomMessage,
 		},
 	});
+	const helpers = new UiHelpers(t.ctx);
+	t.ctx.queueCompactionMessage = (...args) => helpers.queueCompactionMessage(...args);
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
 	const submit = async (text: string) => {
 		t.editor.setText(text);
-		await submitDraft(t.editor, text);
+		t.editor.submit();
+		await controller.waitForSubmissionDispatches();
 	};
 	const followUp = async (text: string) => {
 		t.editor.setText(text);
@@ -108,10 +110,21 @@ describe("InputController skill queue chip metadata", () => {
 
 	it("queues known skill steers during compaction instead of dispatching immediately", async () => {
 		const t = createStub({ isCompacting: true });
-		await t.submit(SKILL_INPUT);
-		expect(t.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined, {
-			richText: [SKILL_INPUT],
-		});
+		const image = pngImage();
+		t.editor.setRichText(
+			["/skill:test-skill inspect ", { type: "image", n: 1, link: "local://skill.png" }],
+			[image],
+			["local://skill.png"],
+		);
+		t.editor.submit();
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.ctx.compactionQueuedMessages).toMatchObject([
+			{
+				richText: ["/skill:test-skill inspect ", { type: "image", n: 1, link: "local://skill.png" }],
+				mode: "steer",
+				images: [image],
+			},
+		]);
 		expect(t.promptCustomMessage).not.toHaveBeenCalled();
 	});
 
@@ -123,9 +136,9 @@ describe("InputController skill queue chip metadata", () => {
 
 		const compacting = createStub({ loopModeEnabled: true, isCompacting: true });
 		await compacting.submit(SKILL_INPUT);
-		expect(compacting.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined, {
-			richText: [SKILL_INPUT],
-		});
+		expect(compacting.ctx.compactionQueuedMessages).toMatchObject([
+			{ text: SKILL_INPUT, richText: [SKILL_INPUT], mode: "steer" },
+		]);
 		for (const t of [idle, compacting]) expect(t.ctx.setLoopPrompt).toHaveBeenCalledWith(SKILL_INPUT);
 	});
 

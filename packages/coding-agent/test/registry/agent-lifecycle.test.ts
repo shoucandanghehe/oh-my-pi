@@ -14,7 +14,7 @@ import {
 	type RegisterInput,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 interface SessionStub {
@@ -148,6 +148,42 @@ describe("AgentLifecycleManager", () => {
 		} finally {
 			unsubscribe();
 		}
+	});
+
+	it("leaves a pane's session live during manual compaction and starts a fresh idle TTL after it", async () => {
+		vi.useFakeTimers();
+		const stub = makeSessionStub();
+		let listener: ((event: AgentSessionEvent) => void) | undefined;
+		let compacting = false;
+		Object.defineProperties(stub.session, {
+			isCompacting: { get: () => compacting },
+			activeToolExecutionUpdates: { value: () => [] },
+			subscribe: {
+				value: (next: typeof listener) => {
+					listener = next;
+					return () => {
+						listener = undefined;
+					};
+				},
+			},
+		});
+		registerIdleSub("Compact-Sub", stub.session);
+		lifecycle.adopt("Compact-Sub", { idleTtlMs: TTL });
+		vi.advanceTimersByTime(TTL - 1);
+		compacting = true;
+		listener?.({ type: "manual_compaction_start" });
+		vi.advanceTimersByTime(2 * TTL);
+		await flushAsync();
+		expect(registry.get("Compact-Sub")?.status).toBe("idle");
+		expect(stub.disposeCalls()).toBe(0);
+		compacting = false;
+		listener?.({ type: "manual_compaction_end", aborted: false });
+		vi.advanceTimersByTime(TTL - 1);
+		await flushAsync();
+		expect(stub.disposeCalls()).toBe(0);
+		vi.advanceTimersByTime(1);
+		await flushAsync();
+		expect(registry.get("Compact-Sub")?.status).toBe("parked");
 	});
 
 	it("parks an idle adopted agent after its TTL; running disarms the timer and idle re-arms it", async () => {

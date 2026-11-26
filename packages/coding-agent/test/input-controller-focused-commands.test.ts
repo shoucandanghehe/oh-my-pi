@@ -20,7 +20,7 @@ import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-co
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { printRows } from "../src/ui/print-rows";
 import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
-import { createInputContext } from "./helpers/tcodingagen16";
+import { createInputContext, submitDraft } from "./helpers/tcodingagen16";
 
 function createFocused<V extends object = object, S extends object = object>(
 	view: V = {} as V,
@@ -57,9 +57,8 @@ function createFocused<V extends object = object, S extends object = object>(
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
 	const submit = async (text: string) => {
-		t.editor.setText(text);
-		t.editor.submit();
-		await controller.waitForSubmissionDispatches();
+		// A focused dispatch belongs to the viewed agent, outside Main's compaction barrier.
+		await submitDraft(t.editor, text);
 	};
 	const mocks = { ...handlers, handleBtwCommand: t.fn.handleBtwCommand, showModelSelector: t.fn.showModelSelector };
 	return { ...t, controller, view: viewSession, mocks, submit };

@@ -20,7 +20,11 @@ const ID_RUNNER = { getCommand: (name: string) => (name === "id" ? { name } : un
 // Drives the real editor submit handler through the builtin slash dispatch path.
 function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: object = {}) {
 	const onInput = vi.fn();
-	const sessionManager = { sessionId: "session-a", getSessionId: () => sessionManager.sessionId };
+	const sessionManager = {
+		sessionId: "session-a",
+		getSessionId: () => sessionManager.sessionId,
+		getLeafId: () => null,
+	};
 	const t = createInputContext({
 		ctx: { sessionManager, onInputCallback: onInput, handleMCPCommand: vi.fn(async () => {}) },
 		session: { isStreaming, messages, prompt: vi.fn(async () => false), ...session },
@@ -32,7 +36,7 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: ob
 	});
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
-	t.ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
+	t.ctx.handleQueueCommand = (...args) => controller.handleQueueCommand(...args);
 	const submit = (text: string) => submitDraft(t.editor, text);
 	const texts = () => onInput.mock.calls.map(call => call[0].text);
 	return { ...t, controller, onInput, sessionManager, submit, texts };
@@ -157,6 +161,16 @@ describe("input controller — slash command history (#3148)", () => {
 		// The secret-bearing command still executes.
 		expect(t.ctx.handleMCPCommand).toHaveBeenCalledWith("/mcp add srv --url http://x --token sk-secret123");
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toEqual(["/hotkeys", "/mcp list"]);
+	});
+
+	it("runs a secret-bearing command immediately on Ctrl+Enter during compaction without saving it", async () => {
+		const t = makeCtx(true, [], { isCompacting: true });
+		const input = "/mcp add srv --url http://x --token sk-secret123";
+		t.editor.setText(input);
+		await t.controller.handleFollowUp();
+		expect(t.ctx.handleMCPCommand).toHaveBeenCalledWith(input);
+		expect(t.addToHistory).not.toHaveBeenCalled();
+		expect(t.ctx.compactionQueuedMessages).toEqual([]);
 	});
 
 	it("executes extension commands without rendering them as user prompts or retaining image drafts", async () => {
