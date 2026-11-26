@@ -64,10 +64,12 @@ import {
 	type AgentViewLoop,
 	type AgentViewRuleSource,
 	type AgentViewSession,
+	type AgentViewToolRenderMetadata,
 	type AgentViewSessionManager,
 	type AgentViewState,
 	isLocalAgentSession,
 	type ToolExecutionUpdateEvent,
+	type ToolStreamUpdateEvent,
 } from "../session/agent-session-handle";
 import type {
 	AgentSessionDisposeOptions,
@@ -118,7 +120,11 @@ import { TokenRateMirror, type TokenRateSnapshot } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
 import {
+	applyWirePatch,
+	captureStreamedToolArgs,
+	meteredDelta,
 	type PublishedSessionState,
+	restoreStreamedToolArgs,
 	type SessionAbortOptions,
 	type SessionEntriesDelta,
 	type SessionHostProtocol,
@@ -128,8 +134,7 @@ import {
 	type SessionRestorableQueue,
 	type SessionRunState,
 	type SessionViewState,
-	applyWirePatch,
-	meteredDelta,
+	type StreamedToolArgs,
 	type TokenRateUpdate,
 	toWireData,
 	type WireStreamUpdate,
@@ -244,6 +249,7 @@ function emptyViewState(): SessionViewState {
 		ephemeralMaxTokensPreservesRequest: false,
 		settings: { base: null, layers: [] },
 		activeToolExecutionUpdates: [],
+		activeToolStreamUpdates: [],
 	};
 }
 
@@ -306,6 +312,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
+	readonly #activeStreamUpdates = new Map<string, ToolStreamUpdateEvent>();
 	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
 	#streamBase: AgentMessage | undefined;
 	readonly #entryObservers = new Set<(entry: SessionEntry) => void>();
@@ -628,6 +635,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return [...this.#activeUpdates.values()];
 	}
 
+	activeToolStreamUpdates(): readonly ToolStreamUpdateEvent[] {
+		return [...this.#activeStreamUpdates.values()];
+	}
+
 	compact(instructions?: string, options?: CompactOptions): Promise<CompactionResult> {
 		return this.#command("compact", instructions, options);
 	}
@@ -811,6 +822,11 @@ export class RemoteAgentSession implements AgentViewSession {
 	 */
 	getToolByName(name: string): AgentTool | undefined {
 		return this.#toolNames.has(name) ? this.#mainAncestor()?.getToolByName(name) : undefined;
+	}
+
+	getToolRenderMetadata(name: string): AgentViewToolRenderMetadata | undefined {
+		const metadata = this.#view.toolRenderMetadata;
+		return metadata && Object.hasOwn(metadata, name) ? metadata[name] : undefined;
 	}
 
 	hasBuiltInTool(name: string): boolean {
@@ -1008,12 +1024,20 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * Bridge only: a watch started; replace the view state with the publisher's
 	 * snapshot and catch the entry list (kept across watches) up with `entries`.
 	 */
-	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot): void {
+	applyView(
+		state: SessionViewState,
+		entries: SessionEntriesDelta | undefined,
+		tokenRate: TokenRateSnapshot,
+		streamArgs?: StreamedToolArgs,
+	): void {
 		if (this.#closed !== undefined) return;
+		this.#state.streamMessage = restoreStreamedToolArgs(this.#state.streamMessage, streamArgs);
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
 		this.#activeUpdates.clear();
 		for (const update of state.activeToolExecutionUpdates) this.#activeUpdates.set(update.toolCallId, update);
+		this.#activeStreamUpdates.clear();
+		for (const update of state.activeToolStreamUpdates) this.#activeStreamUpdates.set(update.toolCallId, update);
 		if (entries) this.applyEntries(entries);
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
@@ -1056,9 +1080,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Bridge only: dispatch one forwarded event to subscribers. */
-	applyEvent(forwarded: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined): void {
+	applyEvent(
+		forwarded: AgentSessionEvent | WireStreamUpdate,
+		tokenRate: TokenRateUpdate | undefined,
+		streamArgs?: StreamedToolArgs,
+	): void {
 		if (this.#closed !== undefined) return;
-		const event = this.#rebuildEvent(forwarded);
+		const event = this.#rebuildEvent(forwarded, streamArgs);
 		this.#trackEvent(event, tokenRate);
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
@@ -1108,15 +1136,23 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#closed = reason;
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
+		this.#activeStreamUpdates.clear();
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
 		this.#entryObservers.clear();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
-	#rebuildEvent(forwarded: AgentSessionEvent | WireStreamUpdate): AgentSessionEvent {
+	#rebuildEvent(
+		forwarded: AgentSessionEvent | WireStreamUpdate,
+		streamArgs: StreamedToolArgs | undefined,
+	): AgentSessionEvent {
 		if ("patch" in forwarded) {
-			const message = applyWirePatch(this.#streamBase, forwarded.patch) as AgentMessage;
+			const previousArgs = captureStreamedToolArgs(this.#streamBase);
+			const args = forwarded.streamArgsPatch
+				? (applyWirePatch(previousArgs, forwarded.streamArgsPatch) as StreamedToolArgs | undefined)
+				: previousArgs;
+			const message = restoreStreamedToolArgs(applyWirePatch(this.#streamBase, forwarded.patch) as AgentMessage, args);
 			this.#streamBase = message;
 			return {
 				type: "message_update",
@@ -1125,12 +1161,24 @@ export class RemoteAgentSession implements AgentViewSession {
 			} as AgentSessionEvent;
 		}
 		switch (forwarded.type) {
-			case "message_start":
-				this.#streamBase = forwarded.message.role === "assistant" ? forwarded.message : undefined;
-				break;
-			case "message_update":
-				this.#streamBase = forwarded.message;
-				break;
+			case "message_start": {
+				const message = restoreStreamedToolArgs(forwarded.message, streamArgs);
+				this.#streamBase = message.role === "assistant" ? message : undefined;
+				return { ...forwarded, message };
+			}
+			case "message_update": {
+				const message = restoreStreamedToolArgs(forwarded.message, streamArgs);
+				this.#streamBase = message;
+				const delta = forwarded.assistantMessageEvent;
+				return {
+					...forwarded,
+					message,
+					assistantMessageEvent:
+						"partial" in delta
+							? { ...delta, partial: restoreStreamedToolArgs(delta.partial, streamArgs) }
+							: delta,
+				};
+			}
 			case "message_end":
 				this.#streamBase = undefined;
 				break;
@@ -1154,12 +1202,17 @@ export class RemoteAgentSession implements AgentViewSession {
 				return;
 			case "message_end":
 				this.#state = { ...this.#state, streamMessage: null };
+				if (event.message.role === "toolResult") this.#activeStreamUpdates.delete(event.message.toolCallId);
 				return;
 			case "tool_execution_update":
 				this.#activeUpdates.set(event.toolCallId, event);
 				return;
+			case "tool_stream_update":
+				this.#activeStreamUpdates.set(event.toolCallId, event);
+				return;
 			case "tool_execution_end":
 				this.#activeUpdates.delete(event.toolCallId);
+				this.#activeStreamUpdates.delete(event.toolCallId);
 				return;
 		}
 	}

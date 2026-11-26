@@ -24,6 +24,18 @@ export function streamingStringKeysForTool(toolName: string, rawInput: boolean):
 		: undefined;
 }
 
+/** Which tool faces consume the raw JSON prefix as well as the parsed arguments. */
+export function toolArgsRevealTarget(toolName: string, rawInput: boolean, tool: unknown): ToolArgsRevealTarget {
+	const hasRenderCall =
+		tool !== null && typeof tool === "object" && "renderCall" in tool && typeof tool.renderCall === "function";
+	return {
+		rawInput,
+		exposeRawPartialJson:
+			rawInput || toolName === "bash" || toolName === "edit" || toolName === "apply_patch" || hasRenderCall,
+		streamingStringKeys: streamingStringKeysForTool(toolName, rawInput),
+	};
+}
+
 /** Single-character JSON escapes that decode to something other than the character itself. */
 const JSON_ESCAPES: Record<string, string> = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
 

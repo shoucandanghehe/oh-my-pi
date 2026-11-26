@@ -66,6 +66,7 @@ import type { SessionEntry } from "../session/session-entries";
 import type { TokenRateSnapshot } from "../utils/token-rate";
 import { isRpcProxy, type RpcServe } from "./rpc";
 import {
+	captureStreamedToolArgs,
 	type PublishedSessionState,
 	SESSION_STATE_READERS as read,
 	type SessionBridgeClient,
@@ -144,7 +145,7 @@ function findQueuedMessage(messages: Iterable<AgentMessage>, id: string): AgentM
 }
 
 /** View state without the event-maintained running tool updates, as diffed between flushes. */
-type DiffedViewState = Omit<SessionViewState, "activeToolExecutionUpdates">;
+type DiffedViewState = Omit<SessionViewState, "activeToolExecutionUpdates" | "activeToolStreamUpdates">;
 
 /** Live objects behind the wire copies of the heavy view fields; an unchanged source reuses its copy. */
 interface ViewSources {
@@ -315,7 +316,12 @@ export class SessionPublisher {
 		}
 		if (!tick || this.#scheduled) this.flush();
 		try {
-			this.#bridge.remote.notify("event", this.#key, this.#wireEvent(event), this.#tokenRateUpdate(event));
+			const forwarded = this.#wireEvent(event);
+			const streamArgs =
+				"patch" in forwarded || (event.type !== "message_update" && event.type !== "message_start")
+					? undefined
+					: captureStreamedToolArgs(event.message);
+			this.#bridge.remote.notify("event", this.#key, forwarded, this.#tokenRateUpdate(event), streamArgs);
 		} catch (error) {
 			// Main may have missed a tok/s update or a stream patch: send both in full with the next event.
 			this.#rateRevision = -1;
@@ -343,6 +349,7 @@ export class SessionPublisher {
 					type: "message_update",
 					assistantMessageEvent: toWireData(delta),
 					patch: diffWireValue(base, event.message) ?? { o: {} },
+					streamArgsPatch: diffWireValue(captureStreamedToolArgs(base), captureStreamedToolArgs(event.message)),
 				};
 			}
 			case "message_end":
@@ -466,8 +473,16 @@ export class SessionPublisher {
 			const state: SessionViewState = {
 				...next,
 				activeToolExecutionUpdates: toWireData([...this.session.activeToolExecutionUpdates()]),
+				activeToolStreamUpdates: toWireData([...this.session.activeToolStreamUpdates()]),
 			};
-			this.#bridge.remote.notify("view", this.#key, state, this.#entriesDelta(), this.#tokenRateSnapshot());
+			this.#bridge.remote.notify(
+				"view",
+				this.#key,
+				state,
+				this.#entriesDelta(),
+				this.#tokenRateSnapshot(),
+				captureStreamedToolArgs(this.session.agent.state.streamMessage),
+			);
 			return;
 		}
 		const patch: Partial<SessionViewState> = {};
@@ -520,6 +535,19 @@ export class SessionPublisher {
 			agentEffort: session.agent.state.thinkingLevel,
 			tools,
 			toolNames: previous && reuse("toolNames") ? previous.toolNames : [...sources.toolNames],
+			toolRenderMetadata: Object.fromEntries(
+				sources.toolNames.flatMap(wireName => {
+					const tool = session.getToolByName(wireName);
+					return tool
+						? [
+								[
+									wireName,
+									{ name: tool.name, label: tool.label, builtIn: session.hasBuiltInTool(tool.name) },
+								] as const,
+							]
+						: [];
+				}),
+			),
 			builtInTools:
 				previous && reuse("toolNames")
 					? previous.builtInTools
