@@ -52,14 +52,12 @@ describe("flushCompactionQueue failure", () => {
 		await tempDir?.remove();
 	});
 
-	/** A session whose first turn is still streaming (a 60 s mock delay the abort cancels). */
-	async function startStreamingSession(): Promise<AgentSession> {
-		const started = Promise.withResolvers<void>();
+	async function createSession(onStreamStart?: () => void): Promise<AgentSession> {
 		const model = createMockModel({
 			responses: [
 				() => {
-					started.resolve();
-					return { content: ["working"], delayMs: 60_000 };
+					onStreamStart?.();
+					return { content: ["working"], delayMs: onStreamStart ? 60_000 : 0 };
 				},
 			],
 		});
@@ -79,9 +77,26 @@ describe("flushCompactionQueue failure", () => {
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 		});
 		session = live;
+		return live;
+	}
+
+	/** A session whose first turn is still streaming (the mock stream's delay is cancelled by abort). */
+	async function startStreamingSession(): Promise<AgentSession> {
+		const started = Promise.withResolvers<void>();
+		const live = await createSession(started.resolve);
 		running = live.prompt("first task");
 		await started.promise;
 		return live;
+	}
+
+	/** Real idle prompt setup claims the turn before it looks up its credential. */
+	function holdSetupFailure(live: AgentSession): () => void {
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(live.modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+			await release.promise;
+			throw new Error("credential lookup failed");
+		});
+		return release.resolve;
 	}
 
 	function flushContext(
@@ -110,12 +125,6 @@ describe("flushCompactionQueue failure", () => {
 			if (++steers === n) throw new Error("delivery failed");
 			await before?.();
 			return steer(text, images, options);
-		});
-	}
-
-	function failPrompt(live: AgentSession) {
-		vi.spyOn(live, "prompt").mockImplementation(async () => {
-			throw new Error("No API key found");
 		});
 	}
 
@@ -154,35 +163,59 @@ describe("flushCompactionQueue failure", () => {
 	});
 
 	it("keeps messages queued after the flush returned when its first prompt fails later", async () => {
-		const live = await startStreamingSession();
-		// The first typed prompt is fire-and-forget; its setup fails only after the flush returns.
-		const setupFails = Promise.withResolvers<void>();
-		const prompted = Promise.withResolvers<void>();
-		vi.spyOn(live, "prompt").mockImplementation(async () => {
-			prompted.resolve();
-			await setupFails.promise;
-			throw new Error("No API key found");
-		});
+		const live = await createSession();
+		const failSetup = holdSetupFailure(live);
 		const queue = typed("typed first", "typed second");
 		// The restore reports the failure last, once the queues are settled.
 		const reported = Promise.withResolvers<void>();
 		const ctx = flushContext(live, queue, () => reported.resolve());
 
 		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
-		await prompted.promise;
 		expect(live.getQueuedMessages().steering).toEqual(["typed second"]);
 
 		await live.sendUserMessage("queued afterwards", { deliverAs: "followUp" });
-		setupFails.resolve();
+		failSetup();
 		await reported.promise;
 		expect(ctx.compactionQueuedMessages).toEqual(queue);
 		// The flush took back its own delivered message, not the one queued after it.
-		expectQueues(live, [], ["queued afterwards"]);
+		expect(live.getQueuedMessages().steering).toEqual([]);
+		expect(live.getQueuedMessages().followUp).toEqual(["queued afterwards"]);
 	});
 
-	it("stops delivering and takes back the rest when the first prompt fails mid-delivery", async () => {
+	it("does not let a later steer overtake the first while its session admission is deferred", async () => {
 		const live = await startStreamingSession();
-		failPrompt(live);
+
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		live.setDeferredExtensionLoader(async () => {
+			entered.resolve();
+			await release.promise;
+		});
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "typed first", mode: "steer" },
+			{ text: "typed second", mode: "steer" },
+		];
+		const ctx = flushContext(live, typed, () => {});
+		const firstQueued = Promise.withResolvers<void>();
+		const off = live.subscribe(event => {
+			if (event.type === "queue_update" && event.steering.includes("typed first")) firstQueued.resolve();
+		});
+
+		const flushing = new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		await entered.promise;
+		await live.followUp("unrelated input");
+		release.resolve();
+		await Promise.all([flushing, firstQueued.promise]);
+		off();
+
+		expect(ctx.compactionQueuedMessages).toEqual([]);
+		expect(live.getQueuedMessages().steering).toEqual(["typed first", "typed second"]);
+		expect(live.getQueuedMessages().followUp).toEqual(["unrelated input"]);
+	});
+
+	it("keeps an extension prompt queued during the rest delivery when the first prompt fails", async () => {
+		const live = await createSession();
+		const failSetup = holdSetupFailure(live);
 		const gate = gateSteer(live);
 		const queue = typed("typed first", "typed second", "typed third");
 		const reported = Promise.withResolvers<void>();
@@ -190,13 +223,12 @@ describe("flushCompactionQueue failure", () => {
 
 		const flushing = new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
 		await gate.started;
-		await reported.promise;
-		// An extension queues its own prompt in the window before the rest delivery finishes.
 		await fromExtension(live);
+		failSetup();
+		await reported.promise;
 		gate.release();
 		await flushing;
 
-		// The batch is back in the compaction queue once, and none of it stays in the session queue.
 		expect(ctx.compactionQueuedMessages).toEqual(queue);
 		expectQueues(live, [], ["from the extension"]);
 	});
