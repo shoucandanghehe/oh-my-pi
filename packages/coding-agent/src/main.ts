@@ -3,7 +3,8 @@ import * as path from "node:path";
 import * as os from "node:os";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { AudioContent, Model } from "@oh-my-pi/pi-ai";
+import { resolveModelRoute } from "@oh-my-pi/pi-catalog/media-capabilities";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, hasFsCode, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
@@ -150,7 +151,12 @@ import type { RestoreOutcome } from "./task/restore";
 import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnabled } from "./telemetry-export";
 import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
-import { automaticThinkingLevel, concreteThinkingLevel, parseConfiguredThinkingLevel } from "./thinking/levels";
+import {
+	automaticThinkingLevel,
+	concreteThinkingLevel,
+	parseConfiguredThinkingLevel,
+	toReasoningEffort,
+} from "./thinking/levels";
 import type { LspStartupServerInfo } from "./tools";
 import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
@@ -489,6 +495,7 @@ export async function submitInteractiveInput(
 			await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
 				...(input.richText && { richText: input.richText }),
 				images: input.images,
+				audios: input.audios,
 				imageLinks: input.imageLinks,
 				optimistic: true,
 				propagateErrors: true,
@@ -725,7 +732,7 @@ async function runInteractiveMode(
 	eventBus?: EventBus,
 	subagentEventBus?: EventBus,
 	initialMessage?: string,
-	initialImages?: ImageContent[],
+	initialImages?: FileProcessor.ProcessedFiles["images"],
 	initialCommandStart?: number,
 	joinLink?: string,
 	startDeferredStartupWork?: (mode: InteractiveMode) => void,
@@ -2398,28 +2405,6 @@ export async function runRootCommand(
 		if (autoPrintNeedsArgPrompt && initialArgs.messages.length === 0 && initialArgs.fileArgs.length === 0) {
 			exitWithoutTerminal();
 		}
-		const processedFiles =
-			initialArgs.fileArgs.length > 0
-				? await logger.time("processFileArguments", () => {
-						const { processFileArguments } = require("./cli/file-processor") as typeof FileProcessor;
-						return processFileArguments(initialArgs.fileArgs, {
-							autoResizeImages: !cfgImagesNoAutoResize.get(settingsInstance),
-						});
-					})
-				: undefined;
-		const {
-			initialMessage,
-			initialImages,
-			initialAudios,
-			commandStart: initialCommandStart,
-		} = buildInitialMessage({
-			parsed: initialArgs,
-			fileText: processedFiles?.text,
-			fileImages: processedFiles?.images,
-			fileAudios: processedFiles?.audios,
-			stdinContent: pipedInput,
-		});
-
 		const showStartupSplash = shouldShowStartupSplash({
 			configured: cfgStartupShowSplash.get(settingsInstance),
 			motion: cfgMotionResolved.get(settingsInstance).effects,
@@ -2512,6 +2497,32 @@ export async function runRootCommand(
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
 		}
 		if (!isInteractive) session.validateRetryFallbackChains();
+
+		const processedFiles =
+			initialArgs.fileArgs.length > 0
+				? await logger.time("processFileArguments", () => {
+						const { processFileArguments } = require("./cli/file-processor") as typeof FileProcessor;
+						return processFileArguments(initialArgs.fileArgs, {
+							autoResizeImages: !cfgImagesNoAutoResize.get(settingsInstance),
+							route: session.model
+								? resolveModelRoute(session.model, toReasoningEffort(session.thinkingLevel))
+								: undefined,
+							session: session.sessionManager,
+						});
+					})
+				: undefined;
+		const {
+			initialMessage,
+			initialImages,
+			initialAudios,
+			commandStart: initialCommandStart,
+		} = buildInitialMessage({
+			parsed: initialArgs,
+			fileText: processedFiles?.text,
+			fileImages: processedFiles?.images,
+			fileAudios: processedFiles?.audios,
+			stdinContent: pipedInput,
+		});
 
 		const sessionToolNames = session.getAllToolNames();
 		try {

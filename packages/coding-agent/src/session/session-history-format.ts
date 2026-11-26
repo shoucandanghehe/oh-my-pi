@@ -164,9 +164,7 @@ export function contentToText(content: string | readonly UserContentBlock[]): st
 	const parts: string[] = [];
 	for (const block of content) {
 		if (block.type === "text") parts.push(block.text);
-		else if (block.type === "audio") parts.push("[audio]");
-		else if (block.type === "video") parts.push("[video]");
-		else parts.push("[image]");
+		else parts.push(`[${block.type}]`);
 	}
 	return parts.join("\n");
 }

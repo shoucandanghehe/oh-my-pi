@@ -22,7 +22,13 @@ const QUESTION = "what is in this image?";
 const DESCRIPTION = "a single red pixel";
 
 const vision = sonnet();
-const textOnly: Model = { ...vision, id: "text-only-switch-test", input: ["text"] };
+const textOnly: Model = {
+	...vision,
+	id: "text-only-switch-test",
+	input: ["text"],
+	vendorInput: ["text"],
+	toolResultInput: ["text"],
+};
 
 function text(message: Message): string {
 	if (typeof message.content === "string") return message.content;

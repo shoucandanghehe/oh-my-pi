@@ -6,10 +6,9 @@
  * so the agent doesn't need to read them manually.
  */
 import * as fs from "node:fs/promises";
-import path from "node:path";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { AudioError, formatAudioDetails, prepareAudioContent } from "./audio";
-import { audioMimeForPath, isAudioPath } from "./audio-preview";
+import * as path from "node:path";
+import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { resolveModelRoute } from "@oh-my-pi/pi-catalog/media-capabilities";
 import type { EditStore } from "@oh-my-pi/pi-natives";
 import { countNewlines, formatAge, formatBytes, isProbablyBinary, readImageMetadata } from "@oh-my-pi/pi-utils";
 import { splitMentionNamespace } from "../autocomplete/mentions/parse";
@@ -23,6 +22,9 @@ import {
 	truncateHead,
 	truncateHeadBytes,
 } from "../tools/streaming-output";
+import { AudioError, formatAudioDetails, prepareAudioContent } from "./audio";
+import { audioMimeForPath, isAudioPath } from "./audio-preview";
+import { inlineFileMediaMimeType } from "./media-file";
 import { formatDimensionNote, resizeImage } from "./image-resize";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "./markit";
 import { VideoError, buildVideoContactSheetPng, formatVideoDetails, probeVideo, videoMimeForPath } from "./video";
@@ -38,7 +40,7 @@ const DEFAULT_DIR_LIMIT = 500;
 // Avoid OOM when users @mention very large files. Above these limits we skip
 // auto-reading and only include the path in the message.
 const MAX_AUTO_READ_TEXT_BYTES = 5 * 1024 * 1024; // 5MB
-const MAX_AUTO_READ_IMAGE_BYTES = 25 * 1024 * 1024; // 25MB
+const MAX_AUTO_READ_MEDIA_BYTES = 25 * 1024 * 1024; // 25MB
 
 function isMentionBoundary(text: string, index: number): boolean {
 	if (index === 0) return true;
@@ -193,6 +195,8 @@ export function extractFileMentions(text: string): string[] {
  */
 export interface FileMentionOptions {
 	autoResizeImages?: boolean;
+	/** Effective model for the selected effort, including its resolved wire ID. */
+	model?: Model;
 	useHashLines?: boolean;
 	snapshotStore?: EditStore;
 	keepMediaFile?: (
@@ -210,6 +214,8 @@ export async function generateFileMentionMessages(
 	if (filePaths.length === 0) return [];
 
 	const autoResizeImages = options?.autoResizeImages ?? true;
+	const model = options?.model;
+	const route = model ? resolveModelRoute(model, undefined, model.requestModelId) : undefined;
 
 	const files: FileMentionMessage["files"] = [];
 
@@ -230,8 +236,10 @@ export async function generateFileMentionMessages(
 
 			const imageMetadata = await readImageMetadata(absolutePath);
 			const mimeType = imageMetadata?.mimeType;
+			const ext = path.extname(absolutePath).toLowerCase();
+			const mediaMimeType = inlineFileMediaMimeType(ext, route);
 			if (mimeType) {
-				if (stat.size > MAX_AUTO_READ_IMAGE_BYTES) {
+				if (stat.size > MAX_AUTO_READ_MEDIA_BYTES) {
 					files.push({
 						path: resolvedPath,
 						content: `(skipped auto-read: too large, ${formatBytes(stat.size)})`,
@@ -267,40 +275,34 @@ export async function generateFileMentionMessages(
 				continue;
 			}
 
-			if (isAudioPath(absolutePath)) {
-				try {
-					const kept = await options?.keepMediaFile?.(absolutePath, "audio");
-					const prepared = await prepareAudioContent(absolutePath, {
-						signal: options?.signal,
-						sourcePath: kept?.url ?? absolutePath,
-					});
-					const details = formatAudioDetails(
-						resolvedPath,
-						prepared.meta,
-						stat.size,
-						audioMimeForPath(absolutePath),
-					);
+			if (mediaMimeType) {
+				if (stat.size > MAX_AUTO_READ_MEDIA_BYTES) {
 					files.push({
 						path: resolvedPath,
-						content: details,
-						audio: prepared.audio,
-					});
-				} catch (error) {
-					const reason = error instanceof AudioError ? error.message : "audio attachment failed";
-					files.push({
-						path: resolvedPath,
-						content: `(skipped auto-read: ${reason})`,
+						content: `(skipped auto-read: too large, ${formatBytes(stat.size)})`,
 						byteSize: stat.size,
-						skippedReason: "binary",
+						skippedReason: "tooLarge",
 					});
+					continue;
 				}
+				const buffer = await fs.readFile(absolutePath);
+				if (buffer.length === 0) {
+					continue;
+				}
+
+				const data = buffer.toBase64();
+				const image = mediaMimeType.startsWith("audio/")
+					? { type: "audio" as const, mimeType: mediaMimeType, data }
+					: { type: "video" as const, mimeType: mediaMimeType, data };
+				files.push({ path: resolvedPath, content: "", image });
 				continue;
 			}
 
-			if (isVideoPath(absolutePath)) {
+			const audioPath = isAudioPath(absolutePath);
+			if (audioPath || isVideoPath(absolutePath)) {
 				try {
-					const meta = await probeVideo(absolutePath, options?.signal);
-					if (!meta.videoCodec && meta.audioCodec) {
+					const meta = audioPath ? undefined : await probeVideo(absolutePath, options?.signal);
+					if (!meta || (!meta.videoCodec && meta.audioCodec)) {
 						const kept = await options?.keepMediaFile?.(absolutePath, "audio");
 						const prepared = await prepareAudioContent(absolutePath, {
 							signal: options?.signal,
@@ -356,7 +358,12 @@ export async function generateFileMentionMessages(
 						},
 					});
 				} catch (error) {
-					const reason = error instanceof VideoError ? error.message : "video preview failed";
+					const reason =
+						error instanceof AudioError || error instanceof VideoError
+							? error.message
+							: audioPath
+								? "audio attachment failed"
+								: "video preview failed";
 					files.push({
 						path: resolvedPath,
 						content: `(skipped auto-read: ${reason})`,
@@ -376,7 +383,6 @@ export async function generateFileMentionMessages(
 				});
 				continue;
 			}
-			const ext = path.extname(absolutePath).toLowerCase();
 			if (CONVERTIBLE_EXTENSIONS.has(ext)) {
 				const result = await convertFileWithMarkit(absolutePath, options?.signal);
 				if (options?.signal?.aborted) {

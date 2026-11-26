@@ -5,6 +5,8 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent, Model, ModelSpec, VideoReferenceContent } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { resolveModelRoute } from "@oh-my-pi/pi-catalog/media-capabilities";
+import { processFileArguments } from "@oh-my-pi/pi-coding-agent/cli/file-processor";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -16,6 +18,8 @@ import { VideoReadTool } from "@oh-my-pi/pi-coding-agent/tools/video-read";
 import { formatAtomChip } from "@oh-my-pi/pi-coding-agent/atoms";
 import { buildAtomHovercard } from "@oh-my-pi/pi-coding-agent/ui/transcript/atom-hovercard";
 import { AUDIO_WAVEFORM_BINS, AudioError, prepareAudioContent } from "@oh-my-pi/pi-coding-agent/utils/audio";
+import { generateFileMentionMessages } from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
+import { videoPreviewSource } from "@oh-my-pi/pi-coding-agent/utils/video-preview";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { persistSessionMediaFile, resolveSessionMediaPath } from "@oh-my-pi/pi-coding-agent/utils/media-file";
 import { findMediaBinary, runFfmpeg } from "@oh-my-pi/pi-coding-agent/utils/video";
@@ -267,6 +271,42 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		const emptyPath = path.join(tmpDir, "empty.wav");
 		await Bun.write(emptyPath, new Uint8Array(0));
 		await expect(prepareAudioContent(emptyPath)).rejects.toBeInstanceOf(AudioError);
+	});
+
+	test("keeps Responses recordings and video sources without also submitting the native MP4 or an extra preview", async () => {
+		const session = { getArtifactsDir: () => artifactsDir, getSessionId: () => "sess-files" };
+		const cli = await processFileArguments([avVideoPath, wavAudioPath], {
+			route: resolveModelRoute(astraModel),
+			session,
+			autoResizeImages: false,
+		});
+		expect(cli.images).toHaveLength(1);
+		const [preview] = cli.images;
+		expect(preview.type === "image" && videoPreviewSource(preview)).toBe(avVideoPath);
+		expect(cli.audios).toMatchObject([
+			{ type: "audio", mimeType: "audio/wav", sourcePath: expect.stringMatching(/^local:\/\/attached-audio-/) },
+		]);
+		expect(cli.audios[0].durationSeconds).toBeGreaterThan(1.5);
+
+		const mentions = await generateFileMentionMessages(["clip.mp4", "tone.wav"], tmpDir, {
+			model: astraModel,
+			autoResizeImages: false,
+			keepMediaFile: (p, kind) => persistSessionMediaFile(p, kind, session),
+		});
+		const [message] = convertToLlm(mentions, astraModel);
+		expect(message).toMatchObject({
+			role: "user",
+			content: [
+				{ type: "text" },
+				{
+					type: "video",
+					videoId: expect.stringMatching(/^vid_m_/),
+					sourcePath: expect.stringMatching(/^local:\/\/attached-video-/),
+					preview: { type: "image" },
+				},
+				{ type: "audio", data: (await fsp.readFile(wavAudioPath)).toString("base64") },
+			],
+		});
 	});
 
 	test("ReadTool returns AudioContent / VideoContent on gpt-6.3-astra and degrades cleanly on earlier models", async () => {

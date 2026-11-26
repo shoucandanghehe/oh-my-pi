@@ -1,38 +1,44 @@
 import { $env } from "@oh-my-pi/pi-utils";
-import type { Api, AudioContent, ImageContent, Model, TextContent, UserContentBlock } from "../types";
+import { ValidationError } from "../error/validation";
+import type { Api, AudioContent, ImageContent, Model, TextContent, UserContentBlock, VideoContent } from "../types";
 
 export const NON_VISION_IMAGE_PLACEHOLDER = "[image omitted: model does not support vision]";
 export const NON_AUDIO_PLACEHOLDER = "[audio omitted: model does not support audio]";
 export const NON_VIDEO_PLACEHOLDER = "[video omitted: model does not support video]";
 
+/** Chat/Gemini accept inline bytes, never the client-side video_read handle. */
+export function inlineMediaBlock(
+	block: UserContentBlock,
+	supportsAudio: boolean,
+): TextContent | ImageContent | AudioContent | VideoContent {
+	if (block.type === "video" && "videoId" in block) {
+		return block.preview ?? { type: "text", text: NON_VIDEO_PLACEHOLDER };
+	}
+	if (block.type === "audio" && block.sourcePath && !supportsAudio) {
+		return { type: "text", text: NON_AUDIO_PLACEHOLDER };
+	}
+	return block;
+}
+
 /**
- * Replace unsupported media with fallbacks: video degrades to a contact sheet
- * when available, and audio degrades to a note unless the caller handles it.
- * Returns the original array if no blocks need replacing.
+ * Flatten `audio` and `video` blocks for providers that only speak text + images:
+ * source-backed audio and video references have fallbacks; inline bytes must
+ * not silently disappear even when invoked outside the stream preflight.
  */
 export function flattenFallbackMediaBlocks(
 	content: ReadonlyArray<UserContentBlock>,
-): ReadonlyArray<TextContent | ImageContent>;
-export function flattenFallbackMediaBlocks(
-	content: ReadonlyArray<UserContentBlock>,
-	preserveAudio: true,
-): ReadonlyArray<TextContent | ImageContent | AudioContent>;
-export function flattenFallbackMediaBlocks(
-	content: ReadonlyArray<UserContentBlock>,
-	preserveAudio = false,
-): ReadonlyArray<TextContent | ImageContent | AudioContent> {
-	if (!content.some(block => block.type === "video" || (!preserveAudio && block.type === "audio"))) {
-		return content as ReadonlyArray<TextContent | ImageContent | AudioContent>;
+	unsupported?: (type: "audio" | "video") => string,
+): ReadonlyArray<TextContent | ImageContent> {
+	if (!content.some(block => block.type === "audio" || block.type === "video")) {
+		return content as ReadonlyArray<TextContent | ImageContent>;
 	}
-	const out: Array<TextContent | ImageContent | AudioContent> = [];
+	const out: Array<TextContent | ImageContent> = [];
 	for (const block of content) {
-		if (block.type === "video") {
-			out.push(block.preview ?? { type: "text", text: NON_VIDEO_PLACEHOLDER });
-		} else if (block.type === "audio" && !preserveAudio) {
-			out.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
-		} else {
-			out.push(block);
+		const part = inlineMediaBlock(block, false);
+		if (part.type === "audio" || part.type === "video") {
+			throw new ValidationError(unsupported?.(part.type) ?? `Model does not support ${part.type} input`);
 		}
+		out.push(part);
 	}
 	return out;
 }
@@ -72,10 +78,11 @@ export function joinTextWithImagePlaceholder(text: string, omittedImages: boolea
  * misconfigured provider descriptors or user model entries (e.g. text-only
  * DashScope Qwen SKUs, DeepSeek models) whose endpoints reject `image_url`.
  */
-export function isOpenAICompletionsVisionSupported(model: Model<"openai-completions" | "openrouter">): boolean {
-	if (!model.input.includes("image")) return false;
-	if (model.compat.stripImageInput) return false;
-	return true;
+export function isOpenAICompletionsVisionSupported(
+	model: Model<"openai-completions" | "openrouter">,
+	input = model.input,
+): boolean {
+	return input.includes("image") && !model.compat.stripImageInput;
 }
 
 /**
@@ -91,10 +98,11 @@ export function isOpenAICompletionsVisionSupported(model: Model<"openai-completi
  * or gate on the wire (for example the `omp models` table) read this
  * predicate; declared capability reads `model.input`.
  */
-export function sendsImageInputOnWire(model: Model<Api>): boolean {
-	if (model.transport === "pi-native") return model.input.includes("image");
-	if (isGuardedCompletionsTransport(model)) return isOpenAICompletionsVisionSupported(model);
-	return model.input.includes("image");
+export function sendsImageInputOnWire(model: Model<Api>, input = model.input): boolean {
+	if (model.transport !== "pi-native" && isGuardedCompletionsTransport(model)) {
+		return isOpenAICompletionsVisionSupported(model, input);
+	}
+	return input.includes("image");
 }
 
 /** True for the transports that encode through the Chat Completions guard. */

@@ -948,10 +948,24 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 			if (family.suppressWhenOff) thinking.suppressWhenOff = true;
 		}
 
-		const input: ("text" | "image" | "audio")[] = [];
-		if (memberSpecs.some(spec => spec.input.includes("text"))) input.push("text");
-		if (memberSpecs.some(spec => spec.input.includes("image"))) input.push("image");
-		if (memberSpecs.some(spec => spec.input.includes("audio"))) input.push("audio");
+		const vendorInputByWireModel = Object.fromEntries(
+			rawPresent.map((id, index) => {
+				const spec = memberSpecs[index];
+				return [id, [...(spec.vendorInput ?? spec.input)]];
+			}),
+		);
+		// Preserve-absent effort routes target a backing id discovery did not
+		// return (e.g. a bare-only family that keeps the absent -thinking
+		// target). Seed those routed ids from the primary present member so a
+		// selected effort does not resolve to an empty capability set and drop
+		// supported media.
+		const primaryVendorInput = [...(memberSpecs[0].vendorInput ?? memberSpecs[0].input)];
+		for (const effortKey in routing) {
+			const target = routing[effortKey as Effort | "off"];
+			if (target !== undefined && !(target in vendorInputByWireModel)) {
+				vendorInputByWireModel[target] = [...primaryVendorInput];
+			}
+		}
 
 		// `cursorMaxMode` gates the `max_mode` request flag. The collapsed row
 		// otherwise inherits `memberSpecs[0]`, so a family whose max-mode member
@@ -966,11 +980,11 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 			id: family.id,
 			name: family.name,
 			reasoning,
-			input,
 			contextWindow: maxOrNull(memberSpecs.map(spec => spec.contextWindow)),
 			maxTokens: maxOrNull(memberSpecs.map(spec => spec.maxTokens)),
 			...(cursorMaxMode === undefined ? {} : { cursorMaxMode }),
 			...(cursorMaxModeRoutes === undefined ? {} : { cursorMaxModeRoutes }),
+			vendorInputByWireModel,
 		};
 		if (memberSpecs.some(spec => spec.isProviderDefault === true)) {
 			collapsed.isProviderDefault = true;
@@ -987,6 +1001,9 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 				: undefined;
 		const defaultWireId = preferredDefault ?? rawPresent.find(id => !retired?.has(id)) ?? rawPresent[0];
 		if (defaultWireId === undefined) continue;
+		const defaultVendorInput = vendorInputByWireModel[defaultWireId];
+		collapsed.input = [...defaultVendorInput];
+		collapsed.vendorInput = [...defaultVendorInput];
 		if (defaultWireId === family.id) {
 			if (usedAbsentEffortRoute) {
 				collapsed.requestModelId = defaultWireId;

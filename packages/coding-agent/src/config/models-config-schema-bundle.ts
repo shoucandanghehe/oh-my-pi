@@ -132,6 +132,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"strictResponsesPairing?": "boolean",
 		"supportsImageDetailOriginal?": "boolean",
 		"supportsConfigurationUpdate?": "boolean",
+		"supportsMidConversationToolChanges?": "boolean",
 		"supportsSteering?": "boolean",
 		"uncachedInstructions?": "boolean",
 		"stripImageInput?": "boolean",

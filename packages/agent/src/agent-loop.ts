@@ -6,12 +6,12 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type ApiKeyResolution,
-	type AudioContent,
 	type ComputerAction,
 	type ComputerSafetyCheck,
 	type Context,
 	EventStream,
 	isApiKeyResolver,
+	type MediaContent,
 	type Model,
 	resolveApiKeyOnce,
 	seedApiKeyResolver,
@@ -27,7 +27,6 @@ import {
 	toolWireSchema,
 	withRequestServiceTier,
 	type UserMessage,
-	type VideoReferenceContent,
 	type VideoMetadataWireOutput,
 	type VideoReadFrameOptions,
 	type VideoReadMediaWireOutput,
@@ -62,6 +61,7 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
+import { resolveModelRoute, withResolvedModelRoute } from "@oh-my-pi/pi-catalog/media-capabilities";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
@@ -712,24 +712,12 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 		if (block.type === "text" && typeof (block as { text?: unknown }).text === "string") {
 			content.push({ type: "text", text: sanitizeText((block as { text: string }).text) });
 		} else if (
-			block.type === "image" &&
-			typeof (block as { data?: unknown }).data === "string" &&
-			typeof (block as { mimeType?: unknown }).mimeType === "string"
+			typeof block.mimeType === "string" &&
+			(((block.type === "image" || block.type === "audio" || block.type === "video") &&
+				typeof block.data === "string") ||
+				(block.type === "video" && typeof block.videoId === "string" && typeof block.sourcePath === "string"))
 		) {
-			content.push(block as { type: "image"; data: string; mimeType: string });
-		} else if (
-			block.type === "audio" &&
-			typeof (block as { data?: unknown }).data === "string" &&
-			typeof (block as { mimeType?: unknown }).mimeType === "string"
-		) {
-			content.push(block as AudioContent);
-		} else if (
-			block.type === "video" &&
-			typeof (block as { videoId?: unknown }).videoId === "string" &&
-			typeof (block as { sourcePath?: unknown }).sourcePath === "string" &&
-			typeof (block as { mimeType?: unknown }).mimeType === "string"
-		) {
-			content.push(block as VideoReferenceContent);
+			content.push(block as MediaContent);
 		} else {
 			invalidBlocks++;
 		}
@@ -2151,7 +2139,7 @@ async function emitHarmonyAudit(
 	);
 }
 
-interface PreparedProviderCall {
+interface PreparedProviderCall extends Pick<AgentLoopConfig, "reasoning" | "disableReasoning"> {
 	model: Model;
 	context: Context;
 	promptToolWireTools: Context["tools"];
@@ -2244,7 +2232,7 @@ function openLiveSteering(
 			const userMessages: UserMessage[] = [];
 			for (const message of converted) {
 				if (message.role !== "user") return undefined;
-				if (typeof message.content !== "string" && message.content.some(part => part.type === "image")) {
+				if (typeof message.content !== "string" && message.content.some(part => part.type !== "text")) {
 					return undefined;
 				}
 				userMessages.push(message);
@@ -2260,9 +2248,15 @@ async function prepareProviderCall(
 	signal: AbortSignal | undefined,
 	laps?: Laps,
 ): Promise<PreparedProviderCall> {
-	const model = config.getModel?.() ?? config.model;
+	const baseModel = config.getModel?.() ?? config.model;
 	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
 	const pruneToolDescriptions = config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions;
+	// A retry's effort override is consumed on read. Route and dispatch must
+	// share that one reading, even if preparation yields to a settings change.
+	const reasoning = config.getReasoning?.() ?? config.reasoning;
+	const disableReasoning = config.getDisableReasoning?.() ?? config.disableReasoning;
+	const route = resolveModelRoute(baseModel, disableReasoning ? undefined : reasoning);
+	const model = withResolvedModelRoute(baseModel, route);
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
@@ -2331,7 +2325,7 @@ async function prepareProviderCall(
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
 	laps?.lap("finishContextMs");
-	return { model, context: llmContext, promptToolWireTools, ownedDialect, laps };
+	return { model, context: llmContext, reasoning, disableReasoning, promptToolWireTools, ownedDialect, laps };
 }
 
 /**
@@ -2359,8 +2353,7 @@ async function streamAssistantResponse(
 
 	const streamFunction = streamFn || streamSimple;
 
-	const dynamicReasoning = config.getReasoning?.();
-	const dynamicDisableReasoning = config.getDisableReasoning?.();
+	const { reasoning: effectiveReasoning, disableReasoning: effectiveDisableReasoning } = providerCall;
 	// `getServiceTier` is authoritative when present (replaces the static tier
 	// for both the wire request and telemetry), so callers can scope priority
 	// per model without touching the shared session `serviceTier`.
@@ -2408,8 +2401,6 @@ async function streamAssistantResponse(
 		harmonyRetryAttempt > 0 && config.temperature !== undefined ? config.temperature + 0.05 : config.temperature;
 	// Owned tool calling sends no native tools, so any tool_choice would error.
 	const effectiveToolChoice = ownedDialect ? undefined : (hostToolChoice ?? forcedToolChoice ?? config.toolChoice);
-	const effectiveReasoning = dynamicReasoning ?? config.reasoning;
-	const effectiveDisableReasoning = dynamicDisableReasoning ?? config.disableReasoning;
 	// `getCwd` is read once per LLM call so a mid-run session move (`/move`) reaches
 	// workspace-scoped provider discovery; falls back to the static `cwd` when unset.
 	const effectiveCwd = config.getCwd?.() ?? config.cwd;

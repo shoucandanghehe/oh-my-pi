@@ -17,7 +17,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { legacyTextToRichText } from "../../../atoms";
 import { readArgsCollapseIntoGroup } from "../../../session/transcript/read-tool-group";
-import { imageContent, textContent } from "../../../session/transcript/transcript-entry";
+import { imageContent, userMessageDisplayText } from "../../../session/transcript/transcript-entry";
 import "../../tools";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { UserMessage } from "../../transcript/messages/user-message";
@@ -42,7 +42,7 @@ function TurnBlocks(props: {
 }): JSXNode {
 	const [message, ...results] = props.messages;
 	if (message?.role === "user") {
-		const richText = message.richText ?? legacyTextToRichText(textContent(message.content, "\n"));
+		const richText = message.richText ?? legacyTextToRichText(userMessageDisplayText(message.content, "\n"));
 		return <UserMessage model={{ richText, images: imageContent(message.content), promptZones: false }} />;
 	}
 	if (message?.role !== "assistant") return null;

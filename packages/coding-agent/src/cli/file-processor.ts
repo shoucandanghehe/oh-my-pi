@@ -1,15 +1,17 @@
 /**
- * Process @file CLI arguments into text, document content, and image attachments
+ * Process @file CLI arguments into text, documents, and native media attachments
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, VideoContent } from "@oh-my-pi/pi-ai";
+import type { ResolvedModelRoute } from "@oh-my-pi/pi-catalog/types";
 import { getProjectDir, isEnoent, readImageMetadata } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { resolveReadPath } from "../tools/path-utils";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
+import { inlineFileMediaMimeType, type MediaFileSession, persistSessionMediaFile } from "../utils/media-file";
 import {
 	VideoError,
 	buildVideoContactSheetPng,
@@ -28,20 +30,23 @@ const MAX_CLI_IMAGE_BYTES = 25 * 1024 * 1024; // 25MB
 
 export interface ProcessedFiles {
 	text: string;
-	images: ImageContent[];
+	/** Images (including tagged previews) and native byte attachments, in CLI argument order. */
+	images: (ImageContent | AudioContent | VideoContent)[];
 	audios: AudioContent[];
 }
 
 export interface ProcessFileOptions {
 	/** Whether to auto-resize images to 2000x2000 max. Default: true */
 	autoResizeImages?: boolean;
+	route?: ResolvedModelRoute;
+	session?: MediaFileSession;
 }
 
-/** Process @file arguments into text, document content, and image attachments */
+/** Process @file arguments into text, document content, and media attachments. */
 export async function processFileArguments(fileArgs: string[], options?: ProcessFileOptions): Promise<ProcessedFiles> {
 	const autoResizeImages = options?.autoResizeImages ?? true;
 	let text = "";
-	const images: ImageContent[] = [];
+	const images: ProcessedFiles["images"] = [];
 	const audios: AudioContent[] = [];
 
 	for (const fileArg of fileArgs) {
@@ -57,24 +62,15 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		const imageMetadata = await readImageMetadata(absolutePath);
 		const mimeType = imageMetadata?.mimeType;
 		const ext = path.extname(absolutePath).toLowerCase();
-		if (isAudioPath(absolutePath)) {
+		const mediaMimeType = inlineFileMediaMimeType(ext, options?.route);
+		const audioPath = isAudioPath(absolutePath);
+		if (!mediaMimeType && (audioPath || isVideoPath(absolutePath))) {
 			try {
-				const prepared = await prepareAudioContent(absolutePath, { sourcePath: absolutePath });
-				audios.push(prepared.audio);
-				const details = formatAudioDetails(absolutePath, prepared.meta, stat.size, audioMimeForPath(absolutePath));
-				text += `<file name="${absolutePath}">\n${details}\n</file>\n`;
-			} catch (error) {
-				const reason = error instanceof AudioError ? error.message : "audio attachment failed";
-				text += `<file name="${absolutePath}">(skipped: ${reason})</file>\n`;
-			}
-			continue;
-		}
-		if (isVideoPath(absolutePath)) {
-			try {
-				const meta = await probeVideo(absolutePath);
-				if (!meta.videoCodec && meta.audioCodec) {
+				const meta = audioPath ? undefined : await probeVideo(absolutePath);
+				if (!meta || (!meta.videoCodec && meta.audioCodec)) {
+					const kept = await persistSessionMediaFile(absolutePath, "audio", options?.session);
 					const prepared = await prepareAudioContent(absolutePath, {
-						sourcePath: absolutePath,
+						sourcePath: kept?.url ?? absolutePath,
 						mimeType: audioMimeForPath(absolutePath),
 					});
 					audios.push(prepared.audio);
@@ -101,12 +97,17 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 				const details = formatVideoDetails(absolutePath, meta, stat.size, videoMimeForPath(absolutePath));
 				text += `<file name="${absolutePath}">\n${details}\nPreview grid: ${sheet.thumbs} frames (${sheet.cols}x${sheet.rows})\n</file>\n`;
 			} catch (error) {
-				const reason = error instanceof VideoError ? error.message : "video preview failed";
+				const reason =
+					error instanceof AudioError || error instanceof VideoError
+						? error.message
+						: audioPath
+							? "audio attachment failed"
+							: "video preview failed";
 				text += `<file name="${absolutePath}">(skipped: ${reason})</file>\n`;
 			}
 			continue;
 		}
-		const maxBytes = mimeType ? MAX_CLI_IMAGE_BYTES : MAX_CLI_TEXT_BYTES;
+		const maxBytes = mimeType || mediaMimeType ? MAX_CLI_IMAGE_BYTES : MAX_CLI_TEXT_BYTES;
 		if (stat.size > maxBytes) {
 			console.error(
 				chalk.yellow(`Warning: Skipping file contents (too large: ${formatBytes(stat.size)}): ${absolutePath}`),
@@ -169,6 +170,13 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			} else {
 				text += `<file name="${absolutePath}"></file>\n`;
 			}
+		} else if (mediaMimeType) {
+			images.push({
+				type: mediaMimeType.startsWith("audio/") ? "audio" : "video",
+				mimeType: mediaMimeType,
+				data: buffer.toBase64(),
+			});
+			text += `<file name="${absolutePath}"></file>\n`;
 		} else if (CONVERTIBLE_EXTENSIONS.has(ext)) {
 			const result = await convertFileWithMarkit(absolutePath);
 			if (result.ok) {

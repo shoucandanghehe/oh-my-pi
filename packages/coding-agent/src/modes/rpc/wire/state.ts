@@ -292,14 +292,31 @@ export const stateDefs = {
 	RemoveQueuedMessageResult: {
 		removed: "boolean",
 		"images?": doc("ImageContent[]", "The removed message's images, so the client can restore them with its text."),
+		"audio?": "AudioContent[]",
+		"video?": "VideoContent[]",
 		"imagesDropped?": doc(
 			"boolean",
 			"Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened.",
 		),
+		"audioDropped?": doc(
+			"boolean",
+			"Only ever `true`: the audio exceeded the transport limit and was omitted; the removal still happened.",
+		),
+		"videoDropped?": doc(
+			"boolean",
+			"Only ever `true`: the video exceeded the transport limit and was omitted; the removal still happened.",
+		),
 	},
 	PromoteQueuedMessageResult: { promoted: "boolean" },
 	RestoredQueuedMessage: doc(
-		{ text: "string", "richText?": "unknown", "images?": "ImageContent[]", "audios?": "AudioContent[]" },
+		{
+			text: "string",
+			"richText?": "unknown",
+			"images?": "ImageContent[]",
+			"audio?": "AudioContent[]",
+			"audios?": doc("AudioContent[]", "Legacy spelling of `audio` on restored queue entries."),
+			"video?": "VideoContent[]",
+		},
 		"Queued user content withdrawn from the queue, as the editor would restore it.",
 	),
 	AbortAndRestoreQueueResult: doc(
@@ -312,7 +329,7 @@ export const stateDefs = {
 			),
 			"truncated?": doc(
 				"boolean",
-				"Only ever `true`: even the text-only result exceeded the limit, so only an oldest-first prefix is listed.",
+				"Only ever `true`: the remaining result exceeded the limit, so only an oldest-first prefix is listed.",
 			),
 		},
 		"User-authored queued input withdrawn before the abort, oldest first.",

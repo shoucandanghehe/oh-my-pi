@@ -1,11 +1,11 @@
-/** `legacy`: the rows a tool's render hooks draw (`term.parts`), padded inside the custom-tool box. */
+/** `legacy`: rows drawn by a tool's render hooks (`term.parts`), followed by its result media markers. */
 import { isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { paintRows } from "../../extensions/render-output";
 import type { LegacyTerm, ToolRenderPart } from "../../tools/legacy";
 import { tint, tintRow } from "./default";
-import { defineToolLook, toolProps } from "./look";
+import { defineToolLook, resultMediaRows, toolProps } from "./look";
 
 /** The rows of a tool's drawn parts at `width`. */
 export function legacyPartRows(cx: PaintContext, parts: readonly ToolRenderPart[], width: number): string[] {
@@ -19,6 +19,7 @@ function paintLegacy(node: UiNode, cx: PaintContext): Block {
 	const width = cx.width;
 	const inner = term?.boxed ? Math.max(1, width - 2) : width;
 	const lines = legacyPartRows(cx, term?.parts ?? [], inner);
+	lines.push(...resultMediaRows(node, cx, inner));
 	if (lines.length === 0) return EMPTY_BLOCK;
 	if (!term?.boxed) return { rows: lines };
 	const key = tint(toolProps(node));

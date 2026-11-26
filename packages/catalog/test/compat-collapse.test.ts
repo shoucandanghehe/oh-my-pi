@@ -79,6 +79,25 @@ const collapseDevin = (rawIds: readonly string[]) =>
 	);
 const wire = (spec: ModelSpec, effort: Effort | undefined) => resolveWireModelId(buildModel(spec), effort);
 
+it("seeds preserved but absent wire routes from the present member's vendor input", () => {
+	const spec = pairSpec("model", { input: ["text", "image"] });
+	const [collapsed] = collapseVariants([spec], {
+		table: {
+			families: [
+				{
+					id: "model",
+					name: "model",
+					members: ["model", "model-thinking"],
+					routing: { high: "model-thinking" },
+					thinking: PAIR_THINKING,
+					preserveAbsentEffortRoutes: true,
+				},
+			],
+		},
+	});
+	expect(collapsed?.thinking?.effortRouting?.high).toBe("model-thinking");
+	expect(collapsed?.vendorInputByWireModel?.["model-thinking"]).toEqual(["text", "image"]);
+});
 describe("stripThinkingVariantSuffix", () => {
 	it.each([
 		["kimi-k2-thinking", "kimi-k2"],

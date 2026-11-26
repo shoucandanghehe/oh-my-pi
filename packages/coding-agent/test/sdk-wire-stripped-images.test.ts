@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
 import { testModel } from "./helpers/t-model-3";
+import { assistantMsg } from "./utilities";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const OMITTED = "[image omitted: the active model does not support image input]";
@@ -23,6 +25,72 @@ function sseContent(text: string): Response {
 
 describe("session image replacement on a wire that strips images", () => {
 	afterEach(() => vi.restoreAllMocks());
+
+	it("keeps images for a vision effort even when the family defaults to text only", async () => {
+		await using kit = new LeanSessionKit("pi-wire-routed-images-", { keys: ["test"] });
+		const bodies = captureFetchBodies();
+		const session = await kit.start({
+			settings: Settings.isolated({ "compaction.enabled": false, "images.describeForTextModels": false }),
+			model: testModel({
+				id: "family",
+				reasoning: true,
+				compat: { thinkingFormat: "openai" },
+				thinking: {
+					mode: "effort",
+					efforts: [Effort.Low, Effort.High],
+					effortRouting: { low: "family-low", high: "family-high" },
+				},
+				vendorInputByWireModel: { "family-low": ["text"], "family-high": ["text", "image"] },
+			}),
+			thinkingLevel: Effort.High,
+		});
+
+		await session.sendUserMessage([
+			{ type: "text", text: QUESTION },
+			{ type: "image", data: PNG_1X1, mimeType: "image/png" },
+		]);
+		const request = bodies.find(body => body.includes(QUESTION));
+		expect(request).toContain('"model":"family-high"');
+		expect(request).toContain('"type":"image_url"');
+
+		session.setThinkingLevel(Effort.Low);
+		await session.sendUserMessage("Revisit the previous screenshot");
+		const replay = bodies.find(body => body.includes("Revisit the previous screenshot"));
+		expect(replay).toContain('"model":"family-low"');
+		expect(replay).toContain(OMITTED);
+		expect(replay).not.toContain('"type":"image_url"');
+	});
+
+	it("keeps tool-only vision within the image budget while omitting user images", async () => {
+		await using kit = new LeanSessionKit("pi-wire-tool-images-", { keys: ["test"] });
+		const bodies = captureFetchBodies();
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		const image = { type: "image", data: PNG_1X1, mimeType: "image/png" } as const;
+		sessionManager.appendMessage({ role: "user", content: [image], timestamp: 1 });
+		sessionManager.appendMessage({
+			...assistantMsg(""),
+			content: [{ type: "toolCall", id: "call-1", name: "read", arguments: {} }],
+			stopReason: "toolUse",
+		});
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [image, image],
+			isError: false,
+			timestamp: 3,
+		});
+		const session = await kit.start({
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false, "images.describeForTextModels": false }),
+			model: { ...testModel({ id: "tool-vision", imageCountBudget: 1 }), toolResultInput: ["text", "image"] },
+		});
+
+		await session.sendUserMessage("Compare the tool screenshots");
+		const request = bodies.find(body => body.includes("Compare the tool screenshots"));
+		expect(request).toContain(OMITTED);
+		expect(request?.match(/"type":"image_url"/g) ?? []).toHaveLength(1);
+	});
 
 	it("replaces history images with text before the provider transforms run", async () => {
 		await using kit = new LeanSessionKit("pi-wire-stripped-images-", { keys: ["fireworks"] });

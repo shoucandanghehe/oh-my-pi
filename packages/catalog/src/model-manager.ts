@@ -11,7 +11,7 @@ import {
 	isBundledModelSlice,
 } from "./models";
 import { TimeBasedCostShape } from "./pricing";
-import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
+import { type Api, type InputModality, type Model, modelKind, type ModelSpec, type Provider } from "./types";
 import { isRecord } from "./utils";
 
 /** Cache age after which a discovered roster is stale, unless a manager sets `cacheTtlMs`. */
@@ -768,15 +768,32 @@ function mergeDynamicModel<TApi extends Api>(
 	// images to a now text-only route.
 	const endpointChanged = existingModel.baseUrl !== dynamicModel.baseUrl;
 	const dynamicInputAuthoritative = endpointChanged || authority.input;
-	const supportsImage = dynamicInputAuthoritative
-		? dynamicModel.input.includes("image")
-		: existingModel.input.includes("image") || dynamicModel.input.includes("image");
-	const supportsAudio = dynamicInputAuthoritative
-		? dynamicModel.input.includes("audio")
-		: existingModel.input.includes("audio") || dynamicModel.input.includes("audio");
-	const mergedInput: ("text" | "image" | "audio")[] = ["text"];
-	if (supportsImage) mergedInput.push("image");
-	if (supportsAudio) mergedInput.push("audio");
+	const dynamicVendorInput = dynamicModel.vendorInput ?? dynamicModel.input;
+	const existingVendorInput = existingModel.vendorInput ?? existingModel.input;
+	const vendorInput = dynamicInputAuthoritative
+		? dynamicVendorInput
+		: (["text", "image", "audio", "video"] as const).filter(
+				modality => existingVendorInput.includes(modality) || dynamicVendorInput.includes(modality),
+			);
+	// A per-wire entry wins over vendorInput during request preflight. Refresh
+	// the reported member without carrying evidence across deployments.
+	let vendorInputByWireModel = dynamicModel.vendorInputByWireModel;
+	if (!endpointChanged && existingModel.vendorInputByWireModel) {
+		if (authority.input) {
+			vendorInputByWireModel = {
+				...existingModel.vendorInputByWireModel,
+				[dynamicModel.requestModelId ?? dynamicModel.id]: dynamicVendorInput,
+				...vendorInputByWireModel,
+			};
+		} else {
+			vendorInputByWireModel ??= existingModel.vendorInputByWireModel;
+		}
+	}
+	const inputModalities = new Set<InputModality>(vendorInput);
+	const input: InputModality[] = ["text"];
+	for (const modality of ["image", "audio", "video"] as const) {
+		if (inputModalities.has(modality)) input.push(modality);
+	}
 	// Providers with authoritative reasoning metadata must not regain a
 	// stale bundled dial after explicitly reporting no reasoning. Others
 	// retain the additive fallback for discovery that omits capabilities.
@@ -833,7 +850,9 @@ function mergeDynamicModel<TApi extends Api>(
 		// `buildModel` re-derives a provisional ladder from the merged evidence;
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
 		thinking: thinking?.unverified ? undefined : thinking,
-		input: mergedInput,
+		input,
+		vendorInput: [...vendorInput],
+		vendorInputByWireModel,
 		cost: {
 			input: preferDiscoveryCost(dynamicModel.cost.input, existingModel.cost.input, authority.cost),
 			output: preferDiscoveryCost(dynamicModel.cost.output, existingModel.cost.output, authority.cost),
@@ -940,7 +959,7 @@ const ModelSpecShape = type({
 	// Providers such as Azure resolve the deployment endpoint at request time.
 	baseUrl: "string",
 	"reasoning?": "boolean | undefined",
-	input: "('text' | 'image' | 'audio')[] > 0",
+	input: "('text' | 'image' | 'audio' | 'video')[] > 0",
 	cost: FiniteTokenCost.and({
 		"timeBased?": TimeBasedCostShape.or("undefined"),
 		"longContext?": FiniteTokenCost.and({ inputThreshold: "number > 0" }).or("undefined"),

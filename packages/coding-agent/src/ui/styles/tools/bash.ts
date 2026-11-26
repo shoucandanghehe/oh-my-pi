@@ -30,7 +30,7 @@ import {
 	statusLine,
 	tailRows,
 } from "./frame";
-import { defineToolLook, isExpanded, toolProps } from "./look";
+import { defineToolLook, isExpanded, resultMediaRows, toolProps } from "./look";
 import { shellVizRows } from "./shell-viz";
 import { toolCommandRows } from "./tool-command";
 
@@ -147,6 +147,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	const limit = Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS);
 	if (shown.length > 0 && outputLines.length > 0) shown.push("");
 	shown.push(...(expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width))));
+	shown.push(...resultMediaRows(node, cx, frameInner(width)));
 	if (term.warning) shown.push(theme.fg("warning", bracketed(theme, term.warning)));
 	const stats = (term.stats ?? []).map(stat => statText(theme, stat));
 	if (term.liveClock) {

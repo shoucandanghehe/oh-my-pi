@@ -4476,8 +4476,7 @@ function hashCursorParts(parts: string | readonly UserContentBlock[], seed: numb
 	for (const item of parts) {
 		hash = Bun.hash(item.type, hash);
 		if (item.type === "text") hash = Bun.hash(item.text, hash);
-		else if (item.type === "image" || item.type === "audio")
-			hash = Bun.hash(item.data, Bun.hash(item.mimeType, hash));
+		else if ("data" in item) hash = Bun.hash(item.data, Bun.hash(item.mimeType, hash));
 		else hash = Bun.hash(item.videoId, Bun.hash(item.sourcePath, Bun.hash(item.mimeType, hash)));
 	}
 	return hash;
@@ -4728,14 +4727,13 @@ type CursorUserContent = string | UserContentBlock[];
 /** A user message's text: a string trimmed, text parts joined by newlines. */
 function userContentText(content: CursorUserContent): string {
 	if (typeof content === "string") return content.trim();
-	return content
-		.filter((c): c is TextContent => c.type === "text")
-		.map(c => c.text)
+	return flattenFallbackMediaBlocks(content)
+		.flatMap(item => (item.type === "text" && item.text ? [item.text] : []))
 		.join("\n");
 }
 
 function hasImages(content: CursorUserContent): boolean {
-	return typeof content !== "string" && content.some(item => item.type === "image");
+	return typeof content !== "string" && flattenFallbackMediaBlocks(content).some(item => item.type === "image");
 }
 
 type CursorRootPromptContentPart = { type: "text"; text: string } | { type: "image"; image: string; mediaType: string };
@@ -4748,10 +4746,12 @@ function buildCursorRootPromptContent(content: CursorUserContent): CursorRootPro
 		if (item.type === "text") {
 			const text = item.text.trim();
 			if (text) parts.push({ type: "text", text });
-		} else if (isUnresolvedBlobRef(item.data) && !item.url) {
-			parts.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
 		} else {
-			parts.push({ type: "image", image: `data:${item.mimeType};base64,${item.data}`, mediaType: item.mimeType });
+			if (isUnresolvedBlobRef(item.data) && !item.url) {
+				parts.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
+			} else {
+				parts.push({ type: "image", image: `data:${item.mimeType};base64,${item.data}`, mediaType: item.mimeType });
+			}
 		}
 	}
 	return parts;
@@ -4764,7 +4764,7 @@ function cursorUserContentKey(content: CursorUserContent): string {
 		hash.update(item.type);
 		if (item.type === "text") {
 			hash.update(item.text);
-		} else if (item.type === "image" || item.type === "audio") {
+		} else if ("data" in item) {
 			hash.update(item.mimeType);
 			hash.update(item.data);
 		} else {
@@ -5231,7 +5231,7 @@ export function buildCursorHistoryForTest(
 }
 
 function createCursorUserMessage(content: CursorUserContent, text: string, messageId = crypto.randomUUID()) {
-	const selectedImages = (typeof content === "string" ? [] : content)
+	const selectedImages = (typeof content === "string" ? [] : flattenFallbackMediaBlocks(content))
 		.filter((item): item is ImageContent => item.type === "image")
 		.map(image =>
 			create(proto.SelectedImageSchema, {

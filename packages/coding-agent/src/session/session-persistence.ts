@@ -10,9 +10,10 @@ import {
 	isBlobRef,
 	isImageDataUrl,
 } from "./blob-store";
-import type { FileEntry } from "./session-entries";
 import { SHAKE_DELTA_TYPE } from "./compaction/types";
+import type { FileEntry, SessionMessageEntry } from "./session-entries";
 
+/** Legacy journal cutoffs for SHAKE replay. New writes keep text intact. */
 export const MAX_PERSIST_CHARS = 500_000;
 export const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large content]";
 /** Minimum base64 length to externalize to blob store (skip tiny inline images) */
@@ -33,7 +34,7 @@ export function persistedPrefixLength(value: string): number {
 	return last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
 }
 
-/** Exact on-disk form of a generic unsigned text field, including surrogate-safe clipping. */
+/** Legacy on-disk form of an unsigned text field, including surrogate-safe clipping. */
 export function persistedText(value: string): string {
 	if (value.length <= MAX_PERSIST_CHARS) return value;
 	return `${value.slice(0, persistedPrefixLength(value))}${TRUNCATION_NOTICE}`;
@@ -44,77 +45,34 @@ export function isPersistenceTruncatedString(value: unknown): value is string {
 	return typeof value === "string" && value.endsWith(TRUNCATION_NOTICE);
 }
 
-export function isImageBlock(value: unknown): value is { type: "image"; data: string; mimeType?: string } {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"type" in value &&
-		(value as { type?: string }).type === "image" &&
-		"data" in value &&
-		typeof (value as { data?: string }).data === "string"
-	);
-}
-
-function isAudioBlock(value: unknown): value is { type: "audio"; data: string; mimeType?: string } {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"type" in value &&
-		(value as { type?: string }).type === "audio" &&
-		"data" in value &&
-		typeof (value as { data?: string }).data === "string"
-	);
-}
-
-function isImageMimeType(value: unknown): value is string {
-	return typeof value === "string" && value.toLowerCase().startsWith("image/");
-}
-
-function isAudioMimeType(value: unknown): value is string {
-	return typeof value === "string" && value.toLowerCase().startsWith("audio/");
-}
-
-export function isImageDataPayload(value: unknown): value is { data: string; mimeType?: string } {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"data" in value &&
-		typeof (value as { data?: string }).data === "string" &&
-		(isImageBlock(value) ||
-			isAudioBlock(value) ||
-			("mimeType" in value &&
-				(isImageMimeType((value as { mimeType?: unknown }).mimeType) ||
-					isAudioMimeType((value as { mimeType?: unknown }).mimeType))))
-	);
-}
-
 /**
- * True when an image or audio payload sits in a persistence position whose base64 is
- * externalized to the blob store instead of truncated as a generic string: a
- * `content` image/audio block, a `VideoContent.preview` block, an `images[]`/`audios[]`
- * entry, or a snapcompact frame under `frames[]`. The eager load path uses the same
- * position check but deliberately leaves snapcompact frames as references for lazy
- * context rebuilding.
+ * Media slots shared by the writer and loader. File mentions may use the legacy
+ * `image` slot for any inline media. A video reference holds only a `preview`
+ * image; snapcompact `frames` stay as references until context rebuilding.
  */
-export function isExternalizableImagePosition(
+export function isExternalizableMediaPosition(
 	value: unknown,
 	key: string | undefined,
 ): value is { data: string; mimeType?: string } {
-	if (!isImageDataPayload(value)) return false;
+	if (typeof value !== "object" || value === null || !("data" in value) || typeof value.data !== "string")
+		return false;
+	const type = "type" in value ? value.type : undefined;
+	const typed = type === "image" || type === "audio" || type === "video";
+	if (key === TEXT_CONTENT_KEY) return typed;
+	if (key === "preview") return type === "image";
+	if (key === "audio") return type === "audio";
+	if (key !== "image" && key !== "images" && key !== "audios" && key !== SNAPCOMPACT_FRAMES_KEY) return false;
 	return (
-		(key === TEXT_CONTENT_KEY && (isImageBlock(value) || isAudioBlock(value))) ||
-		(key === "preview" && isImageBlock(value)) ||
-		key === "images" ||
-		key === "audios" ||
-		key === SNAPCOMPACT_FRAMES_KEY
+		typed ||
+		("mimeType" in value && typeof value.mimeType === "string" && /^(?:image|audio|video)\//i.test(value.mimeType))
 	);
 }
 
-function shouldExternalizeImagePayload(
+function shouldExternalizeMediaPayload(
 	value: unknown,
 	key: string | undefined,
 ): value is { data: string; mimeType?: string } {
-	if (!isExternalizableImagePosition(value, key)) return false;
+	if (!isExternalizableMediaPosition(value, key)) return false;
 	if (isBlobRef(value.data) || value.data.length < BLOB_EXTERNALIZE_THRESHOLD) return false;
 	return true;
 }
@@ -328,7 +286,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 	) {
 		return { ...obj, result: externalizeImagePayloadSync(blobStore, obj, obj.result, undefined) };
 	}
-	if (shouldExternalizeImagePayload(obj, key)) {
+	if (shouldExternalizeMediaPayload(obj, key)) {
 		return { ...obj, data: externalizeImagePayloadSync(blobStore, obj, obj.data, obj.mimeType) };
 	}
 	// Signed content is bound to its exact bytes: a truncated `thinking`/`text`/
@@ -394,7 +352,8 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 			if (key === "thinkingSignature" || key === "thoughtSignature" || key === "textSignature") {
 				return obj;
 			}
-			return persistedText(obj);
+			const limit = Math.max(0, MAX_PERSIST_CHARS - TRUNCATION_NOTICE.length);
+			return `${truncateString(obj, limit)}${TRUNCATION_NOTICE}`;
 		}
 		return obj;
 	}
@@ -468,24 +427,11 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 	if (obj === null || obj === undefined) return false;
 	if (typeof obj === "string") {
-		if (
-			obj.length > MAX_PERSIST_CHARS &&
-			key !== "thinkingSignature" &&
-			key !== "thoughtSignature" &&
-			key !== "textSignature"
-		)
-			return true;
-		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) return true;
-		return false;
+		return (key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj));
 	}
 	if (Array.isArray(obj)) {
 		for (const item of obj) {
-			if (
-				item !== null && typeof item === "object"
-					? persistenceNodeNeedsRewrite(item, key)
-					: persistenceNodeNeedsRewrite(item, key)
-			)
-				return true;
+			if (persistenceNodeNeedsRewrite(item, key)) return true;
 		}
 		return false;
 	}
@@ -505,7 +451,7 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 				return true;
 			}
 		}
-		if (shouldExternalizeImagePayload(obj, key)) return true;
+		if (shouldExternalizeMediaPayload(obj, key)) return true;
 		if (isAtomicPersistenceNode(obj, key)) return false;
 		for (const childKey in obj) {
 			if (!Object.hasOwn(obj, childKey)) continue;
@@ -674,38 +620,31 @@ function stripReplayedReasoningSignatures(entry: FileEntry): FileEntry {
 }
 
 /**
- * Spilled MCP text already includes the rendered structured payload in its
- * artifact. Keep the live object for eval, but omit the duplicate from the
- * serialized top-level tool result. Never mutate the in-memory message.
+ * Project provider replay data, spilled MCP payloads and transient wait widgets
+ * for both original messages and revisions. Keep the live object intact.
  */
 function stripSpilledMcpStructuredContent(entry: FileEntry): FileEntry {
 	if (entry.type !== "message" || entry.message.role !== "toolResult") return entry;
 	const details = entry.message.details;
-	if (
-		!isRecord(details) ||
-		typeof details.serverName !== "string" ||
-		typeof details.mcpToolName !== "string" ||
-		!Object.hasOwn(details, "structuredContent") ||
-		!isRecord(details.meta) ||
-		!isRecord(details.meta.truncation) ||
-		typeof details.meta.truncation.artifactId !== "string" ||
-		details.meta.truncation.artifactId.length === 0
-	) {
-		return entry;
-	}
+	if (!isRecord(details)) return entry;
+	const jobs =
+		entry.message.toolName === "wait" && Array.isArray(details.jobs) ? stripWaitBashWidgets(details.jobs) : undefined;
+	const spilled =
+		typeof details.serverName === "string" &&
+		typeof details.mcpToolName === "string" &&
+		Object.hasOwn(details, "structuredContent") &&
+		isRecord(details.meta) &&
+		isRecord(details.meta.truncation) &&
+		isNonEmptyString(details.meta.truncation.artifactId);
+	if (!jobs && !spilled) return entry;
 	const persistedDetails = { ...details };
-	delete persistedDetails.structuredContent;
+	if (jobs) persistedDetails.jobs = jobs;
+	if (spilled) delete persistedDetails.structuredContent;
 	return { ...entry, message: { ...entry.message, details: persistedDetails } };
 }
 
 /** Bash widgets can include text from tapped pipes and redirected files, not just tool output. */
-function stripWaitBashWidgets(entry: FileEntry): FileEntry {
-	if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "wait") {
-		return entry;
-	}
-	const details = entry.message.details;
-	if (!isRecord(details) || !Array.isArray(details.jobs)) return entry;
-	const jobs: readonly unknown[] = details.jobs;
+function stripWaitBashWidgets(jobs: readonly unknown[]): unknown[] | undefined {
 	let persistedJobs: unknown[] | undefined;
 	for (let i = 0; i < jobs.length; i++) {
 		const job = jobs[i];
@@ -713,16 +652,20 @@ function stripWaitBashWidgets(entry: FileEntry): FileEntry {
 		const { widget: _widget, ...persistedJob } = job;
 		(persistedJobs ??= jobs.slice())[i] = persistedJob;
 	}
-	if (!persistedJobs) return entry;
-	return { ...entry, message: { ...entry.message, details: { ...details, jobs: persistedJobs } } };
+	return persistedJobs;
 }
 
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
 	if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) return entry;
-	const projected = externalizeCursorHistoryRecords(
-		stripWaitBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
-		blobStore,
-	);
+	let projected = entry;
+	if (entry.type === "message") {
+		projected = projectMessageForPersistence(entry, blobStore);
+	} else if (entry.type === "context_revision" && Array.isArray(entry.revisions)) {
+		const revisions = entry.revisions.map(revision =>
+			revision?.type === "message" ? projectMessageForPersistence(revision, blobStore) : revision,
+		);
+		if (revisions.some((revision, index) => revision !== entry.revisions[index])) projected = { ...entry, revisions };
+	}
 	try {
 		return persistEntryForPersistence(projected, blobStore);
 	} catch (error) {

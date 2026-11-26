@@ -96,6 +96,7 @@ import type {
 	ChatCompletionContentPartImage,
 	ChatCompletionContentPartInputAudio,
 	ChatCompletionContentPartText,
+	ChatCompletionContentPartVideo,
 	ChatCompletionMessageFunctionToolCall,
 	ChatCompletionMessageParam,
 	ChatCompletionMistralThinkingPart,
@@ -143,6 +144,7 @@ import {
 	type OpenAIPromptCacheOptions,
 	type OpenAIRequestSetup,
 	type OpenAIStrictToolsState,
+	openAIAudioFormat,
 	parseAzureDeploymentNameMap,
 	readOpenRouterRawMetadata,
 	resolveOpenAICompatPolicy,
@@ -166,7 +168,7 @@ import {
 import {
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
-	flattenFallbackMediaBlocks,
+	inlineMediaBlock,
 	NON_AUDIO_PLACEHOLDER,
 	NON_VISION_IMAGE_PLACEHOLDER,
 } from "./vision-guard";
@@ -540,19 +542,6 @@ function normalizeMistralToolId(id: string, isMistral: boolean): string {
 // #1488). The default route forwards `delta.content` (including DSML
 // envelope leaks) which `MarkupHealingScanner` heals into a structured call
 // client-side.
-function resolveOpenAICompletionsRoutingEffort(
-	model: Model<"openai-completions">,
-	effort: Effort | undefined,
-): Effort | undefined {
-	if (!effort) return undefined;
-	if (model.thinking?.efforts.includes(effort)) return effort;
-	const compatMappedEffort = model.compat.reasoningEffortMap?.[effort] as Effort | undefined;
-	if (compatMappedEffort && model.thinking?.efforts.includes(compatMappedEffort)) return compatMappedEffort;
-	const thinkingMappedEffort = model.thinking?.effortMap?.[effort] as Effort | undefined;
-	if (thinkingMappedEffort && model.thinking?.efforts.includes(thinkingMappedEffort)) return thinkingMappedEffort;
-	return effort;
-}
-
 function resolveOpenAICompletionsModelId(
 	model: Model<"openai-completions">,
 	options: OpenAICompletionsOptions | undefined,
@@ -562,8 +551,7 @@ function resolveOpenAICompletionsModelId(
 	// entries) pin via `requestModelId`; everything else serializes `model.id`.
 	const requestedEffort =
 		options?.reasoning && !options.disableReasoning && model.reasoning ? (options.reasoning as Effort) : undefined;
-	const effort = resolveOpenAICompletionsRoutingEffort(model, requestedEffort);
-	const wireId = resolveWireModelId(model, effort);
+	const wireId = resolveWireModelId(model, requestedEffort);
 	return applyWireModelIdTransform(wireId, model.compat.wireModelIdMode, options?.openrouterVariant);
 }
 
@@ -2676,17 +2664,9 @@ function convertCompletionsAudio(
 	supportsAudio: boolean,
 ): ChatCompletionContentPartInputAudio | ChatCompletionContentPartText {
 	if (!supportsAudio) return { type: "text", text: NON_AUDIO_PLACEHOLDER };
-	switch (audio.mimeType.toLowerCase()) {
-		case "audio/wav":
-		case "audio/x-wav":
-		case "audio/wave":
-			return { type: "input_audio", input_audio: { data: audio.data, format: "wav" } };
-		case "audio/mpeg":
-		case "audio/mp3":
-			return { type: "input_audio", input_audio: { data: audio.data, format: "mp3" } };
-		default:
-			return { type: "text", text: "[audio omitted: Chat Completions requires WAV or MP3]" };
-	}
+	const format = openAIAudioFormat(audio.mimeType);
+	if (!format) throw new AIError.ValidationError(`Unsupported OpenAI Chat audio input: ${audio.mimeType}`);
+	return { type: "input_audio", input_audio: { data: audio.data, format } };
 }
 
 export function convertMessages(
@@ -2804,18 +2784,16 @@ export function convertMessages(
 			} else {
 				const content: ChatCompletionContentPart[] = [];
 				let omittedImages = false;
-				for (const item of flattenFallbackMediaBlocks(msg.content, true)) {
+				for (const block of msg.content) {
+					const item = inlineMediaBlock(block, supportsAudio);
 					if (item.type === "text") {
 						const text = item.text.toWellFormed();
 						if (text.trim().length === 0) continue;
-						content.push({
-							type: "text",
-							text,
-						} satisfies ChatCompletionContentPartText);
-					} else if (item.type === "audio") {
-						content.push(convertCompletionsAudio(item, supportsAudio));
-					} else if (supportsImages) {
-						if (isUnresolvedBlobRef(item.data) && !item.url) {
+						content.push({ type: "text", text } satisfies ChatCompletionContentPartText);
+					} else if (item.type === "image") {
+						if (!supportsImages) {
+							omittedImages = true;
+						} else if (isUnresolvedBlobRef(item.data) && !item.url) {
 							content.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
 						} else {
 							content.push({
@@ -2827,16 +2805,27 @@ export function convertMessages(
 								},
 							} satisfies ChatCompletionContentPartImage);
 						}
-					} else {
-						omittedImages = true;
+					} else if (item.type === "audio") {
+						if (!supportsAudio)
+							throw new AIError.ValidationError(`Unsupported OpenAI Chat audio input: ${item.mimeType}`);
+						content.push(convertCompletionsAudio(item, supportsAudio));
+					} else if (item.type === "video") {
+						if (!model.input.includes("video")) {
+							throw new AIError.ValidationError(`Unsupported OpenAI Chat video input: ${item.mimeType}`);
+						}
+						content.push({
+							type: "video_url",
+							video_url: {
+								url: `data:${item.mimeType};base64,${item.data}`,
+							},
+						} satisfies ChatCompletionContentPartVideo);
 					}
 				}
-				if (omittedImages) {
+				if (omittedImages)
 					content.push({
 						type: "text",
 						text: NON_VISION_IMAGE_PLACEHOLDER,
 					} satisfies ChatCompletionContentPartText);
-				}
 				if (content.length === 0) continue;
 				params.push({
 					role: "user",
@@ -3131,6 +3120,8 @@ export function convertMessages(
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
 				const toolMsg = transformedMessages[j] as ToolResultMessage;
+				const supportsImages = isOpenAICompletionsVisionSupported(model, model.toolResultInput);
+				const supportsAudio = (model.toolResultInput ?? model.input).includes("audio");
 				const textBlocks: string[] = [];
 				let hasImages = false;
 				for (const block of toolMsg.content) {
@@ -3162,18 +3153,12 @@ export function convertMessages(
 				}
 				const textResult = textBlocks.join("\n");
 				const omittedImages = hasImages && !supportsImages;
-				const hasText = textResult.length > 0;
 				const remappedToolCallId = consumeToolCallId(toolMsg.toolCallId);
 				const resolvedToolCallId =
 					remappedToolCallId ?? ensureToolCallId(toolMsg.toolCallId, `${j}:${toolMsg.toolName ?? "tool"}`);
-				const toolResultContent = omittedImages
-					? joinTextWithImagePlaceholder(textResult, true)
-					: hasText
-						? textResult
-						: hasImages
-							? "(see attached image)"
-							: "";
-				const rawToolContent = toolResultContent.toWellFormed();
+				const rawToolContent = (
+					omittedImages ? joinTextWithImagePlaceholder(textResult, true) : textResult
+				).toWellFormed();
 				const toolResultMsg: OpenAICompletionsToolMessageParam = {
 					role: "tool",
 					content: compat.wrapToolResultJson

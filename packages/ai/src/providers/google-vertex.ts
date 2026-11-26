@@ -78,7 +78,7 @@ export const streamGoogleVertex: StreamFunction<"google-vertex"> = (
 				// project-less express URL resolves to the key's default region, which
 				// 404s for models published only on `locations/global`.
 				const project = resolveOptionalProject(options);
-				const modelPath = `publishers/google/models/${model.id}:streamGenerateContent?alt=sse`;
+				const modelPath = `publishers/google/models/${params.model}:streamGenerateContent?alt=sse`;
 				const pathFor = (loc: string) =>
 					project
 						? `${API_VERSION}/projects/${project}/locations/${loc}/${modelPath}`
@@ -100,7 +100,7 @@ export const streamGoogleVertex: StreamFunction<"google-vertex"> = (
 			const location = resolveLocation(options);
 			const accessToken = await getVertexAccessToken({ signal: options?.signal, fetch: options?.fetch });
 			const host = resolveVertexEndpointHost(location);
-			const url = `https://${host}/${API_VERSION}/projects/${project}/locations/${location}/publishers/google/models/${model.id}:streamGenerateContent?alt=sse`;
+			const url = `https://${host}/${API_VERSION}/projects/${project}/locations/${location}/publishers/google/models/${params.model}:streamGenerateContent?alt=sse`;
 			return {
 				params,
 				url,
