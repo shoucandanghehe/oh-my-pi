@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { SUPERSEDED_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, Context, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -14,13 +15,13 @@ import { createPrefixBindingModel, createUnboundModel } from "./helpers/Ucodinga
 const OLD_RESULT = "old file contents\n".repeat(100);
 const NEW_RESULT = "new file contents\n".repeat(100);
 
-function createGpt62Model(): Model<"openai-codex-responses"> {
+function createGpt62Model(api: "openai-codex-responses" | "openai-responses" = "openai-codex-responses"): Model {
 	return buildModel({
 		id: "gpt-6.2-sol",
 		name: "GPT-6.2 Sol",
-		api: "openai-codex-responses",
-		provider: "openai-codex",
-		baseUrl: "https://chatgpt.com/backend-api",
+		api,
+		provider: api === "openai-codex-responses" ? "openai-codex" : "openai",
+		baseUrl: api === "openai-codex-responses" ? "https://chatgpt.com/backend-api" : "https://example.invalid",
 		reasoning: true,
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -64,9 +65,8 @@ function toolResult(toolCallId: string, text: string, timestamp: number): ToolRe
 	};
 }
 
-function newSession(model: Model): AgentSession {
+function newSession(model: Model, now = Date.now()): AgentSession {
 	const sessionManager = SessionManager.inMemory();
-	const now = Date.now();
 	sessionManager.appendMessage({ role: "user", content: "Read the file twice.", timestamp: now - 500 });
 	for (const [label, text, timestamp] of [
 		["old", OLD_RESULT, now - 400],
@@ -78,7 +78,10 @@ function newSession(model: Model): AgentSession {
 		);
 		sessionManager.appendMessage(toolResult(id, text, timestamp + 50));
 	}
-	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
+	const agent = new Agent({
+		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+		streamFn: createMockModel({ responses: [{ content: ["Done."] }] }).stream,
+	});
 	const session = new AgentSession({
 		agent,
 		sessionManager,
@@ -122,13 +125,33 @@ describe("prefix-bound stale-result pruning", () => {
 
 	it.each([
 		["Claude Fable 5.1", createPrefixBindingModel, OLD_RESULT],
-		["GPT-6.2 Sol", createGpt62Model, OLD_RESULT],
+		["GPT-6.2 Sol (Codex)", createGpt62Model, OLD_RESULT],
+		["GPT-6.2 Sol (Responses)", () => createGpt62Model("openai-responses"), OLD_RESULT],
 		["unbound control", createUnboundModel, SUPERSEDED_NOTICE],
 	] as const)("prunes a superseded read only without prefix binding (%s)", async (_name, createModel, expected) => {
 		const session = newSession(createModel());
 		sessions.push(session);
 		await runMaintenance(session);
 		expect(oldResultText(session)).toBe(expected);
+	});
+	it("keeps a superseded read when an idle GPT-6.2 session resumes after an error", async () => {
+		const now = Date.now() - 2 * 60 * 60 * 1000;
+		const model = createGpt62Model("openai-responses");
+		const session = newSession(model, now);
+		sessions.push(session);
+		const failure: AssistantMessage = {
+			...assistant(model, [], now),
+			stopReason: "error",
+			errorMessage: "Interrupted",
+		};
+		session.sessionManager.appendMessage(failure);
+		session.agent.appendMessage(failure);
+		await session.prompt("Continue");
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			content: [{ type: "text", text: "Done." }],
+		});
+		expect(oldResultText(session)).toBe(OLD_RESULT);
 	});
 });
 

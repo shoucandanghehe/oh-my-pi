@@ -323,7 +323,7 @@ describe("one-shot side request state", () => {
 		const { session: child } = rig(() => response("resp_probe", [removed]));
 		const warnings: logger.LogEvent[] = [];
 		const unregister = logger.registerLogSink(event => {
-			if (event.level === "warn" && event.message.includes("API removed reasoning items")) warnings.push(event);
+			if (event.level === "warn" && event.context?.firstItemId === removed.id) warnings.push(event);
 		});
 		try {
 			await logger.withContext({ sessionId: parent.sessionId }, () =>
@@ -332,7 +332,9 @@ describe("one-shot side request state", () => {
 		} finally {
 			unregister();
 		}
-		expect(warnings).toMatchObject([{ context: { sessionId: child.sessionId, transformations: [removed] } }]);
+		expect(warnings).toMatchObject([
+			{ context: { sessionId: child.sessionId, countsByReason: { prefix_mismatch: 1 } } },
+		]);
 	});
 
 	it("releases completed one-shot histories while preserving main and reusable side response chains", async () => {
