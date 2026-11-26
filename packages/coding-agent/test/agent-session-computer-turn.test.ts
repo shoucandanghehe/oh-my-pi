@@ -80,31 +80,40 @@ describe("AgentSession computer display hold per turn", () => {
 		expect(held()).toBeUndefined();
 	});
 
-	it("releases the display hold once a paused agent parks, and resumes it before the next tool", async () => {
-		const { session, held } = createSession([{ ...step, delayMs: 50 }, done]);
+	it("holds through committed tools, then releases at the model boundary and resumes before new work", async () => {
+		const { session, held } = createSession([step, step, done]);
 		const parked = Promise.withResolvers<void>();
-		const waitUntilResumed = agentPauseGate.waitUntilResumed.bind(agentPauseGate);
-		spyOn(agentPauseGate, "waitUntilResumed").mockImplementation(signal => {
-			parked.resolve();
-			return waitUntilResumed(signal);
+		const stopWatching = agentPauseGate.onWaitersChange(() => {
+			if (agentPauseGate.ready && agentPauseGate.modelWaiterCount > 0) parked.resolve();
 		});
 		let paused = false;
-		session.agent.subscribe(event => {
+		const unsubscribe = session.agent.subscribe(event => {
 			if (event.type === "message_start" && event.message.role === "assistant" && !paused) {
 				paused = agentPauseGate.pause();
 				expect(held()).toBe(1);
 			}
 		});
 		const running = session.prompt("go");
-		await parked.promise;
-		expect(session.agent.isPaused).toBe(true);
-		expect(steps).toEqual([]);
-		expect(held()).toBeUndefined();
-		agentPauseGate.resume();
-		await running;
-		expect(steps).toEqual([{ turn: 2, releases: 1 }]);
-		expect(resumes).toEqual(["1->2"]);
-		expect(releases).toEqual([1, 2]);
+		try {
+			await parked.promise;
+			expect(session.agent.isPaused).toBe(true);
+			expect(steps).toEqual([{ turn: 1, releases: 0 }]);
+			expect(held()).toBeUndefined();
+			agentPauseGate.resume();
+			await running;
+			expect(steps).toEqual([
+				{ turn: 1, releases: 0 },
+				{ turn: 2, releases: 1 },
+			]);
+			expect(resumes).toEqual(["1->2"]);
+			expect(releases).toEqual([1, 2]);
+		} finally {
+			agentPauseGate.resume();
+			await session.abort();
+			await running.catch(() => undefined);
+			stopWatching();
+			unsubscribe();
+		}
 	});
 
 	it("releases at an interrupt while the prompt's setup is still unwinding", async () => {
