@@ -28,7 +28,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "../session/provider-refusal";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import type { AgentRef } from "../registry/agent-registry";
-import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
+import { type AgentSessionHandle, isAgentViewSession, isLocalAgentSession } from "../session/agent-session-handle";
 import { AgentRegistry } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import {
@@ -56,7 +56,8 @@ import {
 } from "../session/messages";
 import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
 import { loadSessionTranscriptReadOnly } from "../session/session-loader";
-import type { SessionEntry } from "../session/session-entries";
+import { COMMITTED_HEAD_CUSTOM_TYPE, rawSessionEntry, type SessionEntry } from "../session/session-entries";
+import { contentToText } from "../session/session-history-format";
 import type { SessionStorage } from "../session/session-storage";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import {
@@ -249,17 +250,6 @@ function jsonFence(text: string): string {
 	return `${fence}json\n${text}\n${fence}`;
 }
 
-function appendTextContent(lines: string[], content: string | readonly { type: string; text?: string }[]): void {
-	if (typeof content === "string") {
-		lines.push(content);
-		return;
-	}
-	for (const block of content) {
-		if (block.type === "text" && typeof block.text === "string") lines.push(block.text);
-		else if (block.type === "image") lines.push("[image]");
-	}
-}
-
 /** A summary as the reader may see it: snapcompact `¶think:` sections go when it excludes reasoning. */
 function summaryText(text: string, includeThinking: boolean): string {
 	return includeThinking ? text : textWithoutThinking(text);
@@ -270,7 +260,7 @@ function appendRawMessage(lines: string[], message: AgentMessage, includeThinkin
 		case "user":
 		case "developer":
 			lines.push(`### ${message.role}`);
-			appendTextContent(lines, message.content);
+			lines.push(contentToText(message.content));
 			return;
 		case "assistant": {
 			const assistantMessage = message as AssistantMessage;
@@ -305,7 +295,7 @@ function appendRawMessage(lines: string[], message: AgentMessage, includeThinkin
 		}
 		case "toolResult":
 			lines.push(`### tool result: ${message.toolName} (${message.toolCallId})${message.isError ? " [error]" : ""}`);
-			appendTextContent(lines, message.content);
+			lines.push(contentToText(message.content));
 			return;
 		case "bashExecution": {
 			const bashMessage = message as BashExecutionMessage;
@@ -353,7 +343,7 @@ function appendRawMessage(lines: string[], message: AgentMessage, includeThinkin
 			const customMessage = message as CustomMessage | HookMessage;
 			lines.push(`### ${customMessage.role} (${customMessage.customType})`);
 			if (includeThinking || customMessage.customType !== INTERRUPTED_THINKING_MESSAGE_TYPE)
-				appendTextContent(lines, customMessage.content);
+				lines.push(contentToText(customMessage.content));
 			return;
 		}
 		case "branchSummary": {
@@ -378,7 +368,7 @@ function appendRawMessage(lines: string[], message: AgentMessage, includeThinkin
 			for (const file of fileMention.files) {
 				lines.push(`<file path="${file.path}">`);
 				if (file.content) lines.push(file.content);
-				if (file.image) lines.push("[image]");
+				if (file.image) lines.push(`[${file.image.type}]`);
 				lines.push("</file>");
 			}
 			return;
@@ -414,6 +404,16 @@ function renderRawEntry(lines: string[], entry: SessionEntry, includeThinking: b
 	}
 	if (entry.type === "reset_boundary") {
 		lines.push("> Context window boundary: reset");
+		return;
+	}
+	if (entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE) {
+		lines.push("[committed request head omitted]");
+		return;
+	}
+	if (entry.type === "context_revision") {
+		// Snapshot content describes the model-facing projection; the original
+		// entries above already carry the evidence (and honor includeThinking).
+		lines.push("> Context revisions change only the model-facing copies of earlier entries.");
 		return;
 	}
 	if (entry.type === "branch_summary") {
@@ -482,11 +482,11 @@ function branchTranscriptMessages(entries: readonly SessionEntry[], includeThink
 
 /**
  * A live session's whole transcript, compacted turns included, with the calls
- * of its running turn. A handle to a session homed on another thread exposes
- * only the model context, which starts at the latest compaction.
+ * of its running turn. Worker mirrors receive entries only while watched by
+ * the UI; their continuously updated messages start at the latest compaction.
  */
 function liveTranscriptMessages(session: AgentSessionHandle): readonly AgentMessage[] {
-	return isAgentViewSession(session)
+	return isAgentViewSession(session) && isLocalAgentSession(session)
 		? session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages
 		: session.messages;
 }
@@ -510,7 +510,7 @@ export function formatCurrentBranchFullHistory(
 		"",
 	];
 	for (const entry of entries) {
-		renderRawEntry(lines, entry, options.includeThinking);
+		renderRawEntry(lines, rawSessionEntry(entry), options.includeThinking);
 		lines.push("");
 	}
 	return `${lines.join("\n").trim()}\n`;

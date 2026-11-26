@@ -1827,6 +1827,29 @@ describe("runGcCommand replay data stripping", () => {
 		expect(contentOf(lines[9])).toEqual([{ type: "thinking", thinking: "" }]);
 	}
 
+	test("strips old revision snapshots but preserves the active replay turn's revision", async () => {
+		const old = assistant([thinking("old", "EqQBold")], {}, { id: "old", parentId: null });
+		const latest = assistant([thinking("kept", "EqQBkept")], {}, { id: "latest", parentId: "user" });
+		const revision = (id: string, parentId: string, target: string) =>
+			line({ type: "context_revision", id, parentId, revisions: [JSON.parse(target)] });
+		const id = Bun.randomUUIDv7();
+		const lines = [
+			line(header(id)),
+			old,
+			revision("r1", "old", old),
+			prompt("next turn", { id: "user", parentId: "r1" }),
+			latest,
+			revision("r2", "latest", latest),
+		];
+		const file = await writeJsonl(transcriptPath(id), lines, 40);
+
+		await stripGc();
+
+		const after = await readLines(file);
+		expect(JSON.parse(after[2]).revisions[0].message.content).toEqual([{ type: "thinking", thinking: "old" }]);
+		expect(after[5]).toBe(lines[5]);
+	});
+
 	test("a trailing turn dropped on resume leaves the earlier turn latest", async () => {
 		const id = Bun.randomUUIDv7();
 		const lines = [

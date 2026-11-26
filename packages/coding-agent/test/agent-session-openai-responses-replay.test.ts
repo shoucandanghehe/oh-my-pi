@@ -148,7 +148,7 @@ function expectSanitized(message: AssistantMessage): void {
 	]);
 }
 
-/** Other Responses-family turns keep the payload (the durable reasoning copy); the duplicate block signature is dropped. */
+/** Raw journals and non-Copilot Responses contexts keep the payload, without its duplicate signature. */
 function expectPreserved(message: AssistantMessage): void {
 	const payload = message.providerPayload;
 	expect(payload?.type).toBe("openaiResponsesHistory");
@@ -372,7 +372,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		});
 
 		expect(persisted(session.sessionManager, "user", "Preserved summary").providerPayload).toEqual(userPayload());
-		expectSanitized(persisted(session.sessionManager, "assistant", "Loaded assistant response"));
+		expectPreserved(persisted(session.sessionManager, "assistant", "Loaded assistant response"));
 		expectSanitized(runtime(session, "Loaded assistant response"));
 		expect(findMessage(session.messages, "user", "Preserved summary").providerPayload).toEqual(userPayload());
 	});
@@ -394,7 +394,8 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		const forkDir = tmp();
 
 		const forked = await SessionManager.forkFrom(file, forkDir, forkDir);
-		expectSanitized(persisted(forked, "assistant", "Forked assistant snapshot"));
+		expectPreserved(persisted(forked, "assistant", "Forked assistant snapshot"));
+		expectSanitized(findMessage(forked.buildSessionContext().messages, "assistant", "Forked assistant snapshot"));
 		expect(persisted(forked, "user", "Fork summary").providerPayload).toEqual(userPayload());
 		await forked.close();
 	});
@@ -525,7 +526,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 
 			expect(close).toHaveBeenCalledTimes(1);
 			expect(session.providerSessionState.size).toBe(0);
-			expectSanitized(persisted(session.sessionManager, "assistant", "Switched assistant response"));
+			expectPreserved(persisted(session.sessionManager, "assistant", "Switched assistant response"));
 			expect(persisted(session.sessionManager, "user", "Older summary").providerPayload).toEqual(userPayload());
 			expectSanitized(runtime(session, "Switched assistant response"));
 		});
@@ -571,7 +572,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		expect((await session.navigateTree(archivedLeaf, { summarize: false })).cancelled).toBe(false);
 
 		expectSanitized(runtime(session, "Archived branch assistant"));
-		expectSanitized(persisted(session.sessionManager, "assistant", "Archived branch assistant"));
+		expectPreserved(persisted(session.sessionManager, "assistant", "Archived branch assistant"));
 	});
 
 	it("resets provider session state when starting a brand-new session", async () => {

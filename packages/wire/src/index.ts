@@ -131,6 +131,8 @@ export interface EntryBase {
 	id: string;
 	parentId: string | null;
 	timestamp: string;
+	/** The selected leaf after an entry that did not itself advance the branch. */
+	activeLeafId?: string | null;
 }
 
 export interface MessageEntry extends EntryBase {
@@ -182,6 +184,15 @@ export interface ThinkingLevelChangeEntry extends EntryBase {
 	thinkingLevel?: string | null;
 }
 
+export interface ResetBoundaryEntry extends EntryBase {
+	type: "reset_boundary";
+}
+
+export interface ContextRevisionEntry extends EntryBase {
+	type: "context_revision";
+	revisions: (MessageEntry | CustomMessageEntry | CompactionEntry)[];
+}
+
 export type SessionEntry =
 	| MessageEntry
 	| CustomMessageEntry
@@ -189,7 +200,9 @@ export type SessionEntry =
 	| CompactionEntry
 	| BranchSummaryEntry
 	| ModelChangeEntry
-	| ThinkingLevelChangeEntry;
+	| ThinkingLevelChangeEntry
+	| ResetBoundaryEntry
+	| ContextRevisionEntry;
 
 /** customType of collab guest prompts injected on the host. */
 export const COLLAB_PROMPT_MESSAGE_TYPE = "collab-prompt";
@@ -202,6 +215,12 @@ export interface CollabPromptDetails {
 // ═══════════════════════════════════════════════════════════════════════════
 // Events (handled subset)
 // ═══════════════════════════════════════════════════════════════════════════
+
+/** The host selected a branch, possibly without appending an entry. Null selects the empty root. */
+export interface SessionTreeEvent {
+	type: "session_tree";
+	newLeafId: string | null;
+}
 
 export type AgentEvent =
 	| { type: "agent_start" }
@@ -470,7 +489,7 @@ export type HostFrame =
 	 */
 	| { t: "snapshot-chunk"; entries: SessionEntry[]; final: boolean }
 	| { t: "entry"; entry: SessionEntry }
-	| { t: "event"; event: AgentEvent }
+	| { t: "event"; event: AgentEvent | SessionTreeEvent }
 	| { t: "state"; state: SessionState }
 	/** Mirrored EventBus traffic (task subagent lifecycle/progress channels only). */
 	| { t: "bus"; channel: BusChannel; data: unknown }
