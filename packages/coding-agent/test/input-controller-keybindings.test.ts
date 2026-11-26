@@ -204,6 +204,21 @@ describe("InputController keybinding setup", () => {
 		expect(handled).toBe(stage === "composer" ? 1 : 0);
 	});
 
+	it("keeps BTW shortcut letters available for typing in an image-only draft", () => {
+		const { editor, press, fn } = wired();
+		fn.handlesBtwBranchKey.mockReturnValue(true);
+		fn.canCopyBtw.mockReturnValue(true);
+		fn.canFollowUpBtw.mockReturnValue(true);
+		editor.pendingImages.push({ type: "image", mimeType: "image/png", data: TINY_PNG });
+
+		expect(press("b")).toBe("unhandled");
+		expect(press("c")).toBe("unhandled");
+		expect(press("f")).toBe("unhandled");
+		expect(fn.handleBtwBranchKey).not.toHaveBeenCalled();
+		expect(fn.handleBtwCopyKey).not.toHaveBeenCalled();
+		expect(fn.handleBtwFollowUpKey).not.toHaveBeenCalled();
+	});
+
 	it("opens inline follow-up only with an empty focused editor and a ready BTW answer", () => {
 		const { editor, fn, press, setFocused } = wired();
 		expect(press("f")).toBe("unhandled");
@@ -293,6 +308,7 @@ describe("InputController keybinding setup", () => {
 			expect(t.editor.text()).toBe("");
 		}
 	});
+
 	it("routes extension shortcuts by their canonical key id", () => {
 		const handler = vi.fn();
 		const extensionRunner = {
