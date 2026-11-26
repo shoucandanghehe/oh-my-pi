@@ -124,7 +124,6 @@ import {
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
-import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
@@ -143,6 +142,7 @@ import {
 	cfgMcpStartupTimeoutMs,
 } from "../../mcp/settings";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
+import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
 

@@ -69,7 +69,7 @@ import {
 	canonicalizeMessage,
 	formatThinkingForDisplay,
 	hasDisplayableThinking,
-} from "../../../session/transcript/thinking-display";
+} from "@oh-my-pi/pi-tui/chat/thinking-display";
 import {
 	assistantShowsError,
 	resolveAssistantErrorPresentation,
@@ -691,7 +691,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	// A reply split around tool calls keeps its request's note on its first block.
 	const note = computed(() => {
 		const message = reply()?.raw;
-		if (!message || !flag(model.finalized, false) || (model.contentOffset ?? 0) > 0) return undefined;
+		if (!message || !flag(model.finalized, false) || (read(model.contentOffset) ?? 0) > 0) return undefined;
 		return requestNote(message);
 	});
 	const rewound = (): boolean => flag(model.rewound, false);
