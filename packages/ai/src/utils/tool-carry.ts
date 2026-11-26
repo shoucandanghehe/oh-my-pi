@@ -2,11 +2,9 @@ import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoi
 import type { Model } from "../types";
 
 /**
- * Whether `model` sends Responses `additional_tools` items: the OpenAI Responses API on a host the
- * catalog verified passes them through (`supports-additional-tools`), reached at that host's own
- * endpoint. Codex never carries: its persistent prompt cache folds tool changes into the head.
- * A proxy on a custom `baseUrl` could drop the item with a 200 and hide the tool, which no
- * rejection latch would notice.
+ * Whether transcript records can carry Responses `additional_tools` on the provider's
+ * own endpoint. A proxy could silently drop these items. Session-scoped tool changes
+ * (including Codex) have a separate `supports-mid-conversation-tool-changes` policy.
  */
 export function sendsAdditionalTools(model: Model): boolean {
 	const compat = model.compat as { supportsAdditionalTools?: boolean } | undefined;
