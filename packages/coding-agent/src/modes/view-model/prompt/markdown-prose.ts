@@ -1,4 +1,4 @@
-import { closesFence, openingFence } from "../../../utils/render-utils";
+import { closesFence, openingFence } from "@oh-my-pi/pi-tui/text/markdown/stream";
 
 /**
  * Markdown structure awareness for the magic-keyword affordances (see

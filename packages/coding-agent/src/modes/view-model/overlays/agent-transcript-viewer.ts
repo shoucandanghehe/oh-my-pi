@@ -1,13 +1,15 @@
 import type * as fs from "node:fs";
-import type { CompactionEntry } from "../../../session/session-entries";
-import type { SessionMessageEntryLike } from "../../../session/transcript/transcript-entry";
+import type { CompactionEntry, SessionHeader } from "../../../session/session-entries";
+import type { VisitEntriesFromFileStreamOptions } from "../../../session/session-loader";
+import type { TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
 
 /**
  * Parsed messages, compaction entries and model metadata relevant to a transcript viewer, plus the custom entries holding
  * the last frames of backgrounded calls' jobs (`jobResultOf`).
  */
 export type AgentTranscriptEntry =
-	| SessionMessageEntryLike
+	| TranscriptEntryLike
+	| SessionHeader
 	| CompactionEntry
 	| { type: "model_change"; model: string }
 	| { type: "custom"; customType: string; timestamp: string; data?: unknown };

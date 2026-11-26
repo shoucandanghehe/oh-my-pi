@@ -24,6 +24,11 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import {
+	clearStreamingPartialJson,
+	getStreamingPartialJson,
+	setStreamingPartialJson,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { TodoPhase } from "../tools/details/todo";
@@ -41,8 +46,10 @@ import type {
 	AgentModelSelectionState,
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
+	AgentViewToolRenderMetadata,
 	AgentViewToolSchema,
 	ToolExecutionUpdateEvent,
+	ToolStreamUpdateEvent,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
@@ -100,6 +107,7 @@ export interface WireStreamUpdate {
 	readonly type: "message_update";
 	readonly assistantMessageEvent: Readonly<Record<string, unknown>>;
 	readonly patch: WirePatch;
+	readonly streamArgsPatch?: WirePatch;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -283,6 +291,8 @@ export interface SessionViewState {
 	tools: AgentViewToolSchema[];
 	/** Every registered tool name (active or not), which `getToolByName` can answer for. */
 	toolNames: string[];
+	/** The worker's canonical names and labels; its render functions are not cloneable. */
+	toolRenderMetadata?: Record<string, AgentViewToolRenderMetadata>;
 	/** The registered names that came from a built-in factory. */
 	builtInTools: string[];
 	pendingToolResults: ToolResultMessage[];
@@ -329,6 +339,7 @@ export interface SessionViewState {
 	 * starts a watch; main keeps it current from the forwarded event stream.
 	 */
 	activeToolExecutionUpdates: ToolExecutionUpdateEvent[];
+	activeToolStreamUpdates: ToolStreamUpdateEvent[];
 }
 
 /** Payload of {@link SessionBridgeProtocol.opened}. */
@@ -438,7 +449,12 @@ export type SessionBridgeProtocol = {
 	messages: RpcMethod<[key: string, delta: SessionMessagesDelta], void>;
 	/** A forwarded event, with what main's tok/s mirror lacks after it (see {@link TokenRateUpdate}). */
 	event: RpcMethod<
-		[key: string, event: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined],
+		[
+			key: string,
+			event: AgentSessionEvent | WireStreamUpdate,
+			tokenRate: TokenRateUpdate | undefined,
+			streamArgs?: StreamedToolArgs,
+		],
 		void
 	>;
 	/** A request's facts at home: a begin, a milestone, or the once-a-second refresh while live. */
@@ -450,7 +466,13 @@ export type SessionBridgeProtocol = {
 	 * meter, which main then keeps current from forwarded events.
 	 */
 	view: RpcMethod<
-		[key: string, state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot],
+		[
+			key: string,
+			state: SessionViewState,
+			entries: SessionEntriesDelta | undefined,
+			tokenRate: TokenRateSnapshot,
+			streamArgs?: StreamedToolArgs,
+		],
 		void
 	>;
 	viewPatch: RpcMethod<[key: string, patch: Partial<SessionViewState>], void>;
@@ -482,6 +504,36 @@ export type SessionBridgeProtocol = {
 /** Worker-side proxy of the main thread's bridge (remote-object kind `"agent-session-bridge"`). */
 export class SessionBridgeClient {
 	constructor(readonly remote: RemoteObject<SessionBridgeProtocol>) {}
+}
+
+/** Explicit worker wire fields for temporary provider symbols, not part of a saved message. */
+export type StreamedToolArgs = readonly (readonly [index: number, json: string])[];
+
+export function captureStreamedToolArgs(message: AgentMessage | null | undefined): StreamedToolArgs | undefined {
+	if (message?.role !== "assistant") return undefined;
+	const args: [number, string][] = [];
+	for (const [index, part] of message.content.entries()) {
+		if (part.type !== "toolCall") continue;
+		const json = getStreamingPartialJson(part);
+		if (json !== undefined) args.push([index, json]);
+	}
+	return args.length ? args : undefined;
+}
+
+export function restoreStreamedToolArgs<T extends AgentMessage | null>(message: T, args: StreamedToolArgs | undefined): T {
+	if (message?.role !== "assistant") return message;
+	const indexed = args ? new Map(args) : undefined;
+	let content: typeof message.content | undefined;
+	for (const [index, part] of message.content.entries()) {
+		if (part.type !== "toolCall") continue;
+		const json = indexed?.get(index);
+		if (json === getStreamingPartialJson(part)) continue;
+		const copy = { ...part };
+		if (json === undefined) clearStreamingPartialJson(copy);
+		else setStreamingPartialJson(copy, json);
+		(content ??= message.content.slice())[index] = copy;
+	}
+	return content ? { ...message, content } : message;
 }
 
 /** Readers of every {@link PeerStateField} on any handle, returning wire-safe data. */

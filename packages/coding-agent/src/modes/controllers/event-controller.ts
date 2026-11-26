@@ -4,6 +4,9 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { batch, isSettled, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { StreamingRevealController } from "@oh-my-pi/pi-tui/chat/streaming-reveal";
+import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
+import { toolArgsRevealTarget, ToolArgsRevealController } from "@oh-my-pi/pi-tui/chat/tool-args-reveal";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, isRecord, logger, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -48,6 +51,7 @@ import {
 	isSettledJobFrame,
 	parksAsBackground,
 	readMediaPath,
+	renderArgsWithIntent,
 	settleWithJobFrame,
 	toolRenderName,
 } from "../../session/transcript/tool-execution";
@@ -169,12 +173,6 @@ const IRC_MESSAGE_VISIBLE_TTL_MS = 10_000;
  */
 const MAX_LIVE_IRC_CARDS = 4;
 
-const RAW_PARTIAL_JSON_RENDERERS: Record<string, true> = {
-	bash: true,
-	edit: true,
-	apply_patch: true,
-};
-
 function hasCommittedTodo(events: unknown): boolean {
 	return (
 		Array.isArray(events) && events.some(event => isRecord(event) && event.op === "todo" && event.committed === true)
@@ -216,13 +214,6 @@ function nativeTaskJobToast(message: { role: string; customType?: string; detail
 	const name = sanitizeText(job.label ?? job.jobId ?? "task").trim() || "task";
 	const took = typeof job.durationMs === "number" ? ` · ${formatDuration(job.durationMs)}` : "";
 	return `Background task ${name} completed${took}`;
-}
-
-function exposesRawPartialJson(toolName: string, rawInput: boolean, tool: unknown): boolean {
-	if (rawInput) return true;
-	if (RAW_PARTIAL_JSON_RENDERERS[toolName]) return true;
-	if (tool === null || typeof tool !== "object" || !("renderCall" in tool)) return false;
-	return typeof tool.renderCall === "function";
 }
 
 type AgentSessionEventHandlers = {
@@ -304,12 +295,6 @@ function formatAsyncWaitLabel(sources: WakeSources | undefined): string {
 function formatAdvisorWaitLabel(advisors: readonly string[]): string {
 	const named = describeWaitedIds(advisors, "advisor");
 	return named ? `Waiting for review by ${named}` : "Waiting for advisor review";
-}
-
-/** Render args for a live card: the harness strips `i` from executed args, but the stored block keeps it. */
-function renderArgsWithIntent(args: unknown, intent: string | undefined): unknown {
-	if (intent === undefined || !isRecord(args) || INTENT_FIELD in args) return args;
-	return { ...args, [INTENT_FIELD]: intent };
 }
 
 /** Identity of a reply across retries: when it was sent, by which model, how it ended. */
@@ -2611,7 +2596,6 @@ export class EventController {
 				// as-is — mirroring how assistant text snaps at message_end.
 				let renderArgs: Record<string, unknown>;
 				const partialJson = getStreamingPartialJson(content);
-				const rawInput = content.customWireName !== undefined;
 				// `message_update` is cumulative — every update re-lists all blocks
 				// of the streaming message — so creation must also be guarded by the
 				// timeline map: `pendingTools` loses the id the moment a completion
@@ -2621,11 +2605,11 @@ export class EventController {
 				// that already finished, permanently pending.
 				const isNew = !this.ctx.pendingTools.has(content.id) && !this.#toolTimelineComponents.has(content.id);
 				if (partialJson) {
-					renderArgs = this.#toolArgsReveal.setTarget(content.id, partialJson, {
-						rawInput,
-						exposeRawPartialJson: exposesRawPartialJson(renderToolName, rawInput, tool),
-						streamingStringKeys: streamingStringKeysForTool(renderToolName, rawInput),
-					});
+					renderArgs = this.#toolArgsReveal.setTarget(
+						content.id,
+						partialJson,
+						toolArgsRevealTarget(renderToolName, content.customWireName !== undefined, tool),
+					);
 				} else {
 					this.#toolArgsReveal.finish(content.id);
 					renderArgs = content.arguments;

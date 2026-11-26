@@ -25,7 +25,6 @@ import { formatDuration, logger } from "@oh-my-pi/pi-utils";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../../atoms";
 import type { Settings } from "../../../config/settings";
-import { formatModelString } from "../../../config/model-resolver";
 import type { AgentHubRemote } from "../../../modes/view-model/overlays/agent-hub";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import type { SentPrompt } from "../../transcript/messages/user-message";
@@ -33,18 +32,21 @@ import type {
 	AgentTranscriptEntry,
 	AgentTranscriptSource,
 } from "../../../modes/view-model/overlays/agent-transcript-viewer";
+import type { ExtensionRunner } from "../../../extensibility/extensions/runner";
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
 import {
+	customMessageEntryMessage,
 	imageContent,
 	type SessionMessageEntryLike,
 	userMessageDisplayText,
 } from "../../../session/transcript/transcript-entry";
-import { resolveEditToolMode } from "../../../utils/edit-mode";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
 import { jobFrameResult, type JobResultData, jobResultOf } from "../../../session/transcript/tool-execution";
-import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
+import { splitAssistantMessageToolTimeline } from "../../../session/transcript/transcript-render-helpers";
+import { SideToolCalls } from "../../transcript/side-tool-calls";
+import { fileChangeToolCall, type ToolCall, type ToolCallOptions } from "../../transcript/tool-block";
 import type { LineValue } from "./common";
-import type { AgentViewSession } from "../../../session/agent-session-handle";
+import { type AgentViewSession, isLocalAgentSession } from "../../../session/agent-session-handle";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { sendOperatorMessage } from "../../../registry/agent-chat";
 
@@ -158,6 +160,7 @@ export type ViewerBlock =
 			readonly kind: "assistant";
 			readonly id: string;
 			readonly message: AssistantMessage;
+			readonly contentOffset?: number;
 			readonly usage: TurnUsageSummary | undefined;
 	  }
 	| { readonly kind: "tool"; readonly id: string; readonly call: ToolCall }
@@ -238,6 +241,9 @@ export class AgentTranscriptViewerModel {
 	readonly streaming = signal<AssistantMessage | undefined>(undefined);
 	/** Tools and thinking expanded (Ctrl+O). */
 	readonly expanded = signal(false);
+	readonly runner = signal<ExtensionRunner | undefined>(undefined);
+	readonly settings = signal<Settings | undefined>(undefined);
+	readonly tools: SideToolCalls;
 	/** Model of the transcript (first assistant reply, else the last model change). */
 	model: string | undefined;
 	/** Send failure shown above the draft. */
@@ -271,11 +277,11 @@ export class AgentTranscriptViewerModel {
 				messages: readonly AgentMessage[];
 		  }
 		| undefined;
-	#liveToolResults = new Map<string, unknown>();
+	#refreshQueued = false;
 	#localUnavailable = "";
 	#loading = false;
 	#idlePolls = 0;
-	#tools = new Map<string, ToolCall>();
+	#settledJobs = new Set<string>();
 	#tally = new TurnUsageTally();
 	#turnStartedAt: number | undefined;
 	#poll: NodeJS.Timeout | undefined;
@@ -284,6 +290,21 @@ export class AgentTranscriptViewerModel {
 	#meta: string;
 
 	constructor(readonly deps: AgentTranscriptViewerDeps) {
+		this.settings.set(deps.settings);
+		this.tools = new SideToolCalls({
+			settings: deps.settings,
+			inspectShell: deps.inspectShell,
+			obfuscator: deps.obfuscator,
+			expanded: this.expanded,
+			onSessionChange: () => {
+				if (this.#refreshQueued) return;
+				this.#refreshQueued = true;
+				queueMicrotask(() => {
+					this.#refreshQueued = false;
+					this.#refresh(false);
+				});
+			},
+		});
 		this.revealEntry = deps.initialEntryId;
 		this.#meta = this.#metaSignature();
 		this.#refresh(false);
@@ -348,17 +369,19 @@ export class AgentTranscriptViewerModel {
 
 	dispose(): void {
 		this.#disposed = true;
+		this.#retireRows();
+		this.tools.dispose();
 		this.#stopPolling();
 		this.#remoteToken++;
-		this.#retireCalls();
 	}
 
-	/** Unlist the shown rows, then dispose their calls: they own what their presenters built, and nothing else retires them. */
-	#retireCalls(): void {
-		const calls = [...this.#tools.values()];
-		this.#tools.clear();
+	/** Unlist rows before retiring their standalone file-change cards or the shared tool calls. */
+	#retireRows(): void {
+		const rows = untrack(this.blocks);
 		this.blocks.set([]);
-		for (const call of calls) call.dispose();
+		for (const row of rows) {
+			if (row.kind === "tool" && untrack(() => this.tools.get(row.id)) !== row.call) row.call.dispose();
+		}
 	}
 
 	#stopPolling(): void {
@@ -380,9 +403,16 @@ export class AgentTranscriptViewerModel {
 			return;
 		}
 		if (this.#live) {
-			this.#live = undefined;
-			this.#local = undefined;
-			this.streaming.set(undefined);
+			batch(() => {
+				this.#live = undefined;
+				this.#local = undefined;
+				this.#retireRows();
+				this.tools.bind(undefined);
+				this.runner.set(undefined);
+				this.settings.set(this.deps.settings);
+				this.streaming.set(undefined);
+				this.#rebuild([]);
+			});
 		}
 		if (this.#loading) return;
 		const file = this.ref()?.sessionFile;
@@ -414,47 +444,42 @@ export class AgentTranscriptViewerModel {
 	}
 
 	#refreshLive(session: AgentViewSession): void {
-		const live = session.agent.state.streamMessage;
-		this.streaming.set(live?.role === "assistant" ? live : undefined);
-		const leaf = session.sessionManager.getLeafId();
-		const count = session.messages.length;
-		const streaming = session.isStreaming;
-		const old = this.#live;
-		if (!(old?.session === session && old.leaf === leaf && old.count === count && old.streaming === streaming)) {
-			const messages = session.buildTranscriptSessionContext({
-				collapseCompactedHistory: true,
-				keepInFlightToolCalls: true,
-			}).messages;
-			const previous = old?.session === session ? old.messages : [];
-			const extendsBranch =
-				previous.length > 0 &&
-				previous.length <= messages.length &&
-				previous.every((message, index) => message === messages[index]);
-			const start = extendsBranch ? previous.length : 0;
-			const entries = messages.slice(start).map((message, index): SessionMessageEntryLike => ({
-				type: "message",
-				id: `live:${start + index}`,
-				parentId: null,
-				timestamp: "",
-				message,
-			}));
-			this.#live = { session, leaf, count, streaming, messages };
-			this.model = session.model?.id;
-			if (extendsBranch) this.#append(entries);
-			else {
-				this.#liveToolResults.clear();
-				batch(() => this.#rebuild(entries));
+		batch(() => {
+			if (this.#live?.session !== session) this.#retireRows();
+			this.tools.bind(session);
+			this.runner.set(isLocalAgentSession(session) ? session.extensionRunner : undefined);
+			this.settings.set(session.settings);
+			const leaf = session.sessionManager.getLeafId();
+			const count = session.messages.length;
+			const streaming = session.isStreaming;
+			const old = this.#live;
+			if (!(old?.session === session && old.leaf === leaf && old.count === count && old.streaming === streaming)) {
+				const messages = session.buildTranscriptSessionContext({
+					collapseCompactedHistory: true,
+					keepInFlightToolCalls: true,
+				}).messages;
+				const previous = old?.session === session ? old.messages : [];
+				const extendsBranch =
+					previous.length > 0 &&
+					previous.length <= messages.length &&
+					previous.every((message, index) => message === messages[index]);
+				const start = extendsBranch ? previous.length : 0;
+				const entries = messages.slice(start).map((message, index): SessionMessageEntryLike => ({
+					type: "message",
+					id: `live:${start + index}`,
+					parentId: null,
+					timestamp: "",
+					message,
+				}));
+				this.#live = { session, leaf, count, streaming, messages };
+				this.model = session.model?.id;
+				if (extendsBranch) this.#append(entries);
+				else this.#rebuild(entries);
 			}
-		}
-		const updates = session.activeToolExecutionUpdates();
-		const active = new Map<string, unknown>();
-		for (const update of updates) {
-			active.set(update.toolCallId, update.partialResult);
-			if (this.#liveToolResults.get(update.toolCallId) !== update.partialResult) {
-				this.#tools.get(update.toolCallId)?.updateResult(update.partialResult as ToolCallResult, true);
-			}
-		}
-		this.#liveToolResults = active;
+			const stream = this.tools.stream(session.agent.state.streamMessage, this.#live?.messages ?? []);
+			this.tools.syncExecution();
+			this.streaming.set(stream);
+		});
 	}
 
 	#clearLocal(reason: string): void {
@@ -620,7 +645,7 @@ export class AgentTranscriptViewerModel {
 						timestamp: entry.timestamp,
 						message,
 					});
-			} else if (entry.type === "custom") {
+			} else {
 				const data = jobResultOf(entry);
 				if (data) messages.push({ type: "jobResult", at: Date.parse(entry.timestamp), data });
 			}
@@ -628,18 +653,19 @@ export class AgentTranscriptViewerModel {
 		return messages;
 	}
 
-	/** The cards of the files call `toolCallId` changed, listed in `details.changes`, onto `added`. */
+	/** Add the standalone cards listed in a tool result's `details.changes`. */
 	#addFileChanges(added: ViewerBlock[], toolCallId: string, toolName: string, details: unknown, at: number): void {
 		for (const change of fileChangeCalls(toolCallId, toolName, details)) {
 			const card = fileChangeToolCall(change, at, this.deps.obfuscator);
 			card.setExpanded(untrack(this.expanded));
-			this.#tools.set(change.id, card);
 			added.push({ kind: "tool", id: change.id, call: card });
 		}
 	}
 
 	#rebuild(entries: readonly ViewerEntry[]): void {
-		this.#retireCalls();
+		this.#retireRows();
+		this.tools.clearCommitted();
+		this.#settledJobs.clear();
 		this.#tally.reset();
 		this.#turnStartedAt = undefined;
 		this.#append(entries);
@@ -651,10 +677,12 @@ export class AgentTranscriptViewerModel {
 			if (entry.type === "jobResult") {
 				// The job's last frame supersedes the call's "running" result; its files follow from when it settled.
 				const { toolCallId, toolName, result: frame } = entry.data;
-				const call = this.#tools.get(toolCallId);
+				const call = this.tools.get(toolCallId);
 				if (!call) continue;
 				const { result, partial } = jobFrameResult(frame);
 				call.updateResult(result, partial, entry.at);
+				if (partial) call.seal();
+				this.#settledJobs.add(toolCallId);
 				this.#addFileChanges(added, toolCallId, toolName, frame.details, entry.at);
 				continue;
 			}
@@ -704,38 +732,41 @@ export class AgentTranscriptViewerModel {
 				}
 				case "assistant": {
 					const usage = this.#tally.add(message, this.#turnStartedAt);
-					added.push({ kind: "assistant", id: entry.id, message, usage });
+					// Independent panes follow the live tool timeline. Keep the Hub's full reply
+					// as the source of its existing copy and turn actions.
+					const timeline = this.deps.liveSession ? splitAssistantMessageToolTimeline(message) : undefined;
+					const lead = timeline?.beforeTools ?? message;
+					const shown =
+						message.stopReason === "aborted" || message.stopReason === "error"
+							? {
+									...lead,
+									stopReason: message.stopReason,
+									errorMessage: message.errorMessage,
+									retryRecovery: message.retryRecovery,
+								}
+							: lead;
+					added.push({ kind: "assistant", id: entry.id, message: shown, usage });
 					for (const part of message.content) {
 						if (part.type !== "toolCall") continue;
-						const call = new ToolCall({
-							obfuscator: this.deps.obfuscator,
-							id: part.id,
-							name: part.name,
-							args: part.arguments,
-							...(this.deps.inspectShell ? { inspectShell: this.deps.inspectShell } : {}),
-						});
-						const settings = this.deps.settings;
-						if (settings && part.name === "edit") {
-							const model = formatModelString({ provider: message.provider, id: message.model });
-							call.setRenderContext({
-								editMode: resolveEditToolMode({ settings, getActiveModelString: () => model }),
+						const call = this.tools.commit(part, message);
+						added.push({ kind: "tool", id: part.id, call });
+						const after = timeline?.afterToolCalls.get(part.id);
+						if (after) {
+							added.push({
+								kind: "assistant",
+								id: `after:${part.id}`,
+								message: after,
+								usage: undefined,
+								contentOffset: timeline?.contentOffsets.get(part.id),
 							});
 						}
-						call.setArgsComplete();
-						call.setExpanded(untrack(this.expanded));
-						this.#tools.set(part.id, call);
-						added.push({ kind: "tool", id: part.id, call });
 					}
 					break;
 				}
 				case "toolResult": {
-					const call = this.#tools.get(message.toolCallId);
-					if (!call) break;
-					call.updateResult(
-						{ content: message.content, details: message.details, isError: message.isError } as ToolCallResult,
-						false,
-					);
-					call.seal();
+					// A fast background job can settle before its call's result is journaled.
+					if (this.#settledJobs.has(message.toolCallId) || !this.tools.get(message.toolCallId)) break;
+					this.tools.finish(message.toolCallId, message);
 					this.#addFileChanges(added, message.toolCallId, message.toolName, message.details, message.timestamp);
 					break;
 				}
@@ -776,7 +807,7 @@ export class AgentTranscriptViewerModel {
 	toggleExpanded(): void {
 		const expanded = !untrack(this.expanded);
 		this.expanded.set(expanded);
-		for (const call of this.#tools.values()) call.setExpanded(expanded);
+		this.tools.setExpanded(expanded);
 		this.touch();
 	}
 

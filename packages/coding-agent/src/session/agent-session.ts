@@ -1391,6 +1391,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * is the call's final state, which {@link #recordJobResult} persists.
 	 */
 	#runningJobCalls = new Set<string>();
+	#activeToolStreamUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_stream_update" }>>();
 	#runStateListeners = new Set<(state: "running" | "idle") => void>();
 	#speculationListeners = new Set<() => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
@@ -5304,13 +5305,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
 		if (event.type === "tool_execution_update") {
-			// Returned background calls have no later tool result to persist their
-			// terminal frame. Keep the latest update for future focus rebuilds;
-			// logical session transitions clear the cache.
+			// Keep the latest update for a focus rebuild, including updates from
+			// background jobs after their tool call returns.
 			this.#activeToolExecutionUpdates.set(event.toolCallId, event);
 			if (isSettledJobFrame(event.partialResult.details) && this.#runningJobCalls.delete(event.toolCallId)) {
 				this.#recordJobResult(event);
 			}
+		} else if (event.type === "tool_stream_update") {
+			this.#activeToolStreamUpdates.set(event.toolCallId, event);
 		} else if (event.type === "tool_execution_end") {
 			const frame = this.#activeToolExecutionUpdates.get(event.toolCallId);
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
@@ -5319,6 +5321,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (frame && isSettledJobFrame(frame.partialResult.details)) this.#recordJobResult(frame);
 				else this.#runningJobCalls.add(event.toolCallId);
 			}
+			this.#activeToolStreamUpdates.delete(event.toolCallId);
+		} else if (event.type === "message_end" && event.message.role === "toolResult") {
+			this.#activeToolStreamUpdates.delete(event.message.toolCallId);
 		}
 		if (event.type === "message_update") {
 			this.#emit(event);
@@ -7551,6 +7556,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	activeToolExecutionUpdates(): readonly Extract<AgentSessionEvent, { type: "tool_execution_update" }>[] {
 		return [...this.#activeToolExecutionUpdates.values()];
+	}
+
+	activeToolStreamUpdates(): readonly Extract<AgentSessionEvent, { type: "tool_stream_update" }>[] {
+		return [...this.#activeToolStreamUpdates.values()];
 	}
 
 	/**
@@ -10170,6 +10179,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
 		this.#runningJobCalls.clear();
+		this.#activeToolStreamUpdates.clear();
 	}
 
 	/**
@@ -17247,6 +17257,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const runtime = await BtwExtensionRuntime.create({
 					agent: child,
 					onSessionClosed: options?.onSessionClosed,
+					onStatusChange: options?.onStatusChange,
 					sessionManager,
 					availableTools: this.#tools
 						.getEnabledToolNames()

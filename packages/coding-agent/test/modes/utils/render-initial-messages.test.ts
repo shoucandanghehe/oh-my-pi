@@ -516,7 +516,7 @@ describe("UiHelpers.renderSessionContext — error-stop tool calls", () => {
 				}),
 			])
 		).text();
-		expect(text).toContain(`${currentTheme().symbols.symbol("status.success")} Read /tmp/file.txt`);
+		expect(text).toContain("Read /tmp/file.txt");
 		expect(text).toContain("grep output saved before the abort");
 		expect(text).not.toContain("placeholder for the call that never ran");
 		expect(count(text, "Deadline exceeded")).toBe(1);

@@ -206,7 +206,7 @@ import type { EventBus } from "../utils/event-bus";
 import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
 import { resumeCommand } from "../utils/resume-command";
-import { messageHasDisplayableThinking } from "../session/transcript/thinking-display";
+import { messageHasDisplayableThinking } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import type { TokenRateReading } from "../utils/token-rate";
 import {
 	type DialogKind,
@@ -270,7 +270,7 @@ import { MCPCommandController } from "./controllers/mcp-command-controller";
 import { OmfgController } from "./controllers/omfg-controller";
 import { SelectorController } from "./controllers/selector-controller";
 import { SessionFocusController } from "./controllers/session-focus-controller";
-import { NativeAgentPanes } from "./controllers/native-agent-panes";
+import { animatePanePetrification, NativeAgentPanes } from "./controllers/native-agent-panes";
 import { NativeWorkspace } from "./native-workspace/workspace";
 import { SSHCommandController } from "./controllers/ssh-command-controller";
 import { TanCommandController } from "./controllers/tan-command-controller";
@@ -461,6 +461,7 @@ import {
 	actionRef,
 	batch,
 	createRoot,
+	createSurface,
 	effect,
 	type JSXNode,
 	jsx,
@@ -935,7 +936,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	/** Record received reasoning content so Ctrl+T can reveal it even when model metadata says thinking is off. */
 	noteDisplayableThinkingContent(message: AgentMessage): boolean {
-		if (this.hasDisplayableThinkingContent || !messageHasDisplayableThinking(message, this.proseOnlyThinking)) {
+		if (
+			message.role !== "assistant" ||
+			this.hasDisplayableThinkingContent ||
+			!messageHasDisplayableThinking(message, this.proseOnlyThinking)
+		) {
 			return false;
 		}
 		this.#sessionsWithDisplayableThinkingContent.add(this.viewSession);
@@ -2074,12 +2079,18 @@ export class InteractiveMode implements InteractiveModeContext {
 					await workspace.open(
 						"btw",
 						"BTW",
-						close => create(close, () => workspace.get("btw")?.driver.rows ?? this.shell.size().rows),
+						(close, supports) =>
+							create(close, () => workspace.get("btw")?.driver.rows ?? this.shell.size().rows, supports),
 						() => {},
 					);
 					return true;
 				}
-				return this.shell.host?.ansiWorkspace?.open("btw", create, { label: "BTW", target: "main" }) ?? false;
+				return (
+					this.shell.host?.ansiWorkspace?.open("btw", (close, rows) => create(close, rows), {
+						label: "BTW",
+						target: "main",
+					}) ?? false
+				);
 			},
 			close: () => {
 				this.#nativeWorkspace?.close("btw");
@@ -4420,27 +4431,48 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const context = this.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			keepInFlightToolCalls: this.viewSession.isStreaming,
 		});
-		const preservedLiveToolCallIds = new Set<string>();
-		// A call whose result already landed in the replay is drawn by the replay (#6516), except a running
-		// background job's (later frames still fill its block, unless it follows the viewport only) and a read
-		// group another pending read still shares.
+		const preservedLiveTools = new Map(livePendingTools);
+		// Replay owns terminal results (#6516), except that running jobs keep their live handle
+		// and completed reads keep sharing a block with any pending sibling. Viewport-only jobs
+		// (including Tern task cards) are redrawn in place from their latest frame.
 		const native = this.shell.native();
 		for (const message of context.messages) {
 			if (message.role !== "toolResult") continue;
-			const resolved = livePendingTools.get(message.toolCallId);
-			if (!resolved) continue;
 			const details = message.details as { async?: { state?: string } } | undefined;
-			if (details?.async?.state === "running" && !followsViewportOnly(message.toolName, native)) {
-				preservedLiveToolCallIds.add(message.toolCallId);
-				continue;
+			if (details?.async?.state !== "running" || followsViewportOnly(message.toolName, native)) {
+				livePendingTools.delete(message.toolCallId);
 			}
-			livePendingTools.delete(message.toolCallId);
-			if ([...livePendingTools.values()].includes(resolved)) {
-				preservedLiveToolCallIds.add(message.toolCallId);
-				continue;
+		}
+		const pendingBlocks = new Set(Array.from(livePendingTools.values(), tool => tool.block));
+		for (const [id, tool] of preservedLiveTools) {
+			if (pendingBlocks.has(tool.block)) continue;
+			preservedLiveTools.delete(id);
+			live.delete(tool.block);
+		}
+
+		// The journal distinguishes live calls hidden by display compaction from calls not yet committed.
+		const compactedBlocks = new Set<TranscriptBlock>();
+		if (preservedLiveTools.size > 0 && context.messages.some(message => message.role === "compactionSummary")) {
+			const replayedCallIds = new Set<string>();
+			for (const message of context.messages) {
+				if (message.role !== "assistant") continue;
+				for (const content of message.content) {
+					if (content.type === "toolCall") replayedCallIds.add(content.id);
+				}
 			}
-			live.delete(resolved.block);
+			const branch = this.viewSession.sessionManager.getBranch();
+			const boundary = branch.findLastIndex(entry => entry.type === "compaction");
+			for (let i = 0; i < boundary; i++) {
+				const entry = branch[i]!;
+				if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+				for (const content of entry.message.content) {
+					if (content.type !== "toolCall" || replayedCallIds.has(content.id)) continue;
+					const tool = preservedLiveTools.get(content.id);
+					if (tool) compactedBlocks.add(tool.block);
+				}
+			}
 		}
 		this.transcriptBlocks = new WeakMap();
 		this.#frame.welcomeBlock = undefined;
@@ -4453,7 +4485,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				if (!cfgStartupQuiet.get(settings)) this.#frame.showWelcome();
 				this.#syncHeaderExtras();
-				this.renderSessionContext(context, { preservedLiveToolCallIds });
+				for (const block of transcript.blocks()) {
+					if (compactedBlocks.has(block)) transcript.placeRetainedBlock(block);
+				}
+				this.renderSessionContext(context, { preservedLiveTools });
 			} finally {
 				transcript.setInsertionPoint(undefined);
 			}
@@ -7705,6 +7740,32 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleDebugTranscriptCommand(): Promise<void> {
 		return this.#commandController.handleDebugTranscriptCommand();
+	}
+
+	previewSubagentExitAnimation(): void {
+		const workspace = this.shell.host?.ansiWorkspace;
+		if (!workspace) {
+			this.showWarning("Petrification preview requires the fullscreen terminal workspace");
+			return;
+		}
+		const key = "debug:petrify";
+		workspace.close(key);
+		const opened = workspace.open(
+			key,
+			close => {
+				const progress = signal<number | undefined>(undefined);
+				const surface = createSurface(() => ({
+					main: [
+						jsx("text", { text: "Subagent work complete", tone: "success" }),
+						jsx("text", { text: "Background panes fade before closing.", tone: "muted" }),
+					],
+				}));
+				const dispose = animatePanePetrification(progress, () => true, close);
+				return { surface, petrification: progress, dispose };
+			},
+			{ label: "Petrification preview", focus: false },
+		);
+		if (!opened) this.showWarning("The terminal is too small to open the petrification preview");
 	}
 
 	handleShareCommand(): Promise<void> {

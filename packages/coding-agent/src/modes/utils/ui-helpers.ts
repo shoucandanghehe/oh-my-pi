@@ -6,14 +6,13 @@ import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { batch, jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
 import type { AgentSession } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
-import type { QueueSnapshot } from "../../session/agent-session-types";
+import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
@@ -51,7 +50,7 @@ import {
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
-import type { QueuedMessageGroup } from "../../ui/dock/queue";
+import type { QueuedMessageEdit, QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
@@ -60,7 +59,7 @@ import { normalizeBlobExtension } from "../../utils/image-format";
 import { imageAttachmentSource } from "../../utils/image-source";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import type { IrcExpiryReplay, ParkedAnchors, ParkedIrcExpiry } from "../controllers/event-controller";
-import { decodeStreamedToolArgs, streamingStringKeysForTool } from "../controllers/tool-args-reveal";
+import { decodeStreamedToolArgs, streamingStringKeysForTool } from "@oh-my-pi/pi-tui/chat/tool-args-reveal";
 import { presentKeyedRow, presentUsageRow, recapBlock } from "../controllers/event-blocks";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import {
@@ -77,6 +76,7 @@ import type {
 	AssistantView,
 	CompactionQueuedMessage,
 	InteractiveModeContext,
+	ModePromptInput,
 	PendingTool,
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
@@ -789,7 +789,9 @@ export class UiHelpers {
 				for (const content of message.content) {
 					if (content.type !== "toolCall") continue;
 					const afterToolSegment = timeline.afterToolCalls.get(content.id);
-					if (options.preservedLiveToolCallIds?.has(content.id)) {
+					const preserved = options.preservedLiveTools?.get(content.id);
+					if (preserved) {
+						transcript.placeRetainedBlock(preserved.block);
 						appendAssistantSegment(content.id);
 						continue;
 					}
@@ -891,7 +893,7 @@ export class UiHelpers {
 					? turnElapsedMs(turnStartedAt, message)
 					: undefined;
 			} else if (message.role === "toolResult") {
-				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
+				if (options.preservedLiveTools?.has(message.toolCallId)) continue;
 				const errored = erroredCalls.get(message.toolCallId);
 				// The placeholder for a call that never ran keeps the turn's error.
 				if (errored && isSyntheticToolResultMessage(message)) continue;
@@ -1582,7 +1584,7 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; imageLinks?: (string | undefined)[] },
+		options?: Omit<ModePromptInput, "images"> & { preserveDraft?: boolean },
 	): void {
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
@@ -1591,6 +1593,7 @@ export class UiHelpers {
 			mode,
 			images: queuedImages,
 			imageLinks: options?.imageLinks,
+			...(options?.audios && { audios: options.audios, audioLinks: options.audioLinks }),
 			...(richText === undefined ? {} : { richText }),
 		});
 		this.ctx.composer.addToHistory(text, richText);
@@ -1619,8 +1622,14 @@ export class UiHelpers {
 		const builtin = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
 			input:
-				message.images || message.richText
-					? { images: message.images, richText: message.richText, imageLinks: message.imageLinks }
+				message.images || message.richText || message.audios
+					? {
+							images: message.images,
+							richText: message.richText,
+							imageLinks: message.imageLinks,
+							audios: message.audios,
+							audioLinks: message.audioLinks,
+						}
 					: undefined,
 			draftDetached: true,
 		});
@@ -1632,6 +1641,7 @@ export class UiHelpers {
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
 				images: message.images,
+				audios: message.audios,
 				richText: text.endsWith(builtin)
 					? stripDraftPrefix(message.richText, text.length - builtin.length)
 					: undefined,
@@ -1645,6 +1655,7 @@ export class UiHelpers {
 				propagateErrors: true,
 				queueOnly: true,
 				images: message.images,
+				audios: message.audios,
 				richText: message.richText,
 				onPromptQueued: onQueued,
 			})
@@ -1653,11 +1664,15 @@ export class UiHelpers {
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
+			const forwarded = await this.ctx.session.prompt(text, {
+				richText: message.richText,
+				images: message.images,
+				audios: message.audios,
+			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
-		const options = { onPromptQueued: onQueued, richText: message.richText };
+		const options = { onPromptQueued: onQueued, richText: message.richText, audios: message.audios };
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>
@@ -1855,6 +1870,7 @@ export class UiHelpers {
 					first.images,
 					undefined,
 					first.richText,
+					first.audios,
 				);
 				if (!checkBranch([first, ...rest])) return false;
 				promptPromise = built
@@ -1879,6 +1895,7 @@ export class UiHelpers {
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
+						audios: first.audios,
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,

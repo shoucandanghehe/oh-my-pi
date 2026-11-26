@@ -251,6 +251,13 @@ export interface AgentViewRuleSource {
 /** The part of a registered tool the status line sizes (its prompt schema). */
 export type AgentViewToolSchema = Pick<AgentTool, "name" | "description" | "parameters">;
 
+/** Cloneable tool identity for the transcript when the tool itself lives on a worker. */
+export interface AgentViewToolRenderMetadata {
+	readonly name: string;
+	readonly label: string;
+	readonly builtIn: boolean;
+}
+
 /** Live agent-loop state the TUI reads on the session it shows. */
 export interface AgentViewLoopState extends AgentSessionLoopStateHandle {
 	/** Schemas of the tools registered on the loop (the status line sizes them). */
@@ -277,6 +284,9 @@ export interface AgentViewState {
 
 /** Live `tool_execution_update` event replayed when the TUI attaches mid-tool. */
 export type ToolExecutionUpdateEvent = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
+
+/** Renderer-owned `tool_stream_update` replayed when the TUI attaches mid-tool. */
+export type ToolStreamUpdateEvent = Extract<AgentSessionEvent, { type: "tool_stream_update" }>;
 
 /**
  * Whether `session` is homed on this thread. Thread bridges decode a handle
@@ -373,6 +383,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	continuePausedAgents(): Promise<ContinuePausedAgentsResult>;
 	/** Tool execution updates of tools still running, for mid-tool attach. */
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
+	/** Latest renderer previews for active tools, for mid-tool attach. */
+	activeToolStreamUpdates(): readonly ToolStreamUpdateEvent[];
 	/** Await persistence of messages already emitted. */
 	settleInFlightMessagePersistence(): Promise<void>;
 	/** Session context for transcript rendering. */
@@ -440,6 +452,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	commitTodoPhases(phases: TodoPhase[]): void;
 	/** Registered tool by name. */
 	getToolByName(name: string): AgentTool | undefined;
+	/** A worker's own tool identity, distinct from its main-thread renderer adapter. */
+	getToolRenderMetadata?(name: string): AgentViewToolRenderMetadata | undefined;
 	/** Whether a built-in tool with this name is registered. */
 	hasBuiltInTool(name: string): boolean;
 	/** Queued steering and follow-up messages. */

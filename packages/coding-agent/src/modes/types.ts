@@ -406,7 +406,7 @@ export interface CwdChangeOptions {
 export interface RenderSessionContextOptions {
 	updateFooter?: boolean;
 	/** Tool calls whose existing live block remains the sole render owner across a rebuild. */
-	preservedLiveToolCallIds?: ReadonlySet<string>;
+	preservedLiveTools?: ReadonlyMap<string, PendingTool>;
 }
 
 export interface RenderInitialMessagesOptions {
@@ -1110,6 +1110,7 @@ export interface InteractiveModeContext {
 	showDebugSelector(): Promise<void>;
 	/** Run debug tool `id` directly (`/debug <tool>`); warns when no tool has that id. */
 	runDebugTool(id: string): Promise<void>;
+	previewSubagentExitAnimation(): void;
 	showAgentHub(options?: AgentHubOpenOptions): void;
 	resetObserverRegistry(): void;
 

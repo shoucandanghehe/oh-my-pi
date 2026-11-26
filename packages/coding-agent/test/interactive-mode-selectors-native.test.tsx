@@ -70,6 +70,7 @@ describe("inline selectors in a Tern terminal", () => {
 		const list = () => ui.node("list", "list");
 		expect(list().p).toMatchObject({ empty: "No items", max: { lines: 7 } });
 		expect(list().c).toHaveLength(DEBUG_TOOLS.length);
+		expect(list().c).toContain(ui.node("item", "petrify").id);
 		expect(list().p.selected).toBe(ui.node("item", "open-artifacts").id);
 		expect(ui.node("text", "status").p.spans).toEqual([{ s: "muted", t: "Type to search" }]);
 

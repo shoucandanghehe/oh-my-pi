@@ -12,14 +12,41 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
-import type { UsageStatistics } from "../session/session-entries";
-import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
-import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../session/compaction/labels";
+import type { FileEntry, UsageStatistics } from "../session/session-entries";
+import { normalizeAssistantUsage, parseSessionEntries, visitEntriesFromFileStream } from "../session/session-loader";
+import { isIdleCompactionMarkerInfo } from "../session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
 import { createCompactionMarker } from "../session/transcript/idle-compaction-marker";
-import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
 import { jobResultOf } from "../session/transcript/tool-execution";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
+
+function transcriptEntry(entry: FileEntry): AgentTranscriptEntry | undefined {
+	if (entry.type === "message" && entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
+	if (
+		entry.type === "session" ||
+		entry.type === "message" ||
+		entry.type === "compaction" ||
+		entry.type === "custom_message" ||
+		entry.type === "model_change" ||
+		(entry.type === "custom" && jobResultOf(entry) !== undefined)
+	)
+		return entry;
+	if (
+		entry.type === "custom" &&
+		entry.customType === SHAKE_DELTA_TYPE &&
+		isRecord(entry.data) &&
+		isIdleCompactionMarkerInfo(entry.data.marker)
+	) {
+		const { id, parentId, timestamp } = entry;
+		return {
+			type: "message",
+			id,
+			parentId,
+			timestamp,
+			message: createCompactionMarker(entry.data.marker, timestamp),
+		};
+	}
+}
 
 /** Filesystem and parser used by local and host-backed transcript viewers. */
 export const agentTranscriptSource: AgentTranscriptSource = {
@@ -27,42 +54,20 @@ export const agentTranscriptSource: AgentTranscriptSource = {
 	parseEntries: text => {
 		const entries: AgentTranscriptEntry[] = [];
 		for (const entry of parseSessionEntries(text)) {
-			if (entry.type === "message") {
-				if (entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
-				entries.push(entry);
-			} else if (
-				entry.type === "compaction" ||
-				entry.type === "model_change" ||
-				(entry.type === "custom" && jobResultOf(entry))
-			) {
-				entries.push(entry);
-			} else if (
-				entry.type === "custom_message" &&
-				entry.display !== false &&
-				(entry.customType === "handoff" || entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE)
-			) {
-				const message = customMessageEntryMessage(entry);
-				if (message) {
-					const { id, parentId, timestamp } = entry;
-					entries.push({ type: "message", id, parentId, timestamp, message });
-				}
-			} else if (
-				entry.type === "custom" &&
-				entry.customType === SHAKE_DELTA_TYPE &&
-				isRecord(entry.data) &&
-				isIdleCompactionMarkerInfo(entry.data.marker)
-			) {
-				entries.push({
-					type: "message",
-					id: entry.id,
-					parentId: entry.parentId,
-					timestamp: entry.timestamp,
-					message: createCompactionMarker(entry.data.marker, entry.timestamp),
-				});
-			}
+			const parsed = transcriptEntry(entry);
+			if (parsed) entries.push(parsed);
 		}
 		return entries;
 	},
+	visitEntries: (file, visit, options) =>
+		visitEntriesFromFileStream(
+			file,
+			entry => {
+				const parsed = transcriptEntry(entry);
+				if (parsed) visit(parsed);
+			},
+			options,
+		),
 };
 
 /** Host services the Agent Hub reads (registry, lifecycle, IRC, activity), plus the transcript source its viewer reads. */

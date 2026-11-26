@@ -2,10 +2,10 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayCollapseCompacted, cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -324,18 +324,66 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 		expect(mode.pendingTools.get(bash.id)).toBe(completed ? undefined : live);
 	});
 
-	it("keeps a still-running background task's live handle across a rebuild", () => {
-		const task = call("task", { description: "run", prompt: "go" });
-		const running = toolResult(task, "running…", { async: { state: "running", jobId: "job-1", type: "task" } });
-		mockReplay([task], running);
-		const live = presentLive(task);
-		live.updateResult(running, true, task.id);
+	it.each(["uncompacted", "retained", "compacted"] as const)(
+		"keeps the original live task at its history position (%s)",
+		async history => {
+			const task = call("task", { description: "run", prompt: "go" });
+			const running = toolResult(task, "Review in progress", {
+				async: { state: "running", jobId: "job-1", type: "task" },
+			});
+			const manager = session.sessionManager;
+			const first = manager.appendMessage({ role: "user", content: "spawn it", timestamp: 1 });
+			manager.appendMessage(toolUseTurn([task]));
+			manager.appendMessage(running);
+			const later = manager.appendMessage({ role: "user", content: "Waiting on review", timestamp: 4 });
+			if (history !== "uncompacted") {
+				manager.appendCompaction(
+					"Earlier work summarized",
+					undefined,
+					history === "retained" ? first : later,
+					1000,
+					{
+						method: "soft",
+						tokensAfter: 100,
+					},
+				);
+				manager.appendMessage({ role: "user", content: "After compaction", timestamp: Date.now() + 1 });
+			}
 
-		mode.rebuildChatFromMessages();
+			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+			const live = presentLive(task);
+			live.updateResult(running, true, task.id);
+			mode.isInitialized = true;
+			mode.eventController.markBackgroundCalls(new Set([task.id]));
+			const collapse = cfgDisplayCollapseCompacted.get(settings);
+			cfgDisplayCollapseCompacted.set(settings, true);
+			try {
+				mode.rebuildChatFromMessages();
+			} finally {
+				cfgDisplayCollapseCompacted.set(settings, collapse);
+			}
 
-		expect(mode.pendingTools.get(task.id)).toBe(live);
-		expect(toolEntries()).toHaveLength(1);
-	});
+			expect(mode.pendingTools.get(task.id)).toBe(live);
+			expect(toolEntries()).toEqual([live]);
+			const rendered = transcriptText(mode.shell);
+			const position = rendered.indexOf("Review in progress");
+			expect(position).toBeGreaterThanOrEqual(0);
+			expect(rendered.indexOf("Waiting on review")).toBeGreaterThan(position);
+			if (history !== "uncompacted") expect(rendered.indexOf("soft-compacted")).toBeGreaterThan(position);
+
+			await mode.eventController.handleEvent({
+				type: "tool_execution_end",
+				toolCallId: task.id,
+				toolName: task.name,
+				result: {
+					content: [{ type: "text", text: "Review finished" }],
+					details: { async: { state: "completed", jobId: "job-1", type: "task" } },
+				},
+				isError: false,
+			});
+			expect(transcriptText(mode.shell)).toContain("Review finished");
+		},
+	);
 
 	it("keeps a shared read group attached while a sibling read is still in flight", () => {
 		const first = call("read", { path: "a.txt" });

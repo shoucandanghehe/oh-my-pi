@@ -28,6 +28,7 @@ export const DEBUG_TOOLS = [
 		inline: true,
 	},
 	{ id: "protocols", label: "Test: terminal protocols", detail: "Styling, links, text sizing, graphics, notify" },
+	{ id: "petrify", label: "Test: subagent pane petrification", detail: "Preview the ANSI pane exit animation" },
 	{
 		id: "request",
 		inline: true,

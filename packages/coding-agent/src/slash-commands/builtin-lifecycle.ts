@@ -744,7 +744,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		allowArgs: true,
 		// `/debug <tool>` runs that tool; bare `/debug` opens the menu.
 		handleTui: thenClear((ctx, command) => {
-			const tool = command.args.trim();
+			const tool = command.args.trim().toLowerCase();
 			return tool ? ctx.runDebugTool(tool) : ctx.showDebugSelector();
 		}),
 	},

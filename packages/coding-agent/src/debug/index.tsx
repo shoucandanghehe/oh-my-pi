@@ -70,6 +70,7 @@ export interface DebugHost {
 	showError(message: string): void;
 	showHookConfirm(title: string, message: string): Promise<boolean>;
 	handleDebugTranscriptCommand(): Promise<void>;
+	previewSubagentExitAnimation(): void;
 	/** Reopen the debug menu (a viewer closed). */
 	showDebugSelector(): Promise<void>;
 	/** Show a closable report panel (`/debug request`). */
@@ -210,6 +211,8 @@ export class DebugTools {
 				return this.#viewTerminalState();
 			case "protocols":
 				return this.#viewProtocols();
+			case "petrify":
+				return this.#host.previewSubagentExitAnimation();
 			case "transcript":
 				return this.#host.handleDebugTranscriptCommand();
 			case "clear-cache":
