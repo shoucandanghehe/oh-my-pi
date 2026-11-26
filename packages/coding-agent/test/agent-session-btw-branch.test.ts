@@ -8,6 +8,7 @@ import type {
 	SessionBeforeBranchResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestImageDescriptions } from "./helpers/image-description";
 import {
@@ -118,11 +119,70 @@ it.each<[string, BtwOptions["onBranch"]]>([
 	expectPromoted(session, "why did this fail?");
 });
 
+it("promotes a durable topic at its frozen anchor and keeps paired tool messages", async () => {
+	const { session } = await btwSession();
+	const manager = session.sessionManager;
+	const anchor = manager.appendMessage({ role: "user", content: "original context", timestamp: 1 });
+	manager.appendMessage({ role: "user", content: "Main advanced independently", timestamp: 2 });
+	await manager.ensureOnDisk();
+	const childCall: AssistantMessage = {
+		...btwAssistant(),
+		content: [{ type: "toolCall", id: "btw-read", name: "read", arguments: { path: "README.md" } }],
+		stopReason: "toolUse",
+		timestamp: 4,
+	};
+	const result = await session.branchFromBtw({
+		sessionId: manager.getSessionId(),
+		anchorLeafId: anchor,
+		turns: [],
+		messages: [
+			{ role: "user", content: "check this file", timestamp: 3 },
+			childCall,
+			{
+				role: "toolResult",
+				toolCallId: "btw-read",
+				toolName: "read",
+				content: [{ type: "text", text: "The file exists." }],
+				isError: false,
+				timestamp: 5,
+			},
+			{ ...btwAssistant(), timestamp: 6 },
+		],
+	});
+	expect(result.cancelled).toBe(false);
+	await manager.flush();
+	const reopened = await SessionManager.open(result.sessionFile!);
+	try {
+		const messages = reopened.buildSessionContext().messages;
+		expect(messages.filter(message => message.role === "user").map(message => message.content)).toEqual([
+			"seed",
+			"original context",
+			"check this file",
+		]);
+		const call = messages.at(-3);
+		expect(call).toMatchObject({
+			role: "assistant",
+			content: [{ type: "toolCall", id: "btw-read", name: "read" }],
+		});
+		expect(messages.at(-2)).toMatchObject({
+			role: "toolResult",
+			toolCallId: "btw-read",
+			content: [{ type: "text", text: "The file exists." }],
+		});
+		expect(call?.role === "assistant" && call.providerPayload).toBeUndefined();
+	} finally {
+		await reopened.close();
+	}
+});
+
 it.each([
 	["a vision model", ["text", "image"]],
 	["a text-only model, with a vision description", ["text"]],
 ] as const)("keeps the images of the /btw question in the branch for %s", async (_label, input) => {
-	const { session, mock, visionCalls } = await btwSession({ model: { ...sonnet(), input: [...input] } });
+	// The request route recomputes effective modalities from vendor input.
+	const { session, mock, visionCalls } = await btwSession({
+		model: { ...sonnet(), input: [...input], vendorInput: [...input] },
+	});
 	const screenshot: ImageContent = { type: "image", data: "c2NyZWVuc2hvdA==", mimeType: "image/png" };
 	const asked = "what is wrong here? [Image #1]";
 

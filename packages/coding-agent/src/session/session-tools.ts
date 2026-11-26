@@ -72,6 +72,7 @@ import {
 	denyError,
 	resolveApproval,
 	resolveApprovalFromContext,
+	resolveToolTier,
 	restrictedFolderReason,
 } from "../tools/approval";
 import { getApprovalGrants } from "../tools/approval-cache";
@@ -506,6 +507,8 @@ interface PromptSurface {
 	mcpRoutes: string;
 	/** Whether `security://` prompt guidance is enabled (reconciled via `cfgSessionToolGates`). */
 	securityEnabled: boolean;
+	/** The policy the memory instructions and tools were rendered under. */
+	memoryDisabled: boolean;
 	/**
 	 * What the system prompt renders from the model: its id (with `includeModelInPrompt`), delegation
 	 * policy, inline-descriptor choice and matched template. Equal across a model switch ⇒ the new
@@ -561,6 +564,8 @@ interface RenderedHead {
 export interface PersistedHeadData {
 	/** The omp version that rendered the head; a resume under another version folds it (absent in older entries). */
 	readonly version?: string;
+	/** Older heads predate memory opt-out and count as enabled. */
+	readonly memoryDisabled?: boolean;
 	readonly modelKey: string;
 	readonly systemPrompt: string[];
 	readonly wire: WireTools | undefined;
@@ -591,10 +596,12 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		}
 	}
 	const version = typeof data.version === "string" ? data.version : undefined;
+	const memoryDisabled = data.memoryDisabled === true;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
 			version,
+			memoryDisabled,
 			modelKey: data.modelKey,
 			systemPrompt,
 			wire: undefined,
@@ -616,6 +623,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 	const restored = wire as unknown as WireTools;
 	return {
 		version,
+		memoryDisabled,
 		modelKey: data.modelKey,
 		systemPrompt,
 		wire: restored,
@@ -634,6 +642,7 @@ export interface HeadsSnapshot {
 /** What a fold reports to the host. */
 export interface HeadFold {
 	readonly modelKey: string;
+	readonly memoryDisabled?: boolean;
 	readonly systemPrompt: readonly string[];
 	readonly wire: WireTools | undefined;
 	readonly promptHash: string;
@@ -659,6 +668,23 @@ interface PendingNoticePreview<T> {
 interface ToolCommandMountNoticeProjection {
 	notice: CustomMessage<ToolCommandMountNoticeDetails> | undefined;
 	announcedMounts: Set<string>;
+}
+
+// A "read" approval tier alone is insufficient: other tools mutate local session state.
+const BTW_INVESTIGATION_TOOLS = new Set(["read", "glob", "grep", "ast_grep", "web_search", "recall", "reflect"]);
+
+export function isBtwInvestigationTool(name: string): boolean {
+	return BTW_INVESTIGATION_TOOLS.has(name) || name === "lsp" || name === "github";
+}
+
+export function isBtwReadOnlyToolCall(tool: AgentTool, args: Record<string, unknown>): boolean {
+	if (BTW_INVESTIGATION_TOOLS.has(tool.name)) return true;
+	if (tool.name !== "lsp" && tool.name !== "github") return false;
+	try {
+		return resolveToolTier(tool, args) === "read";
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -1203,6 +1229,7 @@ export class SessionTools {
 			mcpInstructions: new Map(this.#getMcpServerInstructions?.()),
 			mcpRoutes: this.#mountedMCPRouteSignature(),
 			securityEnabled: cfgSecurityEnabled.get(this.#host.settings) === true,
+			memoryDisabled: this.#host.sessionManager.isMemoryDisabled(),
 			modelPrompt: this.#modelPromptKey(),
 		};
 	}
@@ -2061,6 +2088,7 @@ export class SessionTools {
 		if (!model) return true;
 		const key = wireModelKey(model);
 		const head = this.#heads.get(key);
+		if (head && head.surface.memoryDisabled !== this.#host.sessionManager.isMemoryDisabled()) return true;
 		if (key !== this.#headModelKey) {
 			// A model change not yet reconciled (a model-dependent tool reconciling first): the incoming
 			// model's kept head decides, so a still-warm one is not overwritten.
@@ -2164,6 +2192,7 @@ export class SessionTools {
 		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
 		return {
 			modelKey,
+			memoryDisabled: head.surface.memoryDisabled,
 			systemPrompt,
 			wire,
 			promptHash,
@@ -2317,6 +2346,7 @@ export class SessionTools {
 		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
 		return {
 			modelKey,
+			memoryDisabled: head.surface.memoryDisabled,
 			systemPrompt,
 			wire,
 			promptHash,
@@ -2382,7 +2412,10 @@ export class SessionTools {
 		const key = wireModelKey(model);
 		const kept = this.#heads.get(key);
 		if (kept) {
-			if (!this.#host.headFoldAllowed(key, kept.foldedAtSeq)) {
+			if (
+				kept.surface.memoryDisabled === this.#host.sessionManager.isMemoryDisabled() &&
+				!this.#host.headFoldAllowed(key, kept.foldedAtSeq)
+			) {
 				this.#restoreCommittedHead(kept);
 				return;
 			}
@@ -3475,8 +3508,8 @@ export class SessionTools {
 			.map(tool => tool.name)
 			.sort()
 			.join("\u0002");
-		const securitySegment = surface.securityEnabled ? "1" : "0";
-		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${securitySegment}`;
+		const policySegment = `${Number(surface.securityEnabled)}${Number(surface.memoryDisabled)}`;
+		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${policySegment}`;
 	}
 
 	/**
