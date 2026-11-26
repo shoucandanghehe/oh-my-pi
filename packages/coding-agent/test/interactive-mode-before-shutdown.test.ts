@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -91,7 +91,7 @@ describe("InteractiveMode pre-quit extension gate", () => {
 			flags: new Map(),
 			shortcuts: new Map(),
 		};
-		const manager = SessionManager.inMemory(tempDir.path());
+		const manager = SessionManager.create(tempDir.path(), tempDir.path());
 		const runner = new ExtensionRunner([extension], new ExtensionRuntime(), tempDir.path(), manager, modelRegistry);
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [], messages: [] } }),
@@ -184,6 +184,40 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		expect(shutdownEvents).toBe(1);
 		expect(postmortem.quit).toHaveBeenCalledTimes(1);
 	});
+
+	it.each([false, true])(
+		"uses durable teardown without another close confirmation (pending operator quit: %s)",
+		async pendingQuit => {
+			const entered = Promise.withResolvers<AbortSignal>();
+			const late = Promise.withResolvers<SessionBeforeShutdownResult>();
+			beforeShutdown = event => {
+				if (!pendingQuit) return { cancel: true };
+				entered.resolve(event.signal);
+				return late.promise;
+			};
+			const pausedExit = vi.spyOn(session, "disposeForPausedExit");
+			const showStatus = vi.spyOn(mode, "showStatus");
+			agentPauseGate.pause();
+			try {
+				const quitting = pendingQuit ? mode.shutdown() : undefined;
+				const signal = pendingQuit ? await entered.promise : undefined;
+				const saving = mode.shutdownWhilePaused();
+				expect(showStatus.mock.calls).toEqual([["Saving paused session…"]]);
+				expect(await saving).toBe(true);
+				await quitting;
+				expect(signal?.aborted).toBe(pendingQuit ? true : undefined);
+				expect(attempts).toBe(pendingQuit ? 1 : 0);
+				expect(laterHandlers).toBe(0);
+				expect(pausedExit).toHaveBeenCalledTimes(1);
+				expect(session.isDisposed).toBe(true);
+				expect(shutdownEvents).toBe(1);
+				expect(postmortem.quit).toHaveBeenCalledTimes(1);
+			} finally {
+				late.resolve({ cancel: true });
+				agentPauseGate.resume();
+			}
+		},
+	);
 
 	it.each([
 		["a further Ctrl+D", (m: InteractiveMode): void => m.handleCtrlD()],

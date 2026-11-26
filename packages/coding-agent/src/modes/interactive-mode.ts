@@ -1165,6 +1165,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#autocompleteProviderFactories: AutocompleteProviderFactory[] = [];
 	#cleanupUnsubscribe?: () => void;
 	#signalTeardown?: SessionTeardown;
+	#pausedExitRequested = false;
 	readonly #version: string;
 	/** The startup changelog under the welcome card, kept so a live config-warning change can rebuild the header (#10048). */
 	#headerAfter: (() => JSXNode) | undefined;
@@ -2115,11 +2116,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			getDraftText: () => this.#inputController.getDraftText(),
 			beginDispose: () => {
 				this.#closeAttempt?.abort();
-				this.session.beginDispose();
+				if (!this.#pausedExitRequested) this.session.beginDispose();
 				this.statusLine.dispose();
 			},
 			saveDraft: text => this.sessionManager.saveDraft(text),
 			disposeSession: async reason => {
+				if (this.#pausedExitRequested) {
+					await this.session.disposeForPausedExit();
+					return;
+				}
 				await this.#btwController.dispose();
 				await this.session.dispose({
 					mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
@@ -7054,11 +7059,19 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * cancellable and first ask extensions through `session_before_shutdown`.
 	 */
 	async shutdown(options?: { cancellable?: boolean }): Promise<void> {
+		await this.#shutdown(options?.cancellable !== false, false);
+	}
+
+	shutdownWhilePaused(): Promise<boolean> {
+		return this.#shutdown(false, true);
+	}
+
+	async #shutdown(cancellable: boolean, paused: boolean): Promise<boolean> {
 		if (this.#isShuttingDown) {
-			// Another close request ends the pending attempt's prompts; that
-			// attempt keeps ownership of teardown and can no longer be cancelled.
+			// Repeated requests abort outstanding prompts. A durable paused exit
+			// can take over before teardown begins; it must not dispose as a normal quit.
 			this.#closeAttempt?.abort();
-			return;
+			if (!paused || !this.#closeAttempt) return true;
 		}
 		// The previous graceful teardown failed AT the memoized session.dispose()
 		// (the session is already disposing), so it re-rejects identically forever
@@ -7068,26 +7081,32 @@ export class InteractiveMode implements InteractiveModeContext {
 		// matching the Ctrl+C hard-abort exit code in input-controller.
 		if (this.#teardownFailed) {
 			await this.#quitHostOwned(130);
-			return;
+			return true;
 		}
 		const signal = this.#beginClose();
+		if (paused) this.showStatus("Saving paused session…");
 		// Reversible decisions first: nothing has been stopped yet, so a refusal
 		// leaves the session exactly as it was.
-		if (options?.cancellable !== false && !(await this.session.confirmClose(signal))) {
+		const confirmed = !cancellable || (await this.session.confirmClose(signal));
+		if (this.#closeAttempt?.signal !== signal) return false;
+		if (!confirmed) {
 			this.#abandonClose();
 			this.showStatus("Session close cancelled");
 			// The refusal covers only this quit, not a pending `ctx.shutdown()`.
 			if (this.shutdownRequested) void this.checkShutdownRequested();
-			return;
+			return false;
 		}
 		// A signal teardown or stop() took over while extensions were asked.
-		if (this.session.isDisposed || this.#dialogLifetime.signal.aborted) return;
-		const worktreePlan = await this.#planOwnedWorktreeExit(signal);
+		if (this.session.isDisposed || this.#dialogLifetime.signal.aborted) return false;
+		const worktreePlan = paused ? [] : await this.#planOwnedWorktreeExit(signal);
+		if (this.#closeAttempt?.signal !== signal) return false;
+		this.#pausedExitRequested = paused;
 		try {
 			await this.#teardown({ clearResume: true });
 		} catch (error) {
+			this.#pausedExitRequested = false;
 			this.#handleTeardownError("close", error);
-			return;
+			return false;
 		}
 		for (const message of await removeExitWorktrees(worktreePlan)) {
 			process.stderr.write(`${chalk.yellow(message)}\n`);
@@ -7099,10 +7118,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		const sessionId = this.#resumableSessionId();
 		if (sessionId) {
 			// Command on its own line so triple-click selects just the command (#11001).
-			process.stderr.write(`\n${chalk.dim("Resume this session with")}\n${chalk.dim(resumeCommand(sessionId))}\n`);
+			const hint = paused ? "Paused session. Resume with" : "Resume this session with";
+			process.stderr.write(`\n${chalk.dim(hint)}\n${chalk.dim(resumeCommand(sessionId))}\n`);
+			if (paused) process.stderr.write(`${chalk.dim("Then run /continue.")}\n`);
 		}
 
 		await this.#quitHostOwned(0);
+		return true;
 	}
 
 	#handleTeardownError(action: "close" | "restart", error: unknown): void {
@@ -7250,6 +7272,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Shared `shutdown()`/`restart()` teardown: dispose the session and hand the terminal back. */
 	async #teardown(options?: { clearResume?: boolean }): Promise<void> {
+		this.#closeAttempt = undefined;
 		// An in-flight loop condition (or a deferred auto-submit timer) must not
 		// outlive session disposal: an unaborted `sleep 30`-style condition can
 		// resolve mid-teardown and drive `#passesLoopCondition` into invoking the
@@ -7257,8 +7280,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#abortLoopCondition();
 		this.#cancelLoopAutoSubmit();
 
-		// Report progress only once the teardown itself lingers, so a fast close
-		// stays silent and time spent in exit prompts never counts.
+		// Escalate only once teardown itself lingers; time spent in exit prompts
+		// never counts, and a fast normal exit or restart stays silent.
 		const stillClosingTimer = setTimeout(() => {
 			this.showStatus("Still closing… (flushing memory backend / network)");
 		}, STILL_CLOSING_DELAY_MS);
@@ -7271,7 +7294,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			// session is disposed, under the same still-closing progress notice.
 			await this.collabController.shutdown("host exited");
 			await this.#liveCommandController.stop();
-			await this.#btwController.dispose();
+			if (!this.#pausedExitRequested) await this.#btwController.dispose();
 			this.#omfgController.dispose();
 			this.#cleanseController.dispose();
 			this.#focusController.dispose();
@@ -7284,6 +7307,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			// before `init()` completed falls back to a direct dispose.
 			if (this.#signalTeardown) {
 				await this.#signalTeardown();
+			} else if (this.#pausedExitRequested) {
+				await this.sessionManager.saveDraft(this.#inputController.getDraftText());
+				await this.session.disposeForPausedExit();
 			} else {
 				await this.session.dispose({
 					mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
