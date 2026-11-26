@@ -555,27 +555,35 @@ describe("AgentSession message pipeline", () => {
 		// equal, while the side context and stream must not mix them.
 		[
 			"model instance",
-			"model",
+			"Active model changed during ephemeral turn",
 			(session: AgentSession) => session.agent.setModel({ ...MINI, baseUrl: "https://replacement.invalid/v1" }),
 		],
-		["session", "session", async (session: AgentSession) => expect(await session.newSession()).toBe(true)],
-	] as const)("rejects a side turn when its %s changes during context preparation", async (_label, what, change) => {
-		const side = recorder();
-		const session = makeSession({ sideStreamFn: side.fn });
-		const entered = Promise.withResolvers<void>();
-		const resume = Promise.withResolvers<void>();
-		vi.spyOn(session.agent, "buildSideRequestContext").mockImplementation(async messages => {
-			entered.resolve();
-			await resume.promise;
-			return { messages, tools: [] };
-		});
-		const turn = session.runEphemeralTurn({ promptText: "Question?" });
-		await entered.promise;
-		await change(session);
-		resume.resolve();
-		await expect(turn).rejects.toThrow(`Active ${what} changed during ephemeral turn`);
-		expect(side.contexts).toHaveLength(0);
-	});
+		[
+			"session",
+			"Active session changed during ephemeral turn",
+			async (session: AgentSession) => expect(await session.newSession()).toBe(true),
+		],
+		["disposed session", "Session disposed during ephemeral turn", (session: AgentSession) => session.dispose()],
+	] as const)(
+		"rejects a side turn when its %s becomes stale during context preparation",
+		async (_label, error, change) => {
+			const side = recorder();
+			const session = makeSession({ sideStreamFn: side.fn });
+			const entered = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			vi.spyOn(session.agent, "buildSideRequestContext").mockImplementation(async messages => {
+				entered.resolve();
+				await resume.promise;
+				return { messages, tools: [] };
+			});
+			const turn = session.runEphemeralTurn({ promptText: "Question?" });
+			await entered.promise;
+			await change(session);
+			resume.resolve();
+			await expect(turn).rejects.toThrow(error);
+			expect(side.contexts).toHaveLength(0);
+		},
+	);
 
 	it.each(["tool", "caller"] as const)(
 		"stops registered-tool side inference on %s cancellation",
