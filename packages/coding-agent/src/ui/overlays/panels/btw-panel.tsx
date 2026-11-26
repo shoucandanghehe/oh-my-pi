@@ -67,6 +67,7 @@ export interface BtwPanelProps {
 	onBranch?(): void;
 	onInject?(): void;
 	onFollowUp?(): void;
+	onOpenThread?(): void;
 }
 
 /** What the footer says beside its hints; `note` replaces both (branching). */
@@ -89,21 +90,25 @@ function footerOf(props: BtwPanelProps): Footer {
 	const status = state.status();
 	const copied = state.copied();
 	const hasText = state.answer().trim() !== "";
+	const open = props.onOpenThread ? [{ keys: ["enter"], label: "to open thread" }] : [];
 	const symbols = currentTheme().symbols;
 	return untrack(() => {
 		const close: KeyHint = { keys: interruptKbd(), label: "to close" };
 		switch (status) {
 			case "streaming":
-				return { hints: [{ keys: interruptKbd(), label: "to cancel" }] };
+				return { hints: [...open, { keys: interruptKbd(), label: "to cancel" }] };
 			case "branching":
 				return { hints: [], note: { s: "muted", t: `${symbols.symbol("status.pending")} Branching to chat…` } };
 			case "aborted":
-				return { status: { s: "warning", t: `${symbols.symbol("status.warning")} Cancelled` }, hints: [close] };
+				return {
+					status: { s: "warning", t: `${symbols.symbol("status.warning")} Cancelled` },
+					hints: [...open, close],
+				};
 			case "error":
-				return { status: { s: "error", t: `${symbols.symbol("status.error")} Error` }, hints: [close] };
+				return { status: { s: "error", t: `${symbols.symbol("status.error")} Error` }, hints: [...open, close] };
 		}
-		if (!hasText) return { hints: [close] };
-		const hints: KeyHint[] = [];
+		if (!hasText) return { hints: [...open, close] };
+		const hints: KeyHint[] = [...open];
 		if (props.canInject?.()) hints.push({ keys: ["alt", "i"], label: "to inject" });
 		hints.push({ keys: ["c"], label: copied ? "to copy again" : "to copy" });
 		if (props.canBranch?.() ?? true) hints.push({ keys: ["b"], label: "to branch" });
@@ -152,10 +157,15 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 				return { title: title ?? `/btw ${props.question}`, copied };
 			}}
 			onKey={key => {
+				if (key.kind === "release") return false;
 				const status = untrack(state.status);
 				if (matchesAppInterrupt(key)) {
 					if (status === "streaming") props.onCancel?.();
 					else props.onClose?.();
+					return true;
+				}
+				if (key.id === "enter" && props.onOpenThread && status !== "branching") {
+					props.onOpenThread();
 					return true;
 				}
 				const hook = COMPLETE_KEYS[key.id];

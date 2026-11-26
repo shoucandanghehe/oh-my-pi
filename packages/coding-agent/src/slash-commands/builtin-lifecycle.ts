@@ -679,8 +679,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	{
 		name: "btw",
 		icon: "question",
-		description: "Ask a side question, or browse this session's BTW history",
-		inlineHint: "[question]",
+		description: "Open BTW, ask a side question, or browse ephemeral history",
+		inlineHint: "[question | --history]",
 		allowArgs: true,
 		handleTui: wholeDraftHandler((ctx, question, images) => ctx.handleBtwCommand(question, images)),
 	},
