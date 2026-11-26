@@ -516,6 +516,22 @@ describe("Gemini 4", () => {
 	});
 });
 
+it("binds GPT-6.2 reasoning to its prefix only on the Responses APIs", () => {
+	for (const [provider, api] of [
+		["openai", "openai-responses"],
+		["openai-codex", "openai-codex-responses"],
+		["azure-openai", "azure-openai-responses"],
+	] as const) {
+		for (const id of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+			expect(mk(id, api, provider).thinking?.prefixBinding).toBe(true);
+		}
+		for (const id of ["gpt-6.1-sol", "gpt-6-astra"]) {
+			expect(mk(id, api, provider).thinking?.prefixBinding).toBeUndefined();
+		}
+	}
+	expect(mk("gpt-6.2-sol", "openai-completions", "openai").thinking?.prefixBinding).toBeUndefined();
+});
+
 describe("Claude Haiku 5.5 discovery", () => {
 	it("materializes a bare /v1/models row as adaptive and priced", () => {
 		const haiku55 = buildModel({
