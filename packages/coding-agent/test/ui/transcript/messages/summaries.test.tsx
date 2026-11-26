@@ -4,16 +4,21 @@ import { signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { getKeybindings, KeybindingsManager, setKeybindings } from "../../../../src/config/keybindings/keybindings";
-import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
+import { Settings } from "../../../../src/config/settings";
+import { messageFace } from "../../../../src/modes/interactive/messages";
+import { createBtwSummaryMessage } from "../../../../src/session/messages";
+import { Shell } from "../../../../src/ui/shell/index";
 import {
 	BranchSummaryBlock,
 	type CompactionSummary,
 	CompactionSummaryBlock,
 	HandoffSummaryBlock,
 } from "../../../../src/ui/transcript/messages/summaries";
+import { nativeShell } from "../../../helpers/native-shell";
 import { screenSuite, single } from "./harness";
 
 let originalBindings: KeybindingsManager | undefined;
@@ -77,6 +82,43 @@ test("terminal and native dividers follow the current symbol preset and the meth
 	} finally {
 		setCurrentTheme(original);
 	}
+});
+
+test("Main displays BTW sources as separate cards without exposing the model message", async () => {
+	await Settings.init({ inMemory: true });
+	const shell = new Shell();
+	const message = createBtwSummaryMessage([
+		{ threadKey: "private-one", threadTitle: "\x1b[31mCache\x1b[0m &\tlatency\n", summary: "Keep `a < b` intact." },
+		{ threadKey: "private-two", threadTitle: "Approval <review>", summary: "**Wait** for approval." },
+	]);
+	const face = messageFace(message, {
+		expanded: () => true,
+		activityVisible: () => true,
+		advisorCollapsedLines: () => 0,
+		renderer: () => () => undefined,
+		onRenderError: () => {},
+		imageLinks: () => undefined,
+		skillPath: () => undefined,
+		actions: () => false,
+		hour12: () => undefined,
+		promptZones: () => false,
+		magicKeywords: () => [],
+		onUserAction: () => {},
+	})!;
+	await using ui = await nativeShell(shell);
+	shell.dock.slot("btw").set(face.face);
+	const cards = ui.children(ui.surface().dock[0]!);
+	expect(cards.map(node => node.p.head)).toEqual([
+		[{ t: "From BTW · Cache & latency", s: "customMessageLabel strong" }],
+		[{ t: "From BTW · Approval <review>", s: "customMessageLabel strong" }],
+	]);
+	expect(cards.map(node => ui.children(node)[0]?.p.text)).toEqual([
+		"Keep `a < b` intact.",
+		"**Wait** for approval.",
+	]);
+	const rendered = JSON.stringify(ui.tree(ui.surface().dock[0]!.id));
+	expect(rendered).not.toMatch(/<btw-summary|private-one|private-two/);
+	expect(message.content).toContain('thread-key="private-one"');
 });
 
 function toggled(expanded: { set(value: boolean): void }, label: string): void {
