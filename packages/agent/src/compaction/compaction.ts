@@ -766,8 +766,8 @@ export interface SummaryOptions {
 	remotePromptCacheKey?: string;
 	/** Mutable provider state used to keep Codex compaction on the live session identity. */
 	providerSessionState?: Map<string, ProviderSessionState>;
-	/** Whether Codex remote compaction should prefer the provider WebSocket transport. */
-	preferWebsockets?: boolean;
+	/** Codex remote compaction WebSocket preference, including WS-only mode. */
+	preferWebsockets?: SimpleStreamOptions["preferWebsockets"];
 	/**
 	 * The `text.verbosity` the session's normal turns send. V2 remote compaction
 	 * re-issues the normal turn's body, and the backend keys its prompt cache on

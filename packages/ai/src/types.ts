@@ -511,6 +511,8 @@ export interface RawSseEvent {
 export interface CodexCompactionContext {
 	/** Stable only for one logical compaction, including parallel summary calls. */
 	operationId: string;
+	/** The live turn may continue before this snapshot is applied. Local to the transport. */
+	speculative?: boolean;
 	trigger: "manual" | "auto";
 	reason: "user_requested" | "context_limit" | "model_downshift" | "comp_hash_changed";
 	phase: "standalone_turn" | "pre_turn" | "mid_turn";
@@ -527,8 +529,8 @@ export interface CodexCompactionMetadata {
 }
 
 /** Dispatch context combining canonical metadata with its local operation identity. */
-export interface CodexCompactionRequestContext extends CodexCompactionMetadata {
-	operationId: string;
+export interface CodexCompactionRequestContext extends CodexCompactionContext {
+	implementation: CodexCompactionMetadata["implementation"];
 }
 
 /** On-demand compaction request (`compact-2026-09-04` beta). */
@@ -1032,8 +1034,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	kimiApiFormat?: "openai" | "anthropic";
 	/** API format for Synthetic provider: "openai" or "anthropic" (default: "openai") */
 	syntheticApiFormat?: "openai" | "anthropic";
-	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
-	preferWebsockets?: boolean;
+	/** Standard Responses is opt-in and catalog-gated; false vetoes true. Codex additionally supports "only" without SSE fallback. */
+	preferWebsockets?: OpenAIWebSocketPreference;
 	/**
 	 * OpenRouter routing-variant suffix automatically appended to model IDs when
 	 * the request targets OpenRouter (`model.provider === "openrouter"`). Common

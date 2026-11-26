@@ -41,6 +41,7 @@ import type {
 	AssistantMessage,
 	CodexCompactionContext,
 	FetchImpl,
+	Message,
 	Model,
 	ProviderSessionState,
 	SimpleStreamOptions,
@@ -1830,6 +1831,83 @@ describe("Responses Lite remote compaction", () => {
 		expect(body.reasoning?.effort).toBe(switched.reasoning?.effort);
 		expect(body.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
 	});
+
+	test.each([false, true])(
+		"an in-flight V2 speculation keeps the live WS-only delta and replays its cache prefix (Lite: %s)",
+		async lite => {
+			Bun.env.PI_CODEX_RESPONSES_LITE = lite ? "1" : "0";
+			const pending = Promise.withResolvers<() => void>();
+			let turns = 0;
+			const respond: CodexSocketResponder = (emit, request) => {
+				if (JSON.stringify(request.input).includes('"compaction_trigger"')) {
+					pending.resolve(() => compactionEvents("speculation").forEach(emit));
+				} else {
+					assistantTextEvents("done", `main-${++turns}`).forEach(emit);
+				}
+			};
+			await withCodexSocketServer(respond, async ({ baseUrl, connections, closes }, providerSessionState) => {
+				const model = makeCodexLiteModel({ id: "gpt-6.2-sol", preferWebsockets: true, baseUrl });
+				const { fetch, requests } = recordFetch();
+				const options = { sessionId: "live", preferWebsockets: "only", providerSessionState, fetch } as const;
+				const systemPrompt = ["project instructions"];
+				const messages: Message[] = [{ role: "user", content: "first", timestamp: 1 }];
+				const turn = (reasoning: "low" | "high") =>
+					ai
+						.streamSimple(model, { systemPrompt, messages }, { ...options, apiKey: "test-key", reasoning })
+						.result();
+				const first = await turn("low");
+				messages.push(first, { role: "user", content: "second", timestamp: 3 });
+				const second = await turn("high");
+				messages.push(second);
+				const summary = runCompact(
+					v2Preparation({ messagesToSummarize: messages.slice(), recentMessages: [] }),
+					model,
+					{
+						...options,
+						remoteSystemPrompt: systemPrompt,
+						thinkingLevel: ThinkingLevel.High,
+						codexCompaction: { ...TEST_CODEX_COMPACTION, phase: "standalone_turn", speculative: true },
+					},
+				);
+				const release = await Promise.race([
+					pending.promise,
+					summary.then(() => {
+						throw new Error("Expected a pending compaction request");
+					}),
+				]);
+				messages.push({ role: "user", content: "while summarizing", timestamp: 5 });
+				try {
+					const reply = await turn("high");
+					expect(reply.errorMessage).toBeUndefined();
+					expect(reply.stopReason).toBe("stop");
+				} finally {
+					release();
+					await summary;
+				}
+				const [initial, update, next] = connections[0]!;
+				const [snapshot] = connections[1]!;
+				expect(requests).toHaveLength(0);
+				expect(next).toMatchObject({
+					previous_response_id: "response-main-2",
+					input: [expect.objectContaining({ role: "user" })],
+				});
+				expect(snapshot!.prompt_cache_key).toBe("live");
+				expect(snapshot!.previous_response_id).toBeUndefined();
+				const prefix = initial!.input as unknown[];
+				const delta = update!.input as unknown[];
+				expect(delta).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+				expect(snapshot!.input).toEqual([
+					...prefix,
+					expect.objectContaining({ role: "assistant" }),
+					...delta,
+					expect.objectContaining({ role: "assistant" }),
+					{ type: "compaction_trigger" },
+				]);
+				await closes[1]!.promise;
+				expect(getOpenAICodexTransportDetails(model, options).canAppend).toBe(true);
+			});
+		},
+	);
 
 	test("V2 compaction rides the live Lite WebSocket in the turn's shape and resets its append baseline", async () => {
 		const respond: CodexSocketResponder = (emit, request) => {

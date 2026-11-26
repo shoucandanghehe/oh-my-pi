@@ -65,6 +65,7 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
+	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -378,16 +379,12 @@ function usageOverflowDeadEndNotice(reportedInputTokens: number, contextWindow: 
 }
 
 /** Creates one provider-scoped compaction lifecycle descriptor. */
-export function createCodexCompactionContext(options: {
-	trigger: CodexCompactionContext["trigger"];
-	reason: CodexCompactionContext["reason"];
-	phase: CodexCompactionContext["phase"];
-}): CodexCompactionContext {
+export function createCodexCompactionContext(
+	options: Pick<CodexCompactionContext, "trigger" | "reason" | "phase" | "speculative">,
+): CodexCompactionContext {
 	return {
 		operationId: crypto.randomUUID(),
-		trigger: options.trigger,
-		reason: options.reason,
-		phase: options.phase,
+		...options,
 		strategy: "memento",
 	};
 }
@@ -554,8 +551,8 @@ export interface SessionMaintenanceHost {
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
 	providerSessionState: Map<string, ProviderSessionState>;
-	/** Codex-only request preference from the live session setting. */
-	preferWebsockets(model: Model): boolean | undefined;
+	/** Per-model WebSocket preference from the live transport settings. */
+	preferWebsockets(model: Model): SimpleStreamOptions["preferWebsockets"];
 	model(): Model | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	isDisposed(): boolean;
@@ -3192,6 +3189,7 @@ export class SessionMaintenance {
 				trigger: "auto",
 				reason: "context_limit",
 				phase: "standalone_turn",
+				speculative: true,
 			});
 			const result = await this.#compactWithFallbackModel(
 				method,

@@ -1689,6 +1689,125 @@ describe("openai-codex streaming", () => {
 		});
 	});
 
+	it.each(["handshake", "stream", "connection-limit", "reopen"] as const)(
+		"WS-only surfaces exhausted %s retries and resumes incremental turns on the next request",
+		async failurePhase => {
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			const fetch = captureFetch();
+			let failing = true;
+			const ws = installScriptedWebSocket(
+				(socket, request, index) => {
+					if (!failing) return replyWithAnswer(socket, request, index);
+					if (failurePhase === "connection-limit") {
+						socket.sendJson({
+							type: "error",
+							code: "websocket_connection_limit_reached",
+							message: "connection limit reached",
+						});
+					} else {
+						socket.readyState = MockWebSocket.CLOSED;
+						socket.emit("close", { code: 1006 } as CloseEvent);
+					}
+				},
+				{
+					onConnect: (socket, index) =>
+						failing && (failurePhase === "handshake" || (failurePhase === "reopen" && index > 0))
+							? failOnConnect(socket)
+							: undefined,
+				},
+			);
+			const model = createCodexTestModel();
+			const context = createCodexTestContext();
+			using options = wsSession(`ws-only-${failurePhase}`, { preferWebsockets: "only", fetch });
+			const failed = await runCodex(model, context, options);
+			expect(failed.stopReason).toBe("error");
+			expect(failed.errorMessage).toContain(
+				failurePhase === "connection-limit" ? "connection limit reached" : "Codex websocket transport error",
+			);
+			expect(ws.sockets).toHaveLength(failurePhase === "reopen" ? 7 : 6);
+			expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+				websocketDisabled: false,
+				fallbackCount: 0,
+			});
+			expect(fetch.requests).toHaveLength(0);
+
+			failing = false;
+			const recovered = await runCodex(model, context, options);
+			expect(recovered.stopReason).toBe("stop");
+			expect(ws.requests.at(-1)?.previous_response_id).toBeUndefined();
+			const responseId = `resp_${ws.requests.length}`;
+			const followup = await runCodex(model, nextTurn(context, recovered, "Next question"), options);
+			expect(followup.stopReason).toBe("stop");
+			expect(ws.requests.at(-1)?.previous_response_id).toBe(responseId);
+			expect(ws.requests.at(-1)?.input).toHaveLength(1);
+			expect(JSON.stringify(ws.requests.at(-1)?.input)).toContain("Next question");
+			expect(JSON.stringify(ws.requests.at(-1)?.input)).not.toContain("Say hello");
+			expect(fetch.requests).toHaveLength(0);
+		},
+	);
+
+	it.each(["close", "error", "connection-limit"] as const)(
+		"WS-only reconnects after %s with partial output and restores delta-only input",
+		async failure => {
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			const fetch = captureFetch();
+			const ws = installScriptedWebSocket((socket, request, index) => {
+				if (index !== 1) return replyWithAnswer(socket, request, index);
+				socket.sendJson(itemAdded(message("msg_partial", "in_progress")));
+				socket.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
+				socket.sendJson({ type: "response.output_text.delta", delta: "Abandoned partial output" });
+				if (failure === "connection-limit") {
+					socket.sendJson({
+						type: "error",
+						code: "websocket_connection_limit_reached",
+						message: "connection limit reached",
+					});
+				} else {
+					socket.readyState = MockWebSocket.CLOSED;
+					socket.emit(failure, failure === "close" ? ({ code: 1006 } as CloseEvent) : new Event("error"));
+				}
+			});
+			const model = createCodexTestModel();
+			using options = wsSession(`ws-only-partial-${failure}`, { preferWebsockets: "only", fetch });
+			const { replies } = await runTurns(model, options, ["Say hello", "Second question", "Third question"]);
+			expect(replies.map(reply => reply.stopReason)).toEqual(["stop", "stop", "stop"]);
+			expect(replies[1]?.content).toEqual([expect.objectContaining({ type: "text", text: "Answer 3" })]);
+			expect(ws.requests[1]?.previous_response_id).toBe("resp_1");
+			expect(ws.requests[2]?.previous_response_id).toBeUndefined();
+			expect(JSON.stringify(ws.requests[2]?.input)).toContain("Say hello");
+			expect(JSON.stringify(ws.requests[2]?.input)).toContain("Second question");
+			expect(ws.requests[3]?.previous_response_id).toBe("resp_3");
+			expect(ws.requests[3]?.input).toHaveLength(1);
+			expect(JSON.stringify(ws.requests[3]?.input)).toContain("Third question");
+			expect(JSON.stringify(ws.requests[3]?.input)).not.toContain("Say hello");
+			expect(ws.sockets).toHaveLength(2);
+			expect(fetch.requests).toHaveLength(0);
+		},
+	);
+
+	it("WS-only surfaces compaction transport failure without disabling later websocket requests", async () => {
+		const fetch = captureFetch();
+		installScriptedWebSocket((socket, request, index) => {
+			if (index !== 0) return replyWithAnswer(socket, request, index);
+			socket.readyState = MockWebSocket.CLOSED;
+			socket.emit("close", { code: 1006 } as CloseEvent);
+		});
+		const model = createCodexTestModel();
+		using options = wsSession("ws-only-compaction", { preferWebsockets: "only", fetch });
+		expect(await compactionError(model, options)).toMatchObject({
+			message: expect.stringContaining("websocket closed (1006)"),
+		});
+		expect(fetch.requests).toHaveLength(0);
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			websocketDisabled: false,
+			fallbackCount: 0,
+		});
+		const recovered = await runCodex(model, createCodexTestContext(), options);
+		expect(recovered.stopReason).toBe("stop");
+		expect(recovered.content).toEqual([expect.objectContaining({ type: "text", text: "Answer 2" })]);
+		expect(fetch.requests).toHaveLength(0);
+	});
+
 	/** Opens a websocket compaction stream and resolves the error its first read rejects with. */
 	async function compactionError(
 		model: Model<"openai-codex-responses">,
