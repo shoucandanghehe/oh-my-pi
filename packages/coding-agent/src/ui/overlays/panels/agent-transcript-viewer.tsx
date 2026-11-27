@@ -53,7 +53,11 @@ function Block(props: {
 	switch (block.kind) {
 		case "user":
 			return block.synthetic ? (
-				<SyntheticMessage richText={block.richText} expanded={model.expanded} />
+				<SyntheticMessage
+					entryId={block.id}
+					richText={block.richText}
+					expanded={() => model.replayExpanded(block.id)}
+				/>
 			) : (
 				<UserMessage
 					model={{

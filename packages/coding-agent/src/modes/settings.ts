@@ -11,7 +11,7 @@ import {
 	STATUS_LINE_SEPARATOR_VALUES,
 } from "../config/status-line-schema";
 import { WORD_COMPLETION_METHODS } from "./view-model/prompt/word-completion";
-import { DEFAULT_MAX_FPS, parseMaxFps } from "../config/frame-rate";
+import { parseMaxFps } from "../config/frame-rate";
 import { parseSpinnerInterval } from "../config/spinner-interval";
 import { formatKeyHint, formatKeyHints } from "../ui/keys/hints";
 import { setTightLayout } from "../ui/styles/terminal-padding";
@@ -437,7 +437,7 @@ export const cfgTuiScreen = register({
 		label: "Screen",
 		get description() {
 			const shift = formatKeyHint("shift");
-			return `Where the session draws in a plain terminal (Tern draws its own): inline keeps the transcript in terminal scrollback; fullscreen uses the alternate screen with the composer pinned to the bottom and the transcript scrolled in omp (PgUp/PgDn, Ctrl+Home/Ctrl+End, mouse wheel), written to the terminal on exit unless Fullscreen Exit Transcript is off. Drag to select text; double-click selects a word, triple-click a line. ${shift}+drag (Option+drag in iTerm2) bypasses omp selection`;
+			return `Where the session draws in a plain terminal (Tern draws its own): inline keeps the transcript in terminal scrollback; fullscreen uses the alternate screen with a pinned composer and independent Agent and BTW panes. PgUp/PgDn, Ctrl+Home/Ctrl+End or the mouse wheel scroll a pane. On exit, only Main is written to the terminal unless Fullscreen Exit Transcript is off. Drag to select text; double-click selects a word, triple-click a line. ${shift}+drag (Option+drag in iTerm2) bypasses omp selection`;
 		},
 		options: [
 			{
@@ -448,7 +448,7 @@ export const cfgTuiScreen = register({
 			{
 				value: "fullscreen",
 				label: "Fullscreen",
-				description: "Alternate screen, composer pinned to the bottom, transcript scrolled in omp",
+				description: "Alternate screen with a pinned composer and independent Agent and BTW panes",
 			},
 		],
 	},
@@ -757,7 +757,7 @@ export const cfgTuiSpinnerInterval = register({
 export const cfgTuiMaxFps = register({
 	id: "tui.maxFps",
 	type: "number",
-	default: DEFAULT_MAX_FPS,
+	default: undefined,
 	env: "PI_MAX_FPS",
 	validate: raw => {
 		if (raw !== undefined && raw !== null) parseMaxFps(raw);
@@ -768,9 +768,9 @@ export const cfgTuiMaxFps = register({
 		group: "Display",
 		label: "Max Frames Per Second",
 		description:
-			"Ceiling on how often the TUI repaints, streaming text included. Keystroke echo keeps 30 fps, so the pane you type in stays responsive",
+			"Ceiling on how often the TUI repaints, streaming text included. Unset: uncapped in fullscreen, 30 fps inline",
 		options: [
-			{ value: "30", label: "30 fps", description: "Default" },
+			{ value: "30", label: "30 fps" },
 			{ value: "15", label: "15 fps" },
 			{ value: "4", label: "4 fps", description: "Quiet, for many panes" },
 			{ value: "1", label: "1 fps", description: "Minimum" },

@@ -211,6 +211,8 @@ is left as it was.
   natural height (what inline history would hold): no allocation, no summary
   row, no retirement, no history batch. Layers composite over the frame;
   a fullscreen layer replaces it as it does inline.
+  Main's live panels (such as Todos and queued messages) follow the transcript
+  instead of taking rows from the pinned composer.
 - The window follows the tail or stays anchored to a row of a `main` block.
   When a width change rewraps matching plain text, the window keeps the original
   reading point or paragraph gap until you scroll again. If the rows no longer
@@ -237,6 +239,11 @@ is left as it was.
   text in the editor. Matches are highlighted; Enter and Shift+Enter cycle
   them, Escape restores the reading position and draft. Inline and native
   hosts decline transcript actions.
+- A fullscreen terminal host can split Main with Agent and BTW panes. Each pane
+  paints its own dock and transcript with the same scroll, selection and
+  search; the workspace routes keys to the focused pane and wheel reports to
+  the pane under the pointer. Main's fullscreen pages cover the entire
+  workspace. Only Main is written back on exit.
 - Nothing reaches history until the shutdown flush, which composes the usual
   inline frame: the writer leaves the alternate screen and writes every block
   after the commit frontier below where the session started. With

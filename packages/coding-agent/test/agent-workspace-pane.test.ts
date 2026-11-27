@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { createSurface, jsx, type PresentedFrame, startHost } from "@oh-my-pi/pi-tui";
+import { type AnsiWorkspace, createSurface, jsx, type PresentedFrame, startHost } from "@oh-my-pi/pi-tui";
 import { NativeSurfaces, TspConnection } from "@oh-my-pi/pi-tui/native/index";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { SgrState, tokens } from "@oh-my-pi/pi-tui/text/ansi";
@@ -36,6 +36,8 @@ import type { SessionTreeNode } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
 import { waitFor } from "./collab/helpers/throttled-host";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal } from "./helpers/mode-terminal";
 
 const PANE_PNG: ImageContent = {
 	type: "image",
@@ -268,7 +270,39 @@ function workspaceAgent(
 		sessionFile: options.parkedFile,
 		session: options.parkedFile ? null : session,
 	});
+	const mountSurface = (
+		close: () => void,
+		rows: () => number,
+		columns: () => number,
+		ansiWorkspace?: AnsiWorkspace,
+		nativeSupports?: (kind: string) => boolean,
+	) =>
+		mountAgentWorkspacePane({
+			agentId: id,
+			close,
+			rows,
+			columns,
+			nativeSupports,
+			ansiWorkspace,
+			registry,
+			lifecycle: {
+				async ensureLive(key) {
+					if (key !== id) throw new Error(`Pane changed target to ${key}`);
+					return session;
+				},
+			},
+			settings,
+			draft,
+			isCurrent: () => true,
+			knownCommand: text => text.startsWith("/settings"),
+			copyText: async text => {
+				copied.push(text);
+			},
+			showHub: options.showHub,
+		});
 	return {
+		messages,
+		mountSurface,
 		prompts,
 		settings,
 		copied,
@@ -311,28 +345,13 @@ function workspaceAgent(
 		async mount() {
 			return await display(
 				nativeSupports =>
-					mountAgentWorkspacePane({
-						agentId: id,
-						close: () => {},
-						rows: () => 32,
-						columns: () => 100,
-						registry,
-						lifecycle: {
-							async ensureLive(key) {
-								if (key !== id) throw new Error(`Pane changed target to ${key}`);
-								return session;
-							},
-						},
-						settings,
-						draft,
-						isCurrent: () => true,
-						knownCommand: text => text.startsWith("/settings"),
-						copyText: async text => {
-							copied.push(text);
-						},
+					mountSurface(
+						() => {},
+						() => 32,
+						() => 100,
+						undefined,
 						nativeSupports,
-						showHub: options.showHub,
-					}),
+					),
 				options.nativeScroll,
 			);
 		},
@@ -826,6 +845,90 @@ test("idle automatic agent panes close unless pinned, being used or still focuse
 	}
 });
 
+test("fullscreen transcript keys scroll the focused agent pane without moving Main", async () => {
+	initTheme();
+	const term = createModeTerminal();
+	const agent = workspaceAgent("worker");
+	for (let i = 0; i < 30; i++) {
+		agent.messages.push({ role: "user", content: `worker prompt ${i}`, timestamp: i + 1 });
+	}
+	const { shell } = term.frame;
+	term.frame.screen.set("fullscreen");
+	for (let i = 0; i < 40; i++) shell.transcript.append(() => jsx("text", { text: `Main line ${i}` }));
+	await term.start();
+	try {
+		const workspace = shell.host!.ansiWorkspace!;
+		expect(
+			workspace.open("worker", (close, rows, columns) => agent.mountSurface(close, rows, columns, workspace)),
+		).toBe(true);
+		await term.waitFor(rows => rows.some(row => row.includes("worker prompt 29")));
+		const mainTailRow = term.screen().findIndex(row => row.includes("Main line 39"));
+		expect(mainTailRow).toBeGreaterThanOrEqual(0);
+
+		term.press("ctrl+home");
+		await term.waitFor(rows => rows.some(row => row.includes("transcript for worker")));
+		expect(term.screen().findIndex(row => row.includes("Main line 39"))).toBe(mainTailRow);
+
+		term.press("alt+/");
+		term.type("worker prompt 28");
+		await term.waitFor(
+			rows => rows.some(row => row.includes("worker prompt 28")) && rows.some(row => row.includes("1/1")),
+		);
+		expect(term.screen().findIndex(row => row.includes("Main line 39"))).toBe(mainTailRow);
+	} finally {
+		await shell.stop();
+		term.dispose();
+	}
+});
+
+test("fullscreen Ctrl+O expands only the current visible replay card", async () => {
+	initTheme();
+	const term = createModeTerminal();
+	const agent = workspaceAgent("worker");
+	agent.messages.push({
+		role: "user",
+		content: "# Earlier replay\n\nEarlier replay detail",
+		synthetic: true,
+		timestamp: 1,
+	});
+	for (let i = 0; i < 30; i++) {
+		agent.messages.push({ role: "user", content: `worker prompt ${i}`, timestamp: i + 2 });
+	}
+	agent.messages.push(
+		{ role: "user", content: "# Previous replay\n\nPrevious replay detail", synthetic: true, timestamp: 32 },
+		{ role: "user", content: "# Latest replay\n\nLatest replay detail", synthetic: true, timestamp: 33 },
+	);
+	const { shell } = term.frame;
+	term.frame.screen.set("fullscreen");
+	await term.start();
+	try {
+		const workspace = shell.host!.ansiWorkspace!;
+		expect(
+			workspace.open("worker", (close, rows, columns) => agent.mountSurface(close, rows, columns, workspace)),
+		).toBe(true);
+		await term.waitFor(rows => rows.some(row => row.includes("Latest replay")));
+		expect(term.screen().some(row => row.includes("Previous replay"))).toBe(true);
+		expect(term.screen().some(row => row.includes("Earlier replay"))).toBe(false);
+
+		term.press("ctrl+o");
+		await term.waitFor(rows => rows.some(row => row.includes("Latest replay detail")));
+		expect(term.screen().some(row => row.includes("Previous replay detail"))).toBe(false);
+
+		term.press("ctrl+home");
+		await term.waitFor(rows => rows.some(row => row.includes("Earlier replay")));
+		expect(term.screen().some(row => row.includes("Earlier replay detail"))).toBe(false);
+		term.press("ctrl+o");
+		await term.waitFor(rows => rows.some(row => row.includes("Earlier replay detail")));
+
+		term.press("ctrl+end");
+		await term.waitFor(rows => rows.some(row => row.includes("Latest replay")));
+		expect(term.screen().some(row => row.includes("Latest replay detail"))).toBe(false);
+	} finally {
+		await shell.stop();
+		term.dispose();
+	}
+});
+
 test("ANSI background panes gray while closing, and focusing one restores its live colors", async () => {
 	const clock = new ManualClock();
 	const surface = createSurface(() => ({}));
@@ -934,7 +1037,7 @@ test.each([
 ] as const)("ANSI %s preserves the automatic panes the user operated", async (action, keep) => {
 	const clock = new ManualClock();
 	const surface = createSurface(() => ({}));
-	const memory = memoryTerminal({ columns: 200, rows: 25 });
+	const memory = memoryTerminal({ columns: 200, rows: 25, env: { TERM_PROGRAM: "vscode" } });
 	const theme = loadThemeSync("dark", { depth: "truecolor" });
 	const host = await startHost({
 		surface,
@@ -943,6 +1046,7 @@ test.each([
 		native: false,
 		screen: () => "fullscreen",
 	});
+	host.setMouse("drag");
 	const workspace = host.ansiWorkspace!;
 	const ids = action === "resize" ? (["first", "second"] as const) : (["first", "second", "third"] as const);
 	const running = new Set<string>(ids);
@@ -980,12 +1084,12 @@ test.each([
 				memory.feed(`\x1b[<0;${x};${y}M\x1b[<32;${toX};${toY}M\x1b[<0;${toX};${toY}m`);
 			const header = rows[0]!;
 			if (action === "resize") {
-				const sash = header.lastIndexOf("│") + 1;
+				const sash = header.lastIndexOf("┃") + 1;
 				const row = Math.floor(rows.length / 2);
 				drag(sash, row, sash - 3, row);
 			} else {
 				const source = header.indexOf("first") + 1;
-				const target = Math.floor(header.indexOf("│") / 2);
+				const target = Math.floor(header.indexOf("┃") / 2);
 				drag(source, 1, target, rows.length);
 			}
 		});

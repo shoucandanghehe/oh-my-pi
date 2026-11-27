@@ -35,7 +35,6 @@ import {
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
-import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 
@@ -52,7 +51,7 @@ function ensureTerminalStylesLoaded(): void {
 }
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { copyToClipboard, isClipboardTerminalLocal } from "../../utils/clipboard";
-import { Dock, type DockSlot, NATIVE_DOCK, NATIVE_TAIL, TERMINAL_DOCK } from "./dock";
+import { Dock, type DockSlot, FULLSCREEN_DOCK, FULLSCREEN_TAIL, NATIVE_DOCK, NATIVE_TAIL, TERMINAL_DOCK } from "./dock";
 import { Overlays } from "./overlays";
 import { Transcript } from "./transcript";
 
@@ -109,6 +108,7 @@ export class Shell {
 	readonly surface: Surface;
 	readonly #native: Signal<boolean> = signal(false);
 	readonly #hour12: Signal<boolean | undefined> = signal<boolean | undefined>(undefined);
+	readonly #screen = signal<HostOptions["screen"]>(undefined);
 	readonly #size: Signal<TerminalSize> = signal<TerminalSize>({
 		columns: process.stdout.columns || 80,
 		rows: process.stdout.rows || 24,
@@ -128,6 +128,8 @@ export class Shell {
 	#stopping: Promise<void> | undefined;
 	#theme: Accessor<Theme> | undefined;
 
+	onWorkspacePasteRequest: (() => void) | undefined;
+
 	constructor() {
 		this.overlays = new Overlays({
 			focused: () => this.surface.focused(),
@@ -135,11 +137,19 @@ export class Shell {
 			fallback: () => this.#home,
 		});
 		const terminalDock = this.dock.terminalViews();
+		const fullscreenDock = this.dock.terminalViews(FULLSCREEN_DOCK);
+		const fullscreenTail = this.dock.views(FULLSCREEN_TAIL);
 		const nativeDock = this.dock.views(NATIVE_DOCK);
 		const nativeTail = this.dock.views(NATIVE_TAIL);
 		this.surface = createSurface(() => ({
-			main: () => (this.#native() ? [this.transcript.nativeNodes, nativeTail] : this.transcript.nodes),
-			dock: () => (this.#native() ? nativeDock : terminalDock),
+			main: () =>
+				this.#native()
+					? [this.transcript.nativeNodes, nativeTail]
+					: this.#screen()?.() === "fullscreen"
+						? [this.transcript.nodes, fullscreenTail]
+						: this.transcript.nodes,
+			dock: () =>
+				this.#native() ? nativeDock : this.#screen()?.() === "fullscreen" ? fullscreenDock : terminalDock,
 			layer: this.overlays.nodes,
 			coverInline: this.transcript.parked,
 		}));
@@ -153,6 +163,9 @@ export class Shell {
 
 	/** The terminal's size in cells (reactive; follows resizes once started). */
 	readonly size: Accessor<TerminalSize> = () => this.#size();
+
+	/** Main's body size, which can be smaller than the screen that contains its overlays. */
+	readonly mainSize: Accessor<TerminalSize> = () => this.host?.ansiWorkspace?.mainSize() ?? this.size();
 
 	/** The running host (driver access, scrollback queries); undefined until started. */
 	get host(): Host | undefined {
@@ -177,21 +190,18 @@ export class Shell {
 		const host = this.#host;
 		if (!host || host.native) return Promise.resolve();
 		const { promise, resolve } = Promise.withResolvers<void>();
-		const stop = host.onFrame(() => {
-			stop();
+		const finish = (): void => {
+			stopFrame();
+			stopChange();
 			resolve();
+		};
+		const stopFrame = host.onFrame(finish);
+		const stopChange = host.onChange(() => {
+			if (host.native) finish();
 		});
 		// A change only schedules a frame when the last one read it: ask, whatever is on screen.
 		host.requestFrame();
 		return promise;
-	}
-
-	/**
-	 * Scroll the fullscreen transcript (a page, a line, its start or end); its end follows the tail
-	 * again. False when none is on screen (inline mode, a page up, Tern, not started).
-	 */
-	scrollTranscript(by: TranscriptScroll): boolean {
-		return this.#host?.scroll(by) ?? false;
 	}
 
 	/** Set inline mouse reporting; a modal screen's override lasts until it closes. */
@@ -226,6 +236,8 @@ export class Shell {
 			...(options.version ? { version: options.version } : {}),
 			onKey: key => (options.onKey?.(key) ?? false) || this.#globalKeys.toReversed().some(handler => handler(key)),
 			intercept: event => this.#intercept(event, this.#interceptors.length - 1),
+			onPasteRequest: () => this.onWorkspacePasteRequest?.(),
+			ansiWorkspaceMainMinimum: { minWidth: 40, minHeight: 8 },
 			...(options.native === undefined ? {} : { native: options.native }),
 			...(options.driver ? { driver: options.driver } : {}),
 			...(options.frameInterval !== undefined ? { frameInterval: options.frameInterval } : {}),
@@ -243,7 +255,10 @@ export class Shell {
 			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
 			...(options.clear ? { clear: true } : {}),
-			beforeTerminalRenderer: ensureTerminalStylesLoaded,
+			beforeTerminalRenderer: () => {
+				ensureTerminalStylesLoaded();
+				if (generation === this.#generation) this.#screen.set(options.screen);
+			},
 		});
 		// A stop() issued while the host started must not find it installed afterwards: hand it straight back.
 		if (generation !== this.#generation) return this.#handBack(host);
@@ -286,7 +301,7 @@ export class Shell {
 		if (!theme || this.#native.peek()) return undefined;
 		ensureTerminalStylesLoaded();
 		const env = staticEnvironment(untrack(theme));
-		const { columns } = this.#size.peek();
+		const { columns } = untrack(this.mainSize);
 		let rows = 0;
 		const measure = (view: unknown): void => {
 			if (typeof view === "function") measure(untrack(view as () => unknown));
@@ -294,7 +309,8 @@ export class Shell {
 			else if (typeof view === "object" && view !== null && "kind" in view)
 				rows += renderBlock(view as UiNode, columns, { env }).rows.length;
 		};
-		for (const name of TERMINAL_DOCK.slice(TERMINAL_DOCK.indexOf(slot) + 1)) measure(this.dock.slot(name).view);
+		const slots = this.#screen()?.() === "fullscreen" ? FULLSCREEN_DOCK : TERMINAL_DOCK;
+		for (const name of slots.slice(slots.indexOf(slot) + 1)) measure(this.dock.slot(name).view);
 		return rows;
 	}
 
@@ -311,6 +327,7 @@ export class Shell {
 		this.#unwatchMouse?.();
 		this.#unwatchMouse = undefined;
 		this.transcript.attach(undefined);
+		this.#screen.set(undefined);
 		const handingBack = host ? this.#handBack(host) : this.#stopping;
 		// A start cancelled above may still be starting its host and hands that host back itself; its own failure
 		// belongs to its caller.

@@ -1,10 +1,27 @@
 import { describe, expect, it, vi } from "bun:test";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
+import { cfgTuiMaxFps, cfgTuiScreen } from "../src/modes/settings";
 import { cfgComputerEnabled } from "../src/tools/settings";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode context figure after an eval-prelude toggle", () => {
 	const h = useModeHarness();
+
+	it("uses the fullscreen frame ceiling only when configured, keeping the inline default", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const { frame } = h.term;
+		expect(frame.frameInterval.peek()).toBeCloseTo(1000 / 30);
+		cfgTuiScreen.override(h.session.settings, "fullscreen");
+		cfgTuiMaxFps.override(h.session.settings, 5);
+		await Promise.resolve();
+		expect(frame.frameInterval.peek()).toBe(200);
+		cfgTuiMaxFps.clearOverride(h.session.settings);
+		await Promise.resolve();
+		expect(frame.frameInterval.peek()).toBe(0);
+		cfgTuiScreen.override(h.session.settings, "inline");
+		await Promise.resolve();
+		expect(frame.frameInterval.peek()).toBeCloseTo(1000 / 30);
+	});
 
 	it("shows the prompt's new size once the session rebuilt it, without another event", async () => {
 		await h.mode.init({ suppressWelcomeIntro: true });

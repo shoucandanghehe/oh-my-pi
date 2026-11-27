@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { jsx } from "@oh-my-pi/pi-tui";
+import { createSurface, jsx } from "@oh-my-pi/pi-tui";
+import { cfgTuiScreen } from "../src/modes/settings";
 import { useModeHarness } from "./helpers/ucodingagen28";
 
 const ROWS = 32;
@@ -57,9 +58,9 @@ describe("text-mode command reports on a real terminal core", () => {
 		// Typing the command opens the autocomplete menu, which pushes transcript rows into history
 		// for good; open and close it once so the baseline already has that shift.
 		h.term.type("/tools");
-		await h.term.waitFor(screen => shows(screen, "Open debug tools selector"));
+		await h.term.waitFor(screen => shows(screen, "Tools: none available"));
 		for (let i = 0; i < "/tools".length; i++) h.term.press("backspace");
-		await h.term.waitFor(screen => !shows(screen, "Open debug tools selector"));
+		await h.term.waitFor(screen => !shows(screen, "Tools: none available"));
 		await h.term.settle();
 		const lastRow = rowOf(h.term.screen(), last);
 		await runCommand("/tools", "Available Tools");
@@ -71,6 +72,34 @@ describe("text-mode command reports on a real terminal core", () => {
 		h.term.press("escape");
 		await h.term.waitFor(screen => !shows(screen, "Available Tools"));
 		expect(rowOf(h.term.screen(), last)).toBe(lastRow);
+	});
+
+	it("opens a short fullscreen report over the workspace and restores the sibling on Escape", async () => {
+		cfgTuiScreen.override(h.session.settings, "fullscreen");
+		const last = await mountTranscript(4);
+		const workspace = h.mode.shell.host!.ansiWorkspace!;
+		expect(
+			workspace.open(
+				"below",
+				() => ({ surface: createSurface(() => ({ main: jsx("text", { text: "lower pane" }) })) }),
+				{ edge: "bottom", focus: false },
+			),
+		).toBe(true);
+		await h.term.waitFor(rows => shows(rows, "lower pane"));
+		const mainTailRow = rowOf(h.term.screen(), last);
+		expect(mainTailRow).toBeGreaterThanOrEqual(0);
+
+		h.mode.showCommandReport({
+			title: "Sized report",
+			body: () => jsx("rows", { lines: Array.from({ length: 12 }, (_, i) => `Report line ${i}`) }),
+		});
+		await h.term.waitFor(rows => shows(rows, "Sized report") && shows(rows, "Report line 11"));
+		expect(shows(h.term.screen(), "lower pane")).toBe(false);
+
+		h.term.press("escape");
+		await h.term.waitFor(rows => shows(rows, "lower pane"));
+		expect(rowOf(h.term.screen(), last)).toBe(mainTailRow);
+		expect(shows(h.term.screen(), "Sized report")).toBe(false);
 	});
 
 	it.each([
