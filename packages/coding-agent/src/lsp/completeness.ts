@@ -32,7 +32,7 @@ export async function missingOccurrencesNote(
 	locations: readonly Location[],
 	cwd: string,
 	signal?: AbortSignal,
-	{ where = "are not in the result" }: { where?: string } = {},
+	{ where = "are not in the result", includeFile }: { where?: string; includeFile?: (file: string) => boolean } = {},
 ): Promise<string | undefined> {
 	const ext = path.extname(filePath);
 	if (!ext || !/^[\w$]+$/.test(name)) return undefined;
@@ -72,6 +72,7 @@ export async function missingOccurrencesNote(
 		}
 		missing = matches.filter(match => !covered.has(`${path.resolve(realRoot, match.path)}:${match.lineNumber}`));
 	}
+	if (includeFile) missing = missing.filter(match => includeFile(path.resolve(root, match.path)));
 	if (missing.length === 0) return undefined;
 	const files = new Set(missing.map(match => match.path)).size;
 	const examples = missing
