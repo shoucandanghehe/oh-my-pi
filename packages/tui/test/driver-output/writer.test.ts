@@ -116,7 +116,7 @@ describe("images", () => {
 		const upload = "\x1b_Ga=t,i=7;AAAA\x1b\\";
 		const vt = new Vt({
 			images: {
-				takeSequences: screen => (screen === "alternate" ? upload : ""),
+				takeSequences: screen => ({ uploads: screen === "alternate" ? upload : "", commands: "" }),
 			},
 		});
 		const mark = vt.writes.length;
@@ -307,6 +307,14 @@ describe("shutdown", () => {
 		vt.writer.stop(true);
 		expect(vt.term.isMainScreen).toBe(true);
 		expect(vt.transcript()).toEqual(["shell output"]);
+	});
+
+	it("does not dump a frame held by backpressure when handing inline output to the native renderer", () => {
+		const vt = new Vt({ shell: ["shell output"] });
+		vt.present({ viewport: ["ANSI status"], cursor: null });
+		vt.writer.hold({ history: { id: 1, rows: ["held transcript"] }, viewport: ["held draft"], cursor: null });
+		vt.writer.handoff();
+		expect(vt.transcript()).toEqual(["shell output", "ANSI status"]);
 	});
 
 	it("leaves the alternate screen and puts the cursor after the content", () => {
