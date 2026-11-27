@@ -270,7 +270,7 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		restrictToolNames: true,
 		allowRestrictedCustomTools: true,
 		spawns: "security-reviewer",
-		appendSystemPrompt: securityCoordinatorPrompt.trim(),
+		systemPrompt: defaultPrompt => [...defaultPrompt, securityCoordinatorPrompt.trim()],
 		disableExtensionDiscovery: true,
 		enableMCP: false,
 		enableIrc: false,

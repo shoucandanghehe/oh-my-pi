@@ -171,6 +171,9 @@ describe("native security coordinator", () => {
 		const mock = mockModel([{ content: [publishCall] }, { content: ["Security publication completed."] }]);
 		const { terminal } = await runScan(coordinator(mock.model, {}, MAIN), mock);
 		expect(terminal).toMatchObject({ phase: "completed", findingCount: 1 });
+		const prompt = mock.calls[0]?.context.systemPrompt?.join("\n") ?? "";
+		expect(prompt).toContain("Coordinate an OMP-native software-security scan.");
+		expect(prompt).not.toContain("## User Instructions");
 		const bundle = await (await storeFactory()).getBundle(terminal.scanId);
 		expect(bundle?.scan.status).toBe("completed");
 		expect(bundle?.findings).toHaveLength(1);
