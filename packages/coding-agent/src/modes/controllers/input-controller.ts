@@ -2552,6 +2552,22 @@ export class InputController {
 		this.ctx.showStatus("Restored last queued message to editor", feedback.state);
 	}
 
+	restoreEditedQueueMessage(message: RestoredQueuedMessage | undefined): void {
+		if (!message) {
+			this.ctx.updatePendingMessagesDisplay();
+			this.ctx.showStatus("Queued message is no longer available to edit");
+			return;
+		}
+		this.#restoreOneQueueMessage(message);
+		this.ctx.showStatus("Restored queued message to editor");
+	}
+
+	#restoreOneQueueMessage(message: RestoredQueuedMessage, queued = false): void {
+		// Keep the signatures of the entries still queued, so their delivery echo leaves the draft alone.
+		this.ctx.locallySubmittedUserSignatures.delete(`${message.text}\u0000${message.images?.length ?? 0}`);
+		this.#restoreEntriesToEditor([message], { queued });
+	}
+
 	/**
 	 * Whether a dequeued entry returns as `=>` queue shorthand, so Enter queues it behind the turn
 	 * again instead of steering it in. Only the main composer parses the shorthand, and it queues

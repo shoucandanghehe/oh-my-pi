@@ -137,7 +137,7 @@ import {
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { BtwPromotionLifecycle, BtwPromotionRequest } from "../session/btw-thread";
-import type { PausedExitParticipant } from "../session/agent-session-types";
+import type { PausedExitParticipant, RestoredQueuedMessage } from "../session/agent-session-types";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import {
 	type BashExecutionMessage,
@@ -2016,7 +2016,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.hud.jobs.onCancel = id => this.session.cancelAsyncJob(id);
 		this.hud.subagents.onFocus = id => this.#focusSubagentFromHud(id);
 		this.hud.subagents.onToggle = () => this.#togglePinnedHudExpanded();
-		this.hud.queue.onEdit = () => this.handleDequeue();
 
 		this.#display.toolActivity.set(cfgDisplayToolActivity.get(settings));
 		this.#display.proseOnlyThinking.set(cfgProseOnlyThinking.get(settings));
@@ -8239,8 +8238,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		host.replayHistory();
 	}
 
-	handleDequeue(): void {
-		this.#inputController.handleDequeue();
+	restoreEditedQueueMessage(message: RestoredQueuedMessage | undefined): void {
+		this.#inputController.restoreEditedQueueMessage(message);
 	}
 
 	restoreCompactionQueueToEditor(status?: string): void {
