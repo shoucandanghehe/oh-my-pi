@@ -1856,6 +1856,33 @@ export class BtwController {
 
 	#refreshDurable(): void {
 		this.#durableRevision.set(this.#durableRevision.peek() + 1);
+		const quick = this.#quick;
+		const thread = quick?.workspace.manager.thread(quick.key);
+		if (!quick || !thread) return;
+		const { request } = thread;
+		const messages = request
+			? [...request.messages, ...(request.streamMessage ? [request.streamMessage] : [])]
+			: (thread.turns.at(-1)?.intermediateMessages ?? []);
+		const calls = new Map<string, string>();
+		for (const message of messages) {
+			if (message.role !== "assistant") continue;
+			for (const part of message.content) {
+				if (part.type !== "toolCall") continue;
+				const partialJson = message === request?.streamMessage ? getStreamingPartialJson(part) : undefined;
+				const rawInput = part.customWireName !== undefined;
+				const args = partialJson
+					? decodeStreamedToolArgs(partialJson, {
+							rawInput,
+							fullArgs: part.arguments,
+							streamingStringKeys: streamingStringKeysForTool(part.name, rawInput),
+						})
+					: part.arguments;
+				const { summary, summaryIsToolIntent } = toolCallSummary(part.name, args);
+				const detail = summaryIsToolIntent ? toolIntentLabel(summary) : summary;
+				calls.set(part.id, sanitizeDisplaySingleLine(`${part.name.toUpperCase()} ${detail}`));
+			}
+		}
+		quick.panel.setToolActivity([...calls.values()].join(" · "));
 	}
 
 	closeView(): void {
