@@ -13,6 +13,8 @@ import type {
 	ToolExecutionUpdateEvent,
 	ToolStreamUpdateEvent,
 } from "../src/session/agent-session-handle";
+import { SessionManager } from "../src/session/session-manager";
+import { JOB_RESULT_CUSTOM_TYPE } from "../src/session/transcript/tool-execution";
 import { captureStreamedToolArgs, restoreStreamedToolArgs } from "../src/thread/session-mirror";
 import { AgentWorkspaceTranscript } from "../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
@@ -28,6 +30,7 @@ function sideSession(label: string) {
 	};
 	const listeners = new Set<AgentSessionEventListener>();
 	const saved: AgentMessage[] = [];
+	const journal = SessionManager.inMemory();
 	const state = { streamMessage: null as AgentMessage | null, pendingToolCalls: new Set<string>() };
 	const active: ToolExecutionUpdateEvent[] = [];
 	const previews: ToolStreamUpdateEvent[] = [];
@@ -40,7 +43,11 @@ function sideSession(label: string) {
 		get isStreaming() {
 			return state.streamMessage !== null || state.pendingToolCalls.size > 0;
 		},
-		sessionManager: { getLeafId: () => String(saved.length), getCwd: () => process.cwd() },
+		sessionManager: {
+			getLeafId: () => `${saved.length}:${journal.getLeafId() ?? ""}`,
+			getCwd: () => process.cwd(),
+			getBranch: () => journal.getBranch(),
+		},
 		settings: Settings.isolated({ "display.smoothStreaming": false }),
 		extensionRunner: {
 			getMessageRenderer: (customType: string) =>
@@ -64,6 +71,7 @@ function sideSession(label: string) {
 		session: session as unknown as AgentViewSession,
 		state,
 		saved,
+		journal,
 		active,
 		previews,
 		pending,
@@ -251,6 +259,51 @@ it("keeps one live subagent tool card through persistence and binds presenters t
 		expect(surface.text()).toContain("Second pane saved result final");
 		expect(surface.text()).toContain("Second pane custom note");
 		expect(surface.text()).not.toContain("First pane");
+	} finally {
+		surface.dispose();
+		model.dispose();
+	}
+});
+
+it("restores a settled background result when mounting a live pane without its stream", () => {
+	const side = sideSession("worker");
+	const call = { type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "printf finished" } } as const;
+	const reply = createAssistantMessage("Starting a background call");
+	side.saved.push(
+		{ ...reply, content: [...reply.content, call], stopReason: "toolUse" },
+		{
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			timestamp: 42,
+			isError: false,
+			content: [{ type: "text", text: "job is running" }],
+			details: { async: { state: "running", jobId: "one", type: "bash" } },
+		},
+	);
+	side.journal.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, {
+		toolCallId: call.id,
+		toolName: call.name,
+		result: {
+			content: [{ type: "text", text: "recorded final output" }],
+			details: { async: { state: "completed", jobId: "one", type: "bash" } },
+		},
+	});
+	const model = new AgentTranscriptViewerModel({
+		agentId: "worker",
+		transcript: agentTranscriptSource,
+		registry: { get: () => ({ kind: "sub", status: "running" }) },
+		liveSession: () => side.session,
+		terminalRows: () => 42,
+		expandKeys: ["ctrl+o"],
+		hubKeys: [],
+		onClose: () => {},
+		onHubClose: () => {},
+	});
+	const surface = mountLayer(() => <AgentWorkspaceTranscript model={model} />, { columns: 100, rows: 42 });
+	try {
+		expect(surface.text()).toContain("worker recorded final output final");
+		expect(surface.text()).not.toContain("job is running");
 	} finally {
 		surface.dispose();
 		model.dispose();

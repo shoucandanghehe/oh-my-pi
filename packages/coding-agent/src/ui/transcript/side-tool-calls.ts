@@ -13,11 +13,13 @@ import type { AgentSessionEvent } from "../../session/agent-session-events";
 import {
 	asyncJobState,
 	isSettledJobFrame,
+	jobFrameResult,
 	parksAsBackground,
 	renderArgsWithIntent,
-	settleWithJobFrame,
+	type ToolResultFrame,
 	toolRenderName,
 } from "../../session/transcript/tool-execution";
+import { sameAssistantTurn } from "../../session/transcript/transcript-render-helpers";
 import { resolveEditToolMode } from "../../utils/edit-mode";
 import type { ToolCall, ToolCallOptions, ToolCallResult } from "./tool-block";
 import { createTranscriptToolCall } from "./tool-card-model";
@@ -38,12 +40,7 @@ function uncommittedAssistant(
 ): AssistantMessage | undefined {
 	if (stream?.role !== "assistant") return undefined;
 	const last = messages.findLast(message => message.role === "assistant");
-	return last?.timestamp === stream.timestamp &&
-		last.provider === stream.provider &&
-		last.model === stream.model &&
-		(last.responseId === undefined || stream.responseId === undefined || last.responseId === stream.responseId)
-		? undefined
-		: stream;
+	return last && sameAssistantTurn(last, stream) ? undefined : stream;
 }
 
 /** Tool cards owned by one side transcript. An id remains the same card from preview through result. */
@@ -191,6 +188,18 @@ export class SideToolCalls {
 		if (!entry.background) entry.call.seal();
 	}
 
+	/** Apply a background job's final frame without letting pending results reopen the card. */
+	settleJob(id: string, frame: ToolResultFrame, at?: number): boolean {
+		const entry = this.#calls.get(id);
+		if (!entry) return false;
+		const { result, partial } = jobFrameResult(frame);
+		entry.returned = true;
+		entry.background = false;
+		entry.call.updateResult(result, partial, at);
+		if (partial) entry.call.seal();
+		return true;
+	}
+
 	syncExecution(): void {
 		const session = this.#session;
 		if (!session) return;
@@ -209,15 +218,7 @@ export class SideToolCalls {
 			const { call } = entry;
 			call.setExecutionStarted();
 			if (entry.background && isSettledJobFrame(partialResult.details)) {
-				settleWithJobFrame(
-					{
-						updateResult: (result, partial) => call.updateResult(result, partial),
-						seal: () => call.seal(),
-					},
-					partialResult,
-					toolCallId,
-				);
-				entry.background = false;
+				this.settleJob(toolCallId, partialResult);
 			} else if (call.facts.result() !== partialResult) {
 				call.updateResult(
 					asyncJobState(partialResult.details) === "failed" ? { ...partialResult, isError: true } : partialResult,
