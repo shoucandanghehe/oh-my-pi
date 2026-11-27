@@ -82,7 +82,6 @@ import type {
 	AsyncJobTree,
 	ContinuePausedAgentsResult,
 	DequeuedMessage,
-	RestoredQueuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	Prewalk,
@@ -106,6 +105,8 @@ import {
 	runningJobWidgets,
 } from "../session/async-job-views";
 import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync } from "../session/blob-store";
+import type { BtwTurnOptions } from "../session/btw-turn";
+import type { EphemeralTurnResult as BtwTurnResult } from "../session/ephemeral-conversation";
 import { readAgentsPaused } from "../session/exit-diagnostics";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
@@ -1029,6 +1030,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("runEphemeralTurn", args);
 	}
 
+	runBtwTurn(args: BtwTurnOptions): Promise<BtwTurnResult> {
+		return this.#command("runBtwTurn", args);
+	}
+
 	ephemeralMaxTokensPreservesRequest(): boolean {
 		return this.#view.ephemeralMaxTokensPreservesRequest;
 	}
@@ -1106,6 +1111,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	interruptAndRestoreQueue(restore: (input: RestoredQueuedInput) => void, hasHeldInput?: boolean): Promise<void> {
+		this.#view = { ...this.#view, restorableQueue: { steering: [], followUp: [] } };
 		return this.#command("interruptAndRestoreQueue", restore, hasHeldInput);
 	}
 

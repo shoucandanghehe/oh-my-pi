@@ -30,7 +30,7 @@ import {
 	type BtwTurnStart,
 	patchLatestBtwTurn,
 	renderBtwSteerPrompt,
-	runBtwTurn,
+	runEphemeralBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
@@ -2943,7 +2943,7 @@ export class BtwController {
 					(model ? btwHistoryMessages(model, request.history ?? [], flags) : []))
 				: undefined;
 			const result = aside
-				? await runBtwTurn(request.session, { ...options, ...flags, replay })
+				? await runEphemeralBtwTurn(request.session, { ...options, ...flags, replay })
 				: await request.session.runBtwTurn({
 						...options,
 						checkpoint: request.store.getLoadedConversation(request.record.id),
