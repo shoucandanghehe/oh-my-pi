@@ -1712,6 +1712,20 @@ export class InteractiveMode implements InteractiveModeContext {
 			// Native side panes use a relay and cannot run an editor on that PTY here.
 			editInTerminal: this.shell.native() ? undefined : run => this.suspend(run),
 			knownCommand: text => this.isKnownSlashCommand(text),
+			showHub: () => {
+				const native = this.nativeWorkspace;
+				if (!native) {
+					this.shell.host?.ansiWorkspace?.focus("main");
+					this.showAgentHub();
+					return;
+				}
+				void native.client.focus(native.main).then(
+					() => {
+						if (this.sessionManager.getSessionId() === owner) this.showAgentHub();
+					},
+					error => this.showError(`Could not focus Main: ${String(error)}`),
+				);
+			},
 		});
 	}
 
@@ -2381,6 +2395,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			host.driver.onCapabilities(updateFigureCell),
 			followTerminal(host.driver),
 			host.onFrame(frame => (this.#lastFrame = frame)),
+			host.driver.onResize(() => {
+				// The terminal renderer must update its geometry before we test a new split.
+				queueMicrotask(() => this.#ansiAgentPanes?.refill());
+			}),
 		);
 		// A palette change Ctrl+L's appearance query reveals recolors the replayed history too.
 		this.#effect(() => {
