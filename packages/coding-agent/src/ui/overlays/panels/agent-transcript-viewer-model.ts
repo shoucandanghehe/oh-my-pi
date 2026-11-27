@@ -45,8 +45,12 @@ import {
 	userMessageDisplayText,
 } from "../../../session/transcript/transcript-entry";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
-import { jobFrameResult, type JobResultData, jobResultOf } from "../../../session/transcript/tool-execution";
-import { splitAssistantMessageToolTimeline } from "../../../session/transcript/transcript-render-helpers";
+import { type JobResultData, jobResultOf } from "../../../session/transcript/tool-execution";
+import {
+	parentIrcForDisplay,
+	sameAssistantTurn,
+	splitAssistantMessageToolTimeline,
+} from "../../../session/transcript/transcript-render-helpers";
 import { type LinkTargetHost, refreshAssistantMessageLinkTargets } from "../../../session/transcript/link-targets";
 import { SideToolCalls } from "../../transcript/side-tool-calls";
 import { fileChangeToolCall, type ToolCall, type ToolCallOptions } from "../../transcript/tool-block";
@@ -150,6 +154,15 @@ export interface AgentTranscriptViewerDeps {
 	readonly settings?: Settings;
 }
 
+interface ViewerAssistant {
+	readonly message: AssistantMessage;
+	readonly actionMessage?: AssistantMessage;
+	readonly contentOffset?: number;
+	readonly usage?: TurnUsageSummary;
+	readonly recorded: boolean;
+	readonly transient: boolean;
+}
+
 /** One block of the transcript. */
 export type ViewerBlock =
 	| (SentPrompt & {
@@ -166,11 +179,8 @@ export type ViewerBlock =
 	  }
 	| {
 			readonly kind: "assistant";
-			readonly id: string;
-			readonly message: AssistantMessage;
-			readonly actionMessage?: AssistantMessage;
-			readonly contentOffset?: number;
-			readonly usage: TurnUsageSummary | undefined;
+			id: string;
+			readonly view: Signal<ViewerAssistant>;
 	  }
 	| { readonly kind: "tool"; readonly id: string; readonly call: ToolCall }
 	| { readonly kind: "message"; readonly id: string; readonly message: AgentMessage }
@@ -255,10 +265,18 @@ export class AgentTranscriptViewerModel {
 	/** Bumped on every change either face shows. */
 	readonly rev = signal(0);
 	readonly blocks = signal<readonly ViewerBlock[]>([]);
-	readonly streaming = signal<AssistantMessage | undefined>(undefined);
 	readonly live = signal<AgentViewSession | undefined>(undefined);
 	readonly cwd = signal<string | undefined>(undefined);
 	readonly linkTargets = signal<ReadonlyMap<string, string>>(new Map());
+	#streamMessage: AssistantMessage | undefined;
+	readonly #streamBlocks = signal<readonly ViewerBlock[]>([], {
+		equals: (left, right) => left.length === right.length && left.every((row, index) => row === right[index]),
+	});
+	readonly presentedBlocks = computed(() => {
+		const saved = this.blocks();
+		const tail = this.#streamBlocks();
+		return tail.length > 0 ? [...saved, ...tail] : saved;
+	});
 	/** Tools and thinking expanded (Ctrl+O). */
 	readonly expanded = signal(false);
 	readonly runner = signal<ExtensionRunner | undefined>(undefined);
@@ -452,7 +470,8 @@ export class AgentTranscriptViewerModel {
 				this.tools.bind(undefined);
 				this.runner.set(undefined);
 				this.settings.set(this.deps.settings);
-				this.streaming.set(undefined);
+				this.#streamMessage = undefined;
+				this.#streamBlocks.set([]);
 				this.#rebuild([]);
 			});
 		}
@@ -498,6 +517,10 @@ export class AgentTranscriptViewerModel {
 			const count = session.messages.length;
 			const streaming = session.isStreaming;
 			const old = this.#live;
+			if (old?.session !== session) {
+				this.#streamMessage = undefined;
+				this.#streamBlocks.set([]);
+			}
 			if (
 				linksChanged ||
 				!(old?.session === session && old.leaf === leaf && old.count === count && old.streaming === streaming)
@@ -513,13 +536,19 @@ export class AgentTranscriptViewerModel {
 					previous.length <= messages.length &&
 					previous.every((message, index) => message === messages[index]);
 				const start = extendsBranch ? previous.length : 0;
-				const entries = messages.slice(start).map((message, index): SessionMessageEntryLike => ({
+				const entries: ViewerEntry[] = messages.slice(start).map((message, index): SessionMessageEntryLike => ({
 					type: "message",
 					id: `live:${start + index}`,
 					parentId: null,
 					timestamp: "",
 					message,
 				}));
+				for (const entry of session.sessionManager.getBranch()) {
+					const data = jobResultOf(entry);
+					if (data && (!extendsBranch || !this.#settledJobs.has(data.toolCallId))) {
+						entries.push({ type: "jobResult", at: Date.parse(entry.timestamp), data });
+					}
+				}
 				this.#live = { session, leaf, count, streaming, messages };
 				this.model = session.model?.id;
 				if (extendsBranch) this.#append(entries);
@@ -527,11 +556,18 @@ export class AgentTranscriptViewerModel {
 			}
 			const stream = this.tools.stream(session.agent.state.streamMessage, this.#live?.messages ?? []);
 			this.tools.syncExecution();
-			if (stream && (linksChanged || stream !== this.streaming.peek())) {
+			const previous = this.#streamMessage;
+			if (stream && (linksChanged || stream !== previous)) {
 				this.#links?.pending.add(stream);
 				this.#resolveLinks();
 			}
-			this.streaming.set(stream);
+			if (stream && stream !== previous) {
+				const reuse = previous && sameAssistantTurn(previous, stream) ? this.#streamBlocks.peek() : [];
+				this.#streamBlocks.set(this.#replyBlocks(stream, "stream", false, reuse));
+			} else if (!stream && previous) {
+				this.#streamBlocks.set([]);
+			}
+			this.#streamMessage = stream;
 		});
 	}
 
@@ -735,15 +771,20 @@ export class AgentTranscriptViewerModel {
 
 	#append(entries: readonly ViewerEntry[]): void {
 		const added: ViewerBlock[] = [];
+		const stream = this.#streamMessage;
+		const persisted =
+			stream &&
+			entries.findLast(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					sameAssistantTurn(stream, entry.message),
+			);
 		for (const entry of entries) {
 			if (entry.type === "jobResult") {
 				// The job's last frame supersedes the call's "running" result; its files follow from when it settled.
 				const { toolCallId, toolName, result: frame } = entry.data;
-				const call = this.tools.get(toolCallId);
-				if (!call) continue;
-				const { result, partial } = jobFrameResult(frame);
-				call.updateResult(result, partial, entry.at);
-				if (partial) call.seal();
+				if (this.#settledJobs.has(toolCallId) || !this.tools.settleJob(toolCallId, frame, entry.at)) continue;
 				this.#settledJobs.add(toolCallId);
 				this.#addFileChanges(added, toolCallId, toolName, frame.details, entry.at);
 				continue;
@@ -768,11 +809,12 @@ export class AgentTranscriptViewerModel {
 						this.#turnStartedAt = message.userInitiated ? message.timestamp : undefined;
 					}
 					if (message.role !== "user") break;
-					if (message.parentIrc) {
+					const parentIrc = parentIrcForDisplay(message);
+					if (parentIrc) {
 						added.push({
 							kind: "parentIrc",
 							id: entry.id,
-							parentIrc: message.parentIrc,
+							parentIrc,
 							timestamp: message.timestamp,
 						});
 						break;
@@ -795,34 +837,11 @@ export class AgentTranscriptViewerModel {
 				case "assistant": {
 					this.#links?.pending.add(message);
 					const usage = this.#tally.add(message, this.#turnStartedAt);
-					// Independent panes follow the live tool timeline. Keep the Hub's full reply
-					// as the source of its existing copy and turn actions.
-					const timeline = this.deps.liveSession ? splitAssistantMessageToolTimeline(message) : undefined;
-					const lead = timeline?.beforeTools ?? message;
-					const shown =
-						message.stopReason === "aborted" || message.stopReason === "error"
-							? {
-									...lead,
-									stopReason: message.stopReason,
-									errorMessage: message.errorMessage,
-									retryRecovery: message.retryRecovery,
-								}
-							: lead;
-					added.push({ kind: "assistant", id: entry.id, message: shown, actionMessage: message, usage });
-					for (const part of message.content) {
-						if (part.type !== "toolCall") continue;
-						const call = this.tools.commit(part, message);
-						added.push({ kind: "tool", id: part.id, call });
-						const after = timeline?.afterToolCalls.get(part.id);
-						if (after) {
-							added.push({
-								kind: "assistant",
-								id: `after:${part.id}`,
-								message: after,
-								usage: undefined,
-								contentOffset: timeline?.contentOffsets.get(part.id),
-							});
-						}
+					const reuse = persisted === entry ? this.#streamBlocks.peek() : [];
+					added.push(...this.#replyBlocks(message, entry.id, true, reuse, usage));
+					if (persisted === entry) {
+						this.#streamMessage = undefined;
+						this.#streamBlocks.set([]);
 					}
 					break;
 				}
@@ -928,6 +947,74 @@ export class AgentTranscriptViewerModel {
 				source.running = false;
 				if (!this.#disposed && this.#links === source) this.#resolveLinks();
 			});
+	}
+
+	/** The same reactive rows display previews and are adopted by saved history. */
+	#replyBlocks(
+		message: AssistantMessage,
+		id: string,
+		recorded: boolean,
+		reuse: readonly ViewerBlock[],
+		usage?: TurnUsageSummary,
+	): ViewerBlock[] {
+		// The parked Hub keeps the full reply before its tool cards; a standalone pane interleaves them.
+		const timeline = this.deps.liveSession ? splitAssistantMessageToolTimeline(message) : undefined;
+		const lead = timeline?.beforeTools ?? message;
+		const shown =
+			message.stopReason === "aborted" || message.stopReason === "error"
+				? {
+						...lead,
+						stopReason: message.stopReason,
+						errorMessage: message.errorMessage,
+						retryRecovery: message.retryRecovery,
+					}
+				: lead;
+		const byId = new Map(reuse.map(row => [row.id, row]));
+		const replyRow = (id: string, view: ViewerAssistant, old: ViewerBlock | undefined): ViewerBlock => {
+			if (old?.kind === "assistant") {
+				old.id = id;
+				old.view.set(view);
+				return old;
+			}
+			return { kind: "assistant", id, view: signal(view) };
+		};
+		const rows = [
+			replyRow(
+				id,
+				{
+					message: shown,
+					actionMessage: recorded ? message : undefined,
+					usage,
+					recorded,
+					transient: !recorded && !timeline?.hasToolCalls,
+				},
+				reuse[0],
+			),
+		];
+		for (const part of message.content) {
+			if (part.type !== "toolCall") continue;
+			const call = recorded ? this.tools.commit(part, message) : this.tools.get(part.id);
+			if (!call) continue;
+			const old = byId.get(part.id);
+			rows.push(old?.kind === "tool" && old.call === call ? old : { kind: "tool", id: part.id, call });
+			const after = timeline?.afterToolCalls.get(part.id);
+			if (timeline && after) {
+				const afterId = `after:${part.id}`;
+				rows.push(
+					replyRow(
+						afterId,
+						{
+							message: after,
+							contentOffset: timeline.contentOffsets.get(part.id),
+							recorded,
+							transient: !recorded && part.id === timeline.lastToolCallId,
+						},
+						byId.get(afterId),
+					),
+				);
+			}
+		}
+		return rows;
 	}
 
 	// ─── Input ────────────────────────────────────────────────────────────
