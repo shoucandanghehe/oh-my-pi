@@ -307,6 +307,14 @@ describe("shutdown", () => {
 		expect(vt.transcript()).toEqual(["shell output"]);
 	});
 
+	it("does not dump a frame held by backpressure when handing inline output to the native renderer", () => {
+		const vt = new Vt({ shell: ["shell output"] });
+		vt.present({ viewport: ["ANSI status"], cursor: null });
+		vt.writer.hold({ history: { id: 1, rows: ["held transcript"] }, viewport: ["held draft"], cursor: null });
+		vt.writer.handoff();
+		expect(vt.transcript()).toEqual(["shell output", "ANSI status"]);
+	});
+
 	it("leaves the alternate screen and puts the cursor after the content", () => {
 		const vt = new Vt({ rows: 6 });
 		vt.present({ viewport: ["a", "b", "", ""], cursor: { row: 0, col: 1 } });

@@ -71,6 +71,7 @@ class FakeInput implements TerminalInput {
 		for (const listener of this.#disconnect) listener(reason);
 	}
 	readonly tspExpected = false;
+	readonly tspProbed = false;
 	onHelloSettled(): () => void {
 		return () => {};
 	}

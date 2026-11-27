@@ -61,8 +61,8 @@ export interface TerminalInput extends Pick<
 	drainInput?(flush: () => Promise<void>): Promise<void>;
 	/** Relinquish stdin synchronously (also works when a drain is in progress). */
 	stop(): void;
-	/** Current alternate-screen keyboard bytes (they change once the keyboard probe settles). */
-	keyboardScreenModes(): KeyboardScreenModes;
+	/** Keyboard bytes for this screen switch, accounting for replies first received in the alternate screen. */
+	keyboardScreenModes(enteringAlternate: boolean): KeyboardScreenModes;
 	setMouse(tracking: MouseTracking, reportFocus?: boolean): void;
 	/** Re-query the background color (OSC 11); the answer arrives through `onCapabilities`. */
 	refreshAppearance(): void;
@@ -78,6 +78,8 @@ export interface TerminalInput extends Pick<
 	readonly rearmsPaste: boolean;
 	/** The terminal went away (stdin ended, closed or failed) while started. */
 	onDisconnect(listener: (reason: string) => void): () => void;
+	/** The current session sent a TSP `hello` probe. */
+	readonly tspProbed: boolean;
 	/**
 	 * A Tern pane (`TERM_PROGRAM=tern`) got the TSP `hello` with the startup
 	 * probes: a host may render natively before the reply arrives. False
@@ -86,8 +88,8 @@ export interface TerminalInput extends Pick<
 	readonly tspExpected: boolean;
 	/**
 	 * `listener` runs when the startup batch that carried the TSP `hello`
-	 * settles (its DA1 answer, or the reply deadline): a `hello` reply not seen
-	 * by then is not coming. Never under tmux, which answers DA1 itself.
+	 * settles (its DA1 answer, or the reply deadline). Never under tmux,
+	 * which answers DA1 itself.
 	 */
 	onHelloSettled(listener: () => void): () => void;
 }
