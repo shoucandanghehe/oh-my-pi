@@ -581,11 +581,8 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
 
 		const leadingSlashStart = findLeadingSlashCommandStart(textBeforeCursor);
-		const midPromptStart = midPromptSlashStart(lines, cursorLine, textBeforeCursor);
-		const midPrompt = this.#midPromptSlashSuggestions(lines, cursorLine, textBeforeCursor, midPromptStart);
-		if (midPrompt) return midPrompt;
+		// A submitted command gets first chance at its arguments, including nested commands like /queue /comp.
 		if (
-			midPromptStart === null &&
 			leadingSlashStart !== null &&
 			!hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, leadingSlashStart)
 		) {
@@ -643,6 +640,13 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			}
 		}
 
+		const midPrompt = this.#midPromptSlashSuggestions(
+			lines,
+			cursorLine,
+			textBeforeCursor,
+			midPromptSlashStart(lines, cursorLine, textBeforeCursor),
+		);
+		if (midPrompt) return midPrompt;
 		if (!this.#allowsFileArguments(lines, cursorLine, textBeforeCursor)) return null;
 
 		// Check for @ file reference (fuzzy search) - must be after a delimiter or at start
@@ -1240,6 +1244,9 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 
 	trySyncMidPromptSlashCompletion(lines: string[], cursorLine: number, cursorCol: number) {
 		const textBeforeCursor = (lines[cursorLine] ?? "").slice(0, cursorCol);
+		// Let the async path ask a leading command for argument matches before offering prose skills.
+		if (findLeadingSlashCommandStart(textBeforeCursor) !== null && !this.#allowsDraftActions(lines, cursorLine))
+			return null;
 		const start = midPromptSlashStart(lines, cursorLine, textBeforeCursor);
 		return this.#midPromptSlashSuggestions(lines, cursorLine, textBeforeCursor, start);
 	}
