@@ -9,6 +9,7 @@ import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
+import { encodeMessageFrame, MessageFramer } from "@oh-my-pi/pi-coding-agent/jsonrpc/message-framing";
 import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
@@ -51,7 +52,7 @@ import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { getPluginsDir, sanitizeText, TempDir } from "@oh-my-pi/pi-utils";
-import type { Subprocess } from "bun";
+import { $, type Subprocess } from "bun";
 import DEFAULTS from "../../src/lsp/defaults.json" with { type: "json" };
 import { ToolCall } from "../../src/ui/transcript/tool-block";
 import { toolCallText, toolText } from "../helpers/tool-text";
@@ -118,6 +119,7 @@ interface FakeLspServer {
 	readonly killed: boolean;
 	/** Number of subprocesses spawned through this fake. */
 	readonly spawnCount: number;
+	readonly spawn: typeof piUtils.ptree.spawn;
 	/** Received messages, optionally only those with `method`. */
 	messages(method?: string): RpcMessage[];
 	/** Resolve once a received message matches (already-seen or future); a string matches by method. */
@@ -134,14 +136,9 @@ interface FakeLspOptions {
 	stdoutClosesBeforeExit?: boolean;
 }
 
-// In-memory LSP transport fake. Replaces the real subprocess (`ptree.spawn`)
-// with an in-process JSON-RPC peer so the initialize / shutdown / exit and
-// workspace-folder handshakes resolve deterministically -- no subprocess spawn,
-// no real-clock latency. Installed by spying on the shared `ptree` namespace
-// object (NOT `mock.module`, which would leak across files); the suite's
-// `afterEach` `vi.restoreAllMocks()` removes it.
-function installFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): FakeLspServer {
-	const encoder = new TextEncoder();
+// Each fake is an independent JSON-RPC peer. Spy on ptree.spawn (not mock.module)
+// to install one or route separate workspace processes to separate peers.
+function createFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): FakeLspServer {
 	const received: RpcMessage[] = [];
 	const waiters: Array<{
 		predicate: (message: RpcMessage) => boolean;
@@ -155,11 +152,6 @@ function installFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): Fake
 	let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
 	const { promise: exited, resolve: resolveExited } = Promise.withResolvers<number>();
 
-	const frame = (message: RpcMessage): Uint8Array => {
-		const content = JSON.stringify({ jsonrpc: "2.0", ...message });
-		return encoder.encode(`Content-Length: ${Buffer.byteLength(content, "utf-8")}\r\n\r\n${content}`);
-	};
-
 	const stdout = new ReadableStream<Uint8Array>({
 		start(c) {
 			controller = c;
@@ -169,7 +161,9 @@ function installFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): Fake
 	const server: FakeLspServer = {
 		received,
 		send(message) {
-			if (controller && exitCode === null && !stdoutStopped) controller.enqueue(frame(message));
+			if (controller && exitCode === null && !stdoutStopped) {
+				controller.enqueue(encodeMessageFrame({ jsonrpc: "2.0", ...message }));
+			}
 		},
 		reply(request, result) {
 			server.send({ id: request.id, result });
@@ -201,6 +195,10 @@ function installFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): Fake
 		get spawnCount() {
 			return spawnCount;
 		},
+		spawn: (() => {
+			spawnCount++;
+			return proc as unknown as piUtils.ptree.ChildProcess<"pipe">;
+		}) as typeof piUtils.ptree.spawn,
 		messages(method) {
 			return method === undefined ? received : received.filter(message => message.method === method);
 		},
@@ -224,25 +222,13 @@ function installFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): Fake
 
 	// Frame + dispatch the client -> server byte stream. The chain serialises
 	// handler runs so message ordering mirrors the wire.
-	let pendingBytes = Buffer.alloc(0);
+	const framer = new MessageFramer(Buffer.alloc(0));
 	let chain: Promise<void> = Promise.resolve();
 	const feed = (raw: string | Uint8Array): void => {
-		const chunk = typeof raw === "string" ? Buffer.from(raw, "utf-8") : Buffer.from(raw);
-		pendingBytes = pendingBytes.length === 0 ? chunk : Buffer.concat([pendingBytes, chunk]);
+		framer.push(typeof raw === "string" ? Buffer.from(raw, "utf-8") : raw);
 		chain = chain.then(async () => {
-			while (true) {
-				const headerEnd = pendingBytes.indexOf("\r\n\r\n");
-				if (headerEnd === -1) break;
-				const match = /Content-Length: (\d+)/i.exec(pendingBytes.toString("utf-8", 0, headerEnd));
-				if (!match) {
-					pendingBytes = pendingBytes.subarray(headerEnd + 4);
-					continue;
-				}
-				const start = headerEnd + 4;
-				const end = start + Number(match[1]);
-				if (pendingBytes.length < end) break;
-				const message = JSON.parse(pendingBytes.toString("utf-8", start, end)) as RpcMessage;
-				pendingBytes = pendingBytes.subarray(end);
+			for (const text of framer.drain(() => {})) {
+				const message = JSON.parse(text) as RpcMessage;
 				received.push(message);
 				for (let i = waiters.length - 1; i >= 0; i--) {
 					if (waiters[i].predicate(message)) {
@@ -279,10 +265,12 @@ function installFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): Fake
 		},
 	} as unknown as LspClient["proc"];
 
-	vi.spyOn(piUtils.ptree, "spawn").mockImplementation((() => {
-		spawnCount++;
-		return proc as unknown as piUtils.ptree.ChildProcess<"pipe">;
-	}) as typeof piUtils.ptree.spawn);
+	return server;
+}
+
+function installFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): FakeLspServer {
+	const server = createFakeLsp(handler, options);
+	vi.spyOn(piUtils.ptree, "spawn").mockImplementation(server.spawn);
 	return server;
 }
 
@@ -484,6 +472,70 @@ describe("lsp regressions", () => {
 		const params = { textDocument: { uri: fileToUri(path.join(cwd, "a.ts")) }, position: { line: 0, character: 0 } };
 		return lspClient.sendRequest(client, "textDocument/hover", params, undefined, 50);
 	}
+
+	it("scopes references to the queried checkout and only queries sibling cursors on unchanged lines", async () => {
+		const current = path.join(cwd, "current");
+		const sibling = path.join(cwd, "sibling");
+		const file = "lib.rs";
+		const source = "pub fn needle() {}\nfn main() { needle(); }\n";
+		await Bun.write(path.join(current, file), source);
+		await $`git init -q ${current}`;
+		await $`git add ${file}`.cwd(current);
+		await $`git -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -qm base`.cwd(
+			current,
+		);
+		await $`git worktree add -qb consumer ${sibling}`.cwd(current);
+		await Bun.write(path.join(sibling, file), `// Inserted on the other branch\n${source}`);
+		const consumer = path.join(sibling, "consumer.rs");
+		await Bun.write(consumer, "fn main() { dependency::needle(); }\n");
+
+		const primaryUri = fileToUri(path.join(current, file));
+		const siblingUri = fileToUri(path.join(sibling, file));
+		const local = [
+			{ uri: primaryUri, range: { start: { line: 0, character: 7 }, end: { line: 0, character: 13 } } },
+			{ uri: primaryUri, range: { start: { line: 1, character: 12 }, end: { line: 1, character: 18 } } },
+		];
+		const usage = {
+			uri: fileToUri(consumer),
+			range: { start: { line: 0, character: 24 }, end: { line: 0, character: 30 } },
+		};
+		function referenceServer(find: (params: unknown) => unknown): FakeLspServer {
+			return createFakeLsp((message, server) => {
+				if (message.method === "initialize") server.reply(message, { capabilities: { referencesProvider: true } });
+				else if (message.method === "textDocument/references") server.reply(message, find(message.params));
+				else if (message.method === "shutdown") server.reply(message, null);
+				else if (message.method === "exit") server.exit();
+			});
+		}
+		const primary = referenceServer(() => [...local, usage]);
+		const linked = referenceServer(params => {
+			const request = params as { position: { line: number; character: number } };
+			return documentUri(params) === siblingUri && request.position.line === 1 && request.position.character === 7
+				? [usage]
+				: [];
+		});
+		vi.spyOn(piUtils.ptree, "spawn").mockImplementation(((argv, options) =>
+			(options?.cwd === sibling ? linked : primary).spawn(argv, options)) as typeof piUtils.ptree.spawn);
+		useServers({ "fake-rust": { command: "fake-rust", fileTypes: [".rs"], rootMarkers: [], isLinter: true } });
+
+		const args = { action: "references", file: path.join(current, file), symbol: "needle", line: 1 } as const;
+		const scoped = await runLsp(args, sibling);
+		expect(scoped).toContain("Found 2 reference(s)");
+		expect(scoped).not.toContain("consumer.rs");
+		expect(linked.spawnCount).toBe(0);
+
+		const all = await runLsp({ ...args, all_worktrees: true }, current);
+		expect(all).toContain("Found 3 reference(s)");
+		expect(all).toContain("sibling/consumer.rs:1:25");
+		expect(linked.messages("textDocument/references")).toHaveLength(1);
+
+		await Bun.write(path.join(sibling, file), `// Inserted on the other branch\n${source.replace("pub fn", "fn")}`);
+		const changed = await runLsp({ ...args, all_worktrees: true }, current);
+		expect(changed).toContain("Found 2 reference(s)");
+		expect(changed).not.toContain("consumer.rs");
+		expect(changed).toContain("sibling: not searched (the queried source line changed");
+		expect(linked.messages("textDocument/references")).toHaveLength(1);
+	});
 
 	it("detects bracket-style glob patterns", () => {
 		expect(hasGlobPattern("src/[ab].ts")).toBe(true);
