@@ -221,6 +221,24 @@ describe("composer completion sources", () => {
 		},
 	);
 
+	test("Tab completes a queued compact command and its mode instead of a matching prose skill", async () => {
+		const composer = new Composer({
+			autocomplete: new PromptActionAutocompleteProvider(
+				[...BUILTIN_SLASH_COMMANDS, { name: "skill:compare" }],
+				process.cwd(),
+				[],
+			),
+		});
+		type(composer, "/queue /comp");
+		await offered(composer, "/compact ");
+		type(composer, "\t");
+		expect(composer.text()).toBe("/queue /compact ");
+		type(composer, "sof");
+		await offered(composer, "/compact soft ");
+		type(composer, "\t");
+		expect(composer.text()).toBe("/queue /compact soft ");
+	});
+
 	test("dispatches emoji, hash actions, GitHub references and internal URLs from the live token", async () => {
 		const composer = new Composer();
 		const clear = {
