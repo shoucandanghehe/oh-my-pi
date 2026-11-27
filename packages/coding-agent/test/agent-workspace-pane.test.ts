@@ -35,12 +35,13 @@ const PANE_PNG: ImageContent = {
 	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
 };
 
-async function display(mount: AgentWorkspaceSurface) {
-	const tern = new FakeTern();
+async function display(create: (supports: (kind: string) => boolean) => AgentWorkspaceSurface, nativeScroll = true) {
+	const tern = new FakeTern(nativeScroll ? {} : { features: [] });
 	const clock = new ManualClock();
 	const connecting = TspConnection.connect(tern, { clock });
 	tern.pump();
 	const connection = (await connecting)!;
+	const mount = create(kind => connection.hasFeature(kind));
 	const renderer: NativeSurfaces = new NativeSurfaces({
 		...mount,
 		intercept: event => mount.intercept?.(event, () => renderer.dispatch(event)) ?? false,
@@ -86,7 +87,13 @@ async function display(mount: AgentWorkspaceSurface) {
 
 function workspaceAgent(
 	id: string,
-	options: { cwd?: string; assistant?: AssistantMessage; parkedFile?: string; showHub?: () => void } = {},
+	options: {
+		cwd?: string;
+		assistant?: AssistantMessage;
+		parkedFile?: string;
+		showHub?: () => void;
+		nativeScroll?: boolean;
+	} = {},
 ) {
 	const draft = new AgentPaneDraft();
 	const prompts: { text: string; options?: PromptOptions }[] = [];
@@ -272,27 +279,30 @@ function workspaceAgent(
 		},
 		async mount() {
 			return await display(
-				mountAgentWorkspacePane({
-					agentId: id,
-					close: () => {},
-					rows: () => 32,
-					columns: () => 100,
-					registry,
-					lifecycle: {
-						async ensureLive(key) {
-							if (key !== id) throw new Error(`Pane changed target to ${key}`);
-							return session;
+				nativeSupports =>
+					mountAgentWorkspacePane({
+						agentId: id,
+						close: () => {},
+						rows: () => 32,
+						columns: () => 100,
+						registry,
+						lifecycle: {
+							async ensureLive(key) {
+								if (key !== id) throw new Error(`Pane changed target to ${key}`);
+								return session;
+							},
 						},
-					},
-					settings,
-					draft,
-					isCurrent: () => true,
-					knownCommand: text => text.startsWith("/settings"),
-					copyText: async text => {
-						copied.push(text);
-					},
-					showHub: options.showHub,
-				}),
+						settings,
+						draft,
+						isCurrent: () => true,
+						knownCommand: text => text.startsWith("/settings"),
+						copyText: async text => {
+							copied.push(text);
+						},
+						nativeSupports,
+						showHub: options.showHub,
+					}),
+				options.nativeScroll,
 			);
 		},
 	};
@@ -432,6 +442,32 @@ test("a pane drains held input after compaction and keeps the next row editable 
 		gate.resolve();
 		promptGate.resolve();
 		pane.close();
+	}
+});
+
+test("native agent pane scrolls its empty transcript and edits rather than sending on Ctrl+Enter", async () => {
+	const agent = workspaceAgent("native keys");
+	const pane = await agent.mount();
+	try {
+		pane.press("pageUp");
+		pane.press("end");
+		pane.press("shift+up");
+		expect(pane.doc.scrolls.map(([, by]) => by)).toEqual(["page-up", "end", ...Array<string>(5).fill("line-up")]);
+		pane.type("multiline");
+		pane.press("ctrl+enter");
+		await admit();
+		expect(agent.prompts).toEqual([]);
+		expect(pane.doc.nodes.get(pane.doc.focus!)?.p.text).toBe("multiline\n");
+	} finally {
+		pane.close();
+	}
+	const unsupported = await workspaceAgent("no scroll", { nativeScroll: false }).mount();
+	try {
+		unsupported.press("pageUp");
+		expect(unsupported.doc.scrolls).toEqual([]);
+		expect(JSON.stringify(unsupported.doc.shape("dock"))).toContain("does not support keyboard transcript scrolling");
+	} finally {
+		unsupported.close();
 	}
 });
 
