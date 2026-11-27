@@ -10,6 +10,10 @@ export class PanePaste {
 	readonly #held: (() => void)[] = [];
 	readonly #pending = new Set<() => void>();
 
+	get pending(): boolean {
+		return this.#pending.size > 0;
+	}
+
 	hold(replay: () => void): boolean {
 		if (!this.#active) return false;
 		this.#held.push(replay);
