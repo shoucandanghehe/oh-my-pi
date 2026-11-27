@@ -2,13 +2,14 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { SPACE_HOLD_RELEASE_MS, type SpaceHoldHandler } from "@oh-my-pi/pi-coding-agent/config/keybindings/space-hold";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { type BtwHistoryRecord, BtwHistoryStore, getBtwTurns } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type { BtwTurnOptions } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { DictationTarget } from "@oh-my-pi/pi-coding-agent/stt";
 import { BtwHistoryModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/btw-history-panel-model";
@@ -22,21 +23,13 @@ import { btwShellMembers, historySheet, inlineText } from "./helpers/btw-ui";
 import { keyEvent } from "./helpers/input-harness";
 import { assistantMessage } from "./helpers/ucodingagen12";
 
-interface TurnArgs {
-	promptText: string;
-	history?: readonly Message[];
-	conversationKey?: string;
-	onTextDelta?: (delta: string) => void;
-	signal?: AbortSignal;
-}
-
 interface TurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
 }
 
 interface PendingTurn extends PromiseWithResolvers<TurnResult> {
-	args: TurnArgs;
+	args: BtwTurnOptions;
 }
 
 function answer(text: string): TurnResult {
@@ -91,7 +84,7 @@ async function harness() {
 	const manager = SessionManager.create(directory, directory);
 	const managers = [manager];
 	const requests: PendingTurn[] = [];
-	const runEphemeralTurn = vi.fn((args: TurnArgs) => {
+	const runBtwTurn = vi.fn((args: BtwTurnOptions) => {
 		const pending = { ...Promise.withResolvers<TurnResult>(), args };
 		requests.push(pending);
 		return pending.promise;
@@ -100,10 +93,11 @@ async function harness() {
 	const handleImagePathPaste = vi.fn(async (_path: string) => {});
 	const ctx = {
 		...btwShellMembers(new Shell()),
-		session: { model: { provider: "anthropic", id: "claude-sonnet-4-5" }, isStreaming: false, runEphemeralTurn },
+		session: { model: { provider: "anthropic", id: "claude-sonnet-4-5" }, isStreaming: false, runBtwTurn },
 		settings: Settings.isolated(),
 		keybindings: KeybindingsManager.inMemory(),
 		sessionManager: manager,
+		terminalActivity: { set: vi.fn(), release: vi.fn() },
 		showStatus: vi.fn(),
 		showError: vi.fn(),
 		handleBtwBranch: vi.fn(async () => {}),
@@ -180,7 +174,7 @@ async function harness() {
 		ctx,
 		controller,
 		requests,
-		runEphemeralTurn,
+		runBtwTurn,
 		speech,
 		handleImagePathPaste,
 		last,
@@ -205,7 +199,7 @@ describe("BTW follow-up lifecycle", () => {
 		const topic = (await records(h.manager))[0]!;
 		expect(topic.images).toEqual([screenshot]);
 		expect(await h.controller.startFollowUp(topic.id, "How do I fix it?")).toBe(true);
-		expect(h.last().args.history?.[0]?.content).toContainEqual(screenshot);
+		expect(h.last().args.history?.[0]?.images).toContainEqual(screenshot);
 	});
 
 	it("blocks flushing, relocation, branching and disposal after a terminal CAS failure without losing the answer", async () => {
@@ -317,7 +311,7 @@ describe("BTW follow-up lifecycle", () => {
 			],
 		});
 		expect(await h.controller.startFollowUp(topic.id, "Stale question")).toBe(false);
-		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(1);
+		expect(h.runBtwTurn).toHaveBeenCalledTimes(1);
 		expect((await records(h.manager))[0]?.followUps?.map(turn => turn.question)).toEqual(["Other process question"]);
 
 		const starts = h.watchStarts();
@@ -475,7 +469,7 @@ describe("BTW follow-up lifecycle", () => {
 				gate.release();
 				expect(await starts.at(-1)).toBe(false);
 				await h.controller.flush();
-				expect(h.runEphemeralTurn).toHaveBeenCalledTimes(1);
+				expect(h.runBtwTurn).toHaveBeenCalledTimes(1);
 				const saved = (await records(h.manager))[0]!;
 				expect(saved.answer).toBe("Original answer");
 				expect(saved.followUps).toEqual(
@@ -490,8 +484,8 @@ describe("BTW follow-up lifecycle", () => {
 				panel.paste("Accepted follow-up");
 				panel.press("enter");
 				expect(await starts.at(-1)).toBe(true);
-				expect(h.runEphemeralTurn).toHaveBeenCalledTimes(2);
-				expect(h.last().args.signal?.aborted).toBe(false);
+				expect(h.runBtwTurn).toHaveBeenCalledTimes(2);
+				expect(h.last().args.signal.aborted).toBe(false);
 				await h.complete("Accepted answer");
 				expect((await records(h.manager))[0]!.followUps?.at(-1)).toMatchObject({
 					question: "Accepted follow-up",
@@ -581,12 +575,12 @@ describe("BTW follow-up lifecycle", () => {
 		expect(h.controller.handleFollowUp()).toBe(true);
 		expect(h.controller.hasActiveRequest()).toBe(false);
 		const panel = historySheet(h.ctx.shell);
-		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(2);
+		expect(h.runBtwTurn).toHaveBeenCalledTimes(2);
 		const starts = h.watchStarts();
 		panel.paste("Continue this topic");
 		panel.press("enter");
 		expect(await starts.at(-1)).toBe(true);
-		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(3);
+		expect(h.runBtwTurn).toHaveBeenCalledTimes(3);
 		const history = JSON.stringify(h.last().args.history);
 		expect(history).toContain("Current answer");
 		expect(history).not.toContain("Earlier answer");
@@ -602,7 +596,7 @@ describe("BTW follow-up lifecycle", () => {
 		const leaf = h.manager.getLeafId();
 		const context = JSON.stringify(h.manager.buildSessionContext());
 		const root = await h.root("Selected root question", "Selected root answer");
-		const { promptText: originalPrompt, conversationKey: originalKey } = h.requests[0]!.args;
+		const originalKey = h.last().args.conversationKey;
 		await h.root("Unrelated private question", "Unrelated private answer");
 		expect(h.last().args.conversationKey).not.toBe(originalKey);
 
@@ -629,18 +623,8 @@ describe("BTW follow-up lifecycle", () => {
 		expect(await h.controller.startFollowUp(root.id, "Continue after cancellation")).toBe(true);
 		const request = h.last().args;
 		expect(request.conversationKey).not.toBe(originalKey);
-		const texts = request.history?.map(message =>
-			typeof message.content === "string"
-				? message.content
-				: message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join(""),
-		);
-		expect(request.history?.map(message => message.role)).toEqual(Array(3).fill(["user", "assistant"]).flat());
-		expect(texts?.filter((_, i) => i % 2 === 1)).toEqual(earlier.map(row => row[1]));
-		expect(texts?.[0]).toBe(originalPrompt);
-		expect(texts?.[2]).toContain("First follow-up question");
-		expect(texts?.[4]).toContain("Cancelled follow-up question");
-		expect(request.promptText).toContain("Continue after cancellation");
-		expect(request.promptText).not.toContain("Selected root question");
+		expect(request.history?.map(turn => [turn.question, turn.answer, turn.status])).toEqual(earlier);
+		expect(request.question).toBe("Continue after cancellation");
 		const combined = JSON.stringify(request);
 		for (const leaked of ["Unrelated private question", "Unrelated private answer", "Ignored cancellation result"]) {
 			expect(combined).not.toContain(leaked);
@@ -693,7 +677,7 @@ describe("BTW follow-up lifecycle", () => {
 		const before = await records(h.manager);
 		expect(await h.controller.startFollowUp(root.id, " \n\t ")).toBe(false);
 		expect(await records(h.manager)).toEqual(before);
-		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(1);
+		expect(h.runBtwTurn).toHaveBeenCalledTimes(1);
 
 		const gate = barrier();
 		vi.spyOn(h.manager, "ensureOnDisk").mockImplementation(gate.pass);
@@ -704,8 +688,8 @@ describe("BTW follow-up lifecycle", () => {
 		expect(await starting).toBe(true);
 		await h.controller.start("Overlapping new root");
 		expect(await h.controller.startFollowUp(root.id, "Overlapping running turn")).toBe(false);
-		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(2);
-		expect(h.last().args.signal?.aborted).toBe(false);
+		expect(h.runBtwTurn).toHaveBeenCalledTimes(2);
+		expect(h.last().args.signal.aborted).toBe(false);
 		await h.complete("Accepted answer");
 		const saved = await records(h.manager);
 		expect(saved).toHaveLength(1);
@@ -717,11 +701,39 @@ describe("BTW follow-up lifecycle", () => {
 		const root = await h.root("Topic", "Original answer");
 		expect(await h.controller.startFollowUp(root.id, "Cancelled request")).toBe(true);
 		const cancelled = h.last();
-		cancelled.args.onTextDelta?.("Partial answer");
+		const frozen = {
+			baseMessages: [],
+			turns: [],
+			sideSessionId: cancelled.args.conversationKey,
+			model: { provider: "anthropic", id: "claude-sonnet-4-5" },
+		};
+		await cancelled.args.onCheckpoint!(frozen, "frozen");
+		cancelled.args.onTextDelta("Partial answer");
 		expect(h.controller.handleCancel()).toBe(true);
-		expect(await h.controller.startFollowUp(root.id, "New request")).toBe(true);
+		const followUp = h.controller.startFollowUp(root.id, "New request");
+		// Cancellation is visible before the final checkpoint arrives; the next turn must wait for it.
+		await cancelled.args.onCheckpoint!(
+			{
+				...frozen,
+				trailingMessages: [
+					{
+						role: "toolResult",
+						toolName: "read",
+						toolCallId: "read-fact",
+						content: [{ type: "text", text: "a fact absent from the visible answer" }],
+						isError: false,
+						timestamp: 1,
+					},
+				],
+			},
+			"terminal",
+		);
+		expect(await followUp).toBe(true);
 		const current = h.last();
 		expect(current.args.conversationKey).not.toBe(cancelled.args.conversationKey);
+		expect(current.args.checkpoint?.trailingMessages).toMatchObject([
+			{ toolCallId: "read-fact", content: [{ text: "a fact absent from the visible answer" }] },
+		]);
 		cancelled.args.onTextDelta?.("Stale output");
 		cancelled.resolve(answer("Stale final answer"));
 		await h.complete("Current answer");
@@ -778,7 +790,7 @@ describe("BTW follow-up lifecycle", () => {
 		h.switchSession(next);
 		gate.release();
 		expect(await starting).toBe(false);
-		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(1);
+		expect(h.runBtwTurn).toHaveBeenCalledTimes(1);
 		expect(await records(next)).toEqual([]);
 		expect((await records(h.manager))[0]!.followUps ?? []).toEqual([]);
 	});

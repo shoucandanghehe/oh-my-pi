@@ -28,7 +28,7 @@ afterEach(() => setSystemTime());
 interface LoaderRecoveryContextOptions {
 	terminalProgress?: boolean;
 	focused?: boolean;
-	runEphemeralTurn?: AgentSession["runEphemeralTurn"];
+	runBtwTurn?: AgentSession["runBtwTurn"];
 }
 
 /**
@@ -54,7 +54,7 @@ function createContext(options: LoaderRecoveryContextOptions = {}) {
 			},
 			getToolByName: () => undefined,
 			model: { provider: "anthropic", id: "claude-sonnet-4-5" },
-			runEphemeralTurn: options.runEphemeralTurn ?? vi.fn(async () => Promise.withResolvers<never>().promise),
+			runBtwTurn: options.runBtwTurn ?? vi.fn(async () => Promise.withResolvers<never>().promise),
 		},
 		viewSession: options.focused ? { isCompacting: false, getLastAssistantMessage: () => undefined } : undefined,
 	});
@@ -200,7 +200,7 @@ describe("EventController loader recovery after overflow maintenance", () => {
 		const sideRequest = Promise.withResolvers<never>();
 		const { ctx, streamState, setProgress, setTitleState, send } = createContext({
 			terminalProgress: true,
-			runEphemeralTurn: () => sideRequest.promise,
+			runBtwTurn: () => sideRequest.promise,
 		});
 		const btwController = new BtwController(ctx);
 
@@ -221,7 +221,7 @@ describe("EventController loader recovery after overflow maintenance", () => {
 		const sideRequest = Promise.withResolvers<EphemeralTurnResult>();
 		const { ctx, streamState, setProgress, setTitleState, send } = createContext({
 			terminalProgress: true,
-			runEphemeralTurn: () => sideRequest.promise,
+			runBtwTurn: () => sideRequest.promise,
 		});
 		const btwController = new BtwController(ctx);
 

@@ -490,6 +490,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	cancelPendingColdCompaction?(): boolean;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
+	/** Run a read-only BTW history turn over frozen context on the owning thread. */
+	runBtwTurn(args: BtwTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */
 	ephemeralMaxTokensPreservesRequest(): boolean;
 	/** Export the transcript to HTML; returns the written path. */
