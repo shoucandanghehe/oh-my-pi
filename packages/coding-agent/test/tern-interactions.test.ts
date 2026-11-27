@@ -201,6 +201,15 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 
 			await enterText("discard me");
 			await draft("discard me");
+			// On PC keyboards Tern uses Ctrl as the native command modifier in editors.
+			// Meta sends the PTY's Ctrl modifier there; on macOS Ctrl sends it directly.
+			await ctl("key", process.platform === "darwin" ? "Ctrl+Enter" : "Meta+Enter");
+			await enterText("second line");
+			await draft("discard me second line");
+			// Tern's tree flattens line breaks. Backspace from the second line's start must join them.
+			await ctl("key", "Home");
+			await ctl("key", "Backspace");
+			await draft("discard mesecond line");
 			await ctl("key", selectAll);
 			await enterText("keep @sample-no");
 			await click(
@@ -227,8 +236,12 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 				await visible(".pk-row.sel", node => node.text?.includes("beta") === true, "selected beta result"),
 			);
 			await chip("beta");
-			await draft(kept);
 			await waitForClose(ctl, picker, 10_000);
+			await visible(
+				".sf-editor.focused",
+				node => node.text === kept,
+				"draft focused again after changing the model",
+			);
 			await ctl("key", selectAll);
 			await enterText("/annotate sample-source.ts");
 			await ctl("key", "Enter");

@@ -136,6 +136,25 @@ describe("InputController keybinding setup", () => {
 		expect(fn.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
 	});
 
+	it("inserts a newline on native Ctrl+Enter but sends an ANSI follow-up", async () => {
+		const native = wired({ session: { isStreaming: true } });
+		native.fn.shell.native = () => true;
+		native.editor.setText("first line");
+		expect(native.press("ctrl+enter")).toBe("composer");
+		expect(native.editor.text()).toBe("first line\n");
+		expect(native.session.prompt).not.toHaveBeenCalled();
+
+		const ansi = wired({ session: { isStreaming: true } });
+		ansi.editor.setText("follow-up");
+		expect(ansi.press("ctrl+enter")).toBe("composer");
+		await ansi.controller.waitForSubmissionDispatches();
+		expect(ansi.editor.text()).toBe("");
+		expect(ansi.session.prompt).toHaveBeenCalledWith(
+			"follow-up",
+			expect.objectContaining({ streamingBehavior: "followUp", richText: ["follow-up"] }),
+		);
+	});
+
 	it("enters Python mode once whitespace follows a typed sigil, but not for pasted shell prompts", () => {
 		const { ctx, editor } = wired();
 		for (const draft of ["$", "$H", "$$", "$$a", "$ cd ~/project && sudo ./build.sh 2>&1 | tail -4"]) {

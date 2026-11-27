@@ -59,6 +59,7 @@ import {
 	parseQueueShorthand,
 	splitQueuedMessages,
 } from "./view-model/prompt/queue-input";
+import { NativePaneScroll } from "./view-model/prompt/native-pane-scroll";
 import { materializeImageChipLinks } from "./utils/ui-helpers";
 import { conversationPosition } from "./utils/conversation-position";
 
@@ -141,6 +142,7 @@ interface AgentPaneOptions {
 	readonly copyText?: (text: string) => Promise<void>;
 	readonly editInTerminal?: (run: () => Promise<string | null>) => Promise<string | null>;
 	readonly showHub?: () => void;
+	readonly nativeSupports?: (kind: string) => boolean;
 }
 
 export interface AgentWorkspaceSurface extends NativeWorkspaceSurface {
@@ -210,6 +212,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		model.notice = message;
 		model.touch();
 	}
+	const scroll = new NativePaneScroll(options.nativeSupports, keybindings, notice);
 
 	function copy(text: string): void {
 		if (!text || disposed || !ref()) return;
@@ -318,7 +321,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		]);
 	}
 
-	function dequeue(): void {
+	function dequeue(key: KeyEvent): void {
 		interacted = true;
 		const session = current();
 		if (!session || disposed || !local) return;
@@ -346,6 +349,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 				};
 		}
 		if (restored) draft.restore(restored);
+		else if (key.id === "shift+up" && scrollEmptyTranscript(key)) return;
 		else notice("This agent has no queued messages to restore");
 		updateQueue(session);
 		surface.focus(composer.field);
@@ -664,7 +668,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			else if (!clear) close();
 			return true;
 		}
-		if (!sendable) return false;
+		if (!sendable) return scrollEmptyTranscript(key);
 		if (keybindings.matches(key, "app.clipboard.copyPrompt")) {
 			copy(composer.expandedText());
 			return true;
@@ -703,7 +707,11 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			}
 			return true;
 		}
-		if (!local) return false;
+		if (options.nativeSupports && key.id === "ctrl+enter") {
+			composer.insertText("\n");
+			return true;
+		}
+		if (!local) return scrollEmptyTranscript(key);
 		if (matchesAnyKey(key, appFollowUpKeys(keybindings))) {
 			submitMode = "followUp";
 			try {
@@ -714,7 +722,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			return true;
 		}
 		if (keybindings.matches(key, "app.message.dequeue")) {
-			dequeue();
+			dequeue(key);
 			return true;
 		}
 		if (keybindings.matches(key, "app.retry")) {
@@ -733,10 +741,16 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			current()?.cycleThinkingLevel();
 			return true;
 		}
-		return false;
+		return scrollEmptyTranscript(key);
 	};
 
 	const pasteOrder = new PanePaste();
+	function scrollEmptyTranscript(key: KeyEvent): boolean {
+		return (
+			!composer.text().trim() && composer.pendingImages.length === 0 && !composer.completing() && scroll.handle(key)
+		);
+	}
+
 	let paste: EnhancedPasteController | undefined;
 	const surface = createSurface(() => {
 		composer = new Composer({
@@ -810,7 +824,12 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		const presentation = useExtensionPresentation(presentationSource);
 		const size = () => ({ rows: rows(), columns: options.columns() });
 		return {
-			main: <AgentWorkspaceTranscript model={model} />,
+			main: (
+				<>
+					{options.nativeSupports && <col key="agent-transcript-scroll" scroll={scroll.request} />}
+					<AgentWorkspaceTranscript model={model} />
+				</>
+			),
 			dock: (
 				<>
 					<AgentWorkspaceStatus model={model} />
