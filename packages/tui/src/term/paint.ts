@@ -290,7 +290,6 @@ const MAX_SIZES_PER_NODE = 4;
  * node whose kind has no painter throws: every kind must be covered.
  */
 export function paintNode(env: PaintEnvironment, node: UiNode, width: number, height?: number, measure = false): Block {
-	measure &&= env.images?.measure !== undefined;
 	const size = `${width}x${height ?? ""}${measure ? ":measure" : ""}`;
 	const holder = node as CachedNode;
 	let cache = holder[kCache];
@@ -352,7 +351,7 @@ function createContext(
 			return env.theme();
 		},
 		paint: (child, childWidth, childHeight) => paintNode(env, child, childWidth, childHeight, measure),
-		now: smooth => env.clock(smooth),
+		now: measure ? Date.now : smooth => env.clock(smooth),
 		focused: node => env.focus() === node,
 		hovered: node => {
 			const hover = env.hover?.();
@@ -370,7 +369,7 @@ function createContext(
 		get textSizing() {
 			return env.textSizing?.() ?? false;
 		},
-		images: images && measureRows ? { rows: measureRows, cell: () => images.cell() } : images,
+		images: measure ? (measureRows ? { rows: measureRows, cell: () => images!.cell() } : undefined) : images,
 	};
 }
 

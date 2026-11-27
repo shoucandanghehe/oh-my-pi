@@ -55,8 +55,7 @@ export interface TerminalDriverOptions extends ProcessInputOptions {
 
 /** The full terminal driver plus what the app and painters reach beyond the contract. */
 export interface ProcessTerminalDriver
-	extends TerminalDriver,
-		Pick<TerminalInput, "tspExpected" | "tspProbed" | "onHelloSettled"> {
+	extends TerminalDriver, Pick<TerminalInput, "tspExpected" | "tspProbed" | "onHelloSettled"> {
 	readonly identity: TerminalIdentity;
 	/** Inline images: painters ask it for rows, frames carry its sequences. */
 	readonly images: TerminalImages;
