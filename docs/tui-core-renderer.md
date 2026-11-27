@@ -211,6 +211,8 @@ is left as it was.
   natural height (what inline history would hold): no allocation, no summary
   row, no retirement, no history batch. Layers composite over the frame;
   a fullscreen layer replaces it as it does inline.
+  Main's live panels (such as Todos and queued messages) follow the transcript
+  instead of taking rows from the pinned composer.
 - The window follows the tail or stays anchored to a row of a `main` block.
   When a width change rewraps matching plain text, the window keeps the original
   reading point or paragraph gap until you scroll again. If the rows no longer
