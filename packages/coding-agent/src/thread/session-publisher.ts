@@ -436,7 +436,10 @@ export class SessionPublisher {
 		if (!tick || this.#scheduled) this.flush();
 		if (tick) {
 			try {
-				const frame: SessionEventFrame = [this.#wireEvent(event), this.#tokenRateUpdate(event)];
+				const forwarded = this.#wireEvent(event);
+				const frame: SessionEventFrame = [forwarded, this.#tokenRateUpdate(event)];
+				if (event.type === "message_update" && !("patch" in forwarded))
+					frame[2] = captureStreamedToolArgs(event.message);
 				if (this.#streamEvents) {
 					this.#streamEvents.push(frame);
 					if (this.#streamEvents.length === STREAM_BATCH_LIMIT) this.#flushStreamEvents();
@@ -454,10 +457,7 @@ export class SessionPublisher {
 		this.#flushStreamEvents();
 		try {
 			const forwarded = this.#wireEvent(event);
-			const streamArgs =
-				"patch" in forwarded || (event.type !== "message_update" && event.type !== "message_start")
-					? undefined
-					: captureStreamedToolArgs(event.message);
+			const streamArgs = event.type === "message_start" ? captureStreamedToolArgs(event.message) : undefined;
 			notifyWire(this.#bridge.remote, "event", this.#key, forwarded, this.#tokenRateUpdate(event), streamArgs);
 		} catch (error) {
 			this.#eventFailed(event.type, error);
@@ -893,6 +893,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	fetchUsageReports: async (publisher, signal, background) =>
 		toWireData(await publisher.session.fetchUsageReports(signal, background)),
 	runEphemeralTurn: async (publisher, args) => toWireData(await publisher.session.runEphemeralTurn(args)),
+	runBtwTurn: async (publisher, args) => toWireData(await publisher.session.runBtwTurn(args)),
 	exportToHtml: async (publisher, outputPath, useUserThemes) =>
 		publisher.session.exportToHtml(outputPath, useUserThemes),
 	enableIdleMaintenance: (publisher, options) => publisher.session.enableIdleMaintenance(options),

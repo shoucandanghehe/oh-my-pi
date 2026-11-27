@@ -27,7 +27,7 @@ import {
 	type BtwTurnStart,
 	patchLatestBtwTurn,
 	renderBtwSteerPrompt,
-	runTextOnlyBtwTurn,
+	runEphemeralBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
@@ -124,6 +124,9 @@ interface BtwRequest extends BtwTurnStart {
 	/** Manager of the view that asked; the request outlives focus changes. */
 	sessionManager: AgentViewSessionManager;
 	store: BtwHistoryStore;
+	terminal?: PromiseWithResolvers<BtwTurnCheckpoint | undefined>;
+	/** A collab guest sees a replica and must not execute side tools. */
+	textOnly: boolean;
 	/** At least one checkpoint belongs to this request; later failures must block lifecycle changes. */
 	persisted: boolean;
 	/** `btw.inject` eligibility when asked, fixed so instruction, highlighted block, and inject key agree. */
@@ -2046,6 +2049,7 @@ export class BtwController {
 				session: viewSession,
 				sessionManager: this.#sessionManager,
 				store,
+				textOnly: Boolean(this.ctx.collabGuest),
 				persisted: false,
 				// A span's blocks are how its messages reach main: always asked for, whatever `btw.inject` says.
 				injectEnabled: spanTurn !== undefined || this.#injectEnabled(),
@@ -2231,7 +2235,8 @@ export class BtwController {
 	}
 
 	#persist(request: BtwRequest, retry = false): Promise<boolean> {
-		const pending = retry ? request.store.retry(request.record) : request.store.upsert(request.record);
+		const terminal = getBtwLatestTurn(request.record).status !== "running" ? request.terminal?.promise : undefined;
+		const pending = retry ? request.store.retry(request.record) : request.store.upsert(request.record, terminal);
 		const write = pending.then(
 			() => {
 				request.persisted = true;
@@ -2281,7 +2286,7 @@ export class BtwController {
 		try {
 			const startedAt = getBtwLatestTurn(request.record).createdAt;
 			const replay = request.span?.replay;
-			const { replyText, assistantMessage, messages } = await runBtwTurn(request.session, {
+			const options = {
 				question: request.question,
 				images: request.images,
 				history: request.history,
@@ -2291,7 +2296,7 @@ export class BtwController {
 				inject: request.injectEnabled,
 				working: request.span !== undefined,
 				conversationKey: request.conversationKey,
-				onTextDelta: delta => {
+				onTextDelta: (delta: string) => {
 					const latest = getBtwLatestTurn(request.record);
 					if (latest.status !== "running") return;
 					this.#updateRequest(request, { answer: latest.answer + delta, updatedAt: Date.now() });
@@ -2306,17 +2311,40 @@ export class BtwController {
 					this.#publish(request);
 				},
 				signal: request.abortController.signal,
-			});
+			};
+			const result =
+				request.textOnly || request.span
+					? await runEphemeralBtwTurn(request.session, options)
+					: await request.session.runBtwTurn({
+							...options,
+							checkpoint: request.store.getLoadedConversation(request.record.id),
+							source: {
+								threadKey: request.record.id,
+								threadTitle: request.record.title ?? request.record.question,
+							},
+							onCheckpoint: async (checkpoint, phase) => {
+								if (phase === "terminal") {
+									request.terminal?.resolve(checkpoint);
+									return;
+								}
+								options.signal.throwIfAborted();
+								request.terminal = Promise.withResolvers();
+								request.store.stageConversation(request.record.id, checkpoint);
+								if (!(await this.#persist(request))) throw new Error("Could not save frozen BTW context");
+							},
+						});
 			if (!isRunning(request.record)) return;
-			replay?.push(
-				btwPromptMessage(
-					request.question,
-					request.images,
-					{ inject: request.injectEnabled, working: true },
-					startedAt,
-				),
-				...messages,
-			);
+			const { replyText, assistantMessage } = result;
+			if ("messages" in result)
+				replay?.push(
+					btwPromptMessage(
+						request.question,
+						request.images,
+						{ inject: request.injectEnabled, working: true },
+						startedAt,
+					),
+					...result.messages,
+				);
 			this.#updateRequest(request, { answer: replyText, status: "complete", updatedAt: Date.now() });
 			// Only an answer asked with the inject instruction can be sent, even if the setting is turned on later;
 			// a span turn's block may already be on its way.
@@ -2355,6 +2383,7 @@ export class BtwController {
 				else request.panel.markError(message);
 			}
 		} finally {
+			request.terminal?.resolve(undefined);
 			this.ctx.terminalActivity.release(request);
 		}
 		this.#persist(request);
