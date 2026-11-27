@@ -13,6 +13,7 @@ import { batch, createRoot, effect } from "@oh-my-pi/pi-tui/reactive";
 import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { TranscriptDocument, type TranscriptEntry, transcriptIndex } from "@oh-my-pi/pi-tui/term/transcript-document";
+import { VirtualTranscriptIndex } from "@oh-my-pi/pi-tui/term/virtual-transcript-index";
 import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
 import { compactDiffText, renderDiff, renderDiffHunks, wrapDiffRow } from "@oh-my-pi/pi-tui/text/diff";
 import { renderMarkdown, renderMarkdownFrame, speculativeStreamingSource } from "@oh-my-pi/pi-tui/text/markdown/index";
@@ -513,6 +514,24 @@ describe("rendering performance regressions", () => {
 		compactFlags[0]!.set(true);
 		expect(linesCalls).toBe(0);
 		expect(sepCalls).toBe(0);
+	});
+
+	it("keeps the painted virtual transcript unchanged after measuring offscreen rows", () => {
+		const head = (<rows lines={[]} />) as UiNode;
+		const tail = (<rows lines={[]} />) as UiNode;
+		const index = new VirtualTranscriptIndex(node => ({ rows: node === head ? ["a", "b", "c"] : ["tail"] }), () => 1);
+		index.sync([head, tail]);
+		const painted = index.snapshot(new Map([[1, index.measure(1, true)]]));
+		expect(painted.rows).toBe(4);
+		expect(painted.at(1)).toBeUndefined();
+		expect(painted.at(3)?.node).toBe(tail);
+		expect(painted.line(3)).toBe("tail");
+
+		index.measure(0);
+		expect(index.at(4)?.node).toBe(tail);
+		expect(painted.rows).toBe(4);
+		expect(painted.at(3)?.node).toBe(tail);
+		expect(painted.line(3)).toBe("tail");
 	});
 
 	it("caches streaming multi-hunk diff word diffs in O(L) and matches uncached renderDiff byte-for-byte", () => {
