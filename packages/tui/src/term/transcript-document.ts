@@ -10,12 +10,12 @@ export interface TranscriptEntry {
 	readonly size: number;
 }
 
-/** One immutable layout of the transcript; {@link transcriptIndex} builds them incrementally. */
+/** One immutable transcript layout, covering the full document or just its painted entries. */
 export class TranscriptDocument {
 	readonly #entries: readonly TranscriptEntry[];
 	#byNode: Map<UiNode, TranscriptEntry> | undefined;
 
-	/** `entries` in transcript order (ascending `top`) spanning `rows` rows; `lines` paints a node's rows. */
+	/** `entries` in transcript order (ascending `top`); `rows` counts the full layout, including unpainted rows. */
 	constructor(
 		readonly lines: (node: UiNode) => readonly string[],
 		entries: readonly TranscriptEntry[],
@@ -42,7 +42,8 @@ export class TranscriptDocument {
 			if (entries[mid]!.top <= row) lo = mid;
 			else hi = mid;
 		}
-		return entries[lo];
+		const entry = entries[lo];
+		return entry && row >= entry.top && row < entry.top + entry.size ? entry : undefined;
 	}
 
 	line(row: number): string {

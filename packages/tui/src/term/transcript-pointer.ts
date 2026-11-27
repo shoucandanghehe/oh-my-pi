@@ -15,6 +15,7 @@ import {
 } from "./transcript-cells";
 import type { TranscriptDocument } from "./transcript-document";
 import { TranscriptWheel } from "./transcript-wheel";
+import type { VirtualTranscriptIndex } from "./virtual-transcript-index";
 
 type SelectionDocument = Pick<TranscriptDocument, "entry" | "at" | "line" | "rows">;
 
@@ -37,7 +38,7 @@ interface PointerWindow extends SelectionView {
 
 interface PointerHost {
 	available(): boolean;
-	document(): TranscriptDocument;
+	index(): VirtualTranscriptIndex;
 	scroll(delta: number): void;
 	scrollTo(offset: number): void;
 	now(): number;
@@ -122,10 +123,10 @@ function spanOrder(left: Span, leftIndex: number, right: Span, rightIndex: numbe
 }
 
 /** Document row of an endpoint. Never copy unrelated text after a block is removed or reflowed. */
-function resolve(doc: SelectionDocument, span: Span, view: SelectionView) {
+function resolve(doc: SelectionDocument, span: Span, block: SelectionView["block"]) {
 	const entry = doc.entry(span.node);
 	if (!entry || span.row < -entry.lead) return undefined;
-	const raw = span.row < 0 ? "" : view.block(span.node).rows[span.row];
+	const raw = span.row < 0 ? "" : block(span.node).rows[span.row];
 	if (raw === undefined) return;
 	const text = plainTranscriptText(raw);
 	if (text.startsWith(span.text)) return entry;
@@ -186,23 +187,28 @@ export class TranscriptPointer {
 
 	update(view: PointerWindow, rows: string[], theme: Theme): void {
 		const previous = this.#view;
+		const selection = this.#selectionView(view);
+		const transcript = this.#inDock ? undefined : this.host.index();
+		const doc = transcript ?? selection.doc;
+		const block = transcript
+			? (node: UiNode) => (selection.doc.entry(node) ? selection.block(node) : transcript.block(node))
+			: selection.block;
 		if (previous && previous.width !== view.width && this.#origin && this.#focus) {
-			const next = this.#selectionView(view);
 			const origin = this.#origin;
 			const focus = this.#focus;
-			const a = next.doc.entry(origin.node);
-			const b = next.doc.entry(focus.node);
+			const a = doc.entry(origin.node);
+			const b = doc.entry(focus.node);
 			const reverse = a && b && spanOrder(origin, a.index, focus, b.index) > 0;
 			const move = (span: Span, end: boolean): Span | undefined => {
-				if (!next.doc.entry(span.node)) return;
-				const block = next.block(span.node);
-				const point = reflowCell(span.block, block, { row: span.row, col: end ? span.end : span.start }, end);
+				if (!doc.entry(span.node)) return;
+				const next = block(span.node);
+				const point = reflowCell(span.block, next, { row: span.row, col: end ? span.end : span.start }, end);
 				if (point)
 					return {
 						node: span.node,
-						block,
+						block: next,
 						row: point.row,
-						text: plainTranscriptText(block.rows[point.row] ?? ""),
+						text: plainTranscriptText(next.rows[point.row] ?? ""),
 						start: point.col,
 						end: point.col,
 					};
@@ -216,8 +222,7 @@ export class TranscriptPointer {
 		if (!view.scrollbar) this.#grab = undefined;
 		if (!view.scrollbar || view.top >= view.doc.rows - view.rows) this.#tailHover = false;
 		if (this.#edge && previous?.top !== view.top) this.#extend(this.#edge);
-		const selection = this.#selectionView(view);
-		const bounds = this.#bounds(selection, selection.doc);
+		const bounds = this.#bounds(doc, block);
 		if (bounds) {
 			for (
 				let row = Math.max(bounds.first, selection.top);
@@ -277,12 +282,12 @@ export class TranscriptPointer {
 		return changed;
 	}
 
-	#bounds(view: SelectionView, doc: SelectionDocument): Bounds | undefined {
+	#bounds(doc: SelectionDocument, block: SelectionView["block"]): Bounds | undefined {
 		const origin = this.#origin;
 		const focus = this.#focus;
 		if (!origin || !focus) return;
-		const a = resolve(doc, origin, view);
-		const b = resolve(doc, focus, view);
+		const a = resolve(doc, origin, block);
+		const b = resolve(doc, focus, block);
 		if (!a || !b) {
 			this.reset();
 			return undefined;
@@ -299,16 +304,18 @@ export class TranscriptPointer {
 	copy(): boolean {
 		if (!this.#active || !this.host.copy || !this.host.available()) return false;
 		const view = this.#selectionView();
-		const doc = this.#inDock ? view.doc : this.host.document();
-		const bounds = this.#bounds(view, doc);
+		const transcript = this.#inDock ? undefined : this.host.index();
+		const doc = transcript ?? view.doc;
+		const bounds = this.#bounds(doc, transcript?.block ?? view.block);
 		if (!bounds) return false;
 		const chunks: string[] = [];
 		const first = doc.entry(bounds.left.node)!;
 		const last = doc.entry(bounds.right.node)!;
-		const nodes = view.nodes();
+		const nodes = transcript?.nodes ?? view.nodes();
 		for (let i = first.index; i <= last.index; i++) {
 			const node = nodes[i]!;
-			const block = view.block(node);
+			// Skipped blocks still have estimated separators until their real heights are known.
+			const block = transcript?.measure(i) ?? view.block(node);
 			const entry = doc.entry(node);
 			if (!entry || !block.rows.length) continue;
 			const from = i === first.index ? bounds.left.row : -entry.lead;
@@ -336,8 +343,10 @@ export class TranscriptPointer {
 	adjust(motion: SelectionMotion): boolean {
 		if (!this.#active || !this.host.available()) return false;
 		const view = this.#selectionView();
-		const doc = this.#inDock ? view.doc : this.host.document();
-		const bounds = this.#bounds(view, doc);
+		const transcript = this.#inDock ? undefined : this.host.index();
+		const doc = transcript ?? view.doc;
+		const block = transcript?.block ?? view.block;
+		const bounds = this.#bounds(doc, block);
 		if (!bounds) return false;
 		if (motion === "clear") {
 			this.reset();
@@ -387,7 +396,7 @@ export class TranscriptPointer {
 		const entry = doc.at(row)!;
 		this.#focus = {
 			node: entry.node,
-			block: view.block(entry.node),
+			block: block(entry.node),
 			row: row - entry.top - entry.lead,
 			text: line.text,
 			start: caret,
