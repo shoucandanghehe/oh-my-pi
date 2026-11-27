@@ -144,26 +144,31 @@ describe("IRC tool activity visibility", () => {
 		expectCoordination(render(), true);
 	});
 
-	it("shows a parent steer as an IRC card in the live transcript even when tool activity is hidden", () => {
-		const { ctx, helpers, toolActivity } = context();
-		const body = "Please check the build";
-		const steer: UserMessage = {
-			role: "user",
-			content: '[Wait interrupted by message]\n<irc from="parent" agent="Main">\nPlease check the build\n</irc>',
-			parentIrc: { from: "Main", body },
-			attribution: "agent",
-			steering: true,
-			timestamp: Date.now(),
-		};
-		toolActivity.set("hidden");
-		const [block] = helpers.addMessageToChat(steer);
-		if (!block) throw new Error("the steer drew no block");
-		const tree = JSON.stringify(describeTree(block.node, corpusEnvironment("dark"), 120));
-		expect(tree).toContain('"role":"omp.irc.incoming"');
-		expect(tree).toContain("Main");
-		expect(tree).toContain(body);
-		expect(renderTranscript(ctx).join("\n")).toContain(body);
-	});
+	it.each(["structured", "legacy"] as const)(
+		"shows a %s parent steer as an IRC card even when tool activity is hidden",
+		format => {
+			const { ctx, helpers, toolActivity } = context();
+			const body = "Please check the build";
+			const steer: UserMessage = {
+				role: "user",
+				content: '[Wait interrupted by message]\n<irc from="parent" agent="Main">\nPlease check the build\n</irc>',
+				...(format === "structured" ? { parentIrc: { from: "Main", body } } : {}),
+				attribution: "agent",
+				steering: true,
+				timestamp: Date.now(),
+			};
+			toolActivity.set("hidden");
+			const [block] = helpers.addMessageToChat(steer);
+			if (!block) throw new Error("the steer drew no block");
+			const tree = JSON.stringify(describeTree(block.node, corpusEnvironment("dark"), 120));
+			expect(tree).toContain('"role":"omp.irc.incoming"');
+			expect(tree).toContain("Main");
+			expect(tree).toContain(body);
+			const rendered = renderTranscript(ctx).join("\n");
+			expect(rendered).toContain(body);
+			expect(rendered).not.toContain("[Wait interrupted by message]");
+		},
+	);
 
 	it("keeps work on both sides of each IRC shape in one Tern work run, the IRC cards folded inside it", async () => {
 		const { ctx } = context();

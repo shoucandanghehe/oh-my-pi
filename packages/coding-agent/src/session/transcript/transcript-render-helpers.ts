@@ -7,6 +7,7 @@ import { LIVE_MODEL } from "../../live/protocol";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import { resolveAbortLabel, shouldRenderAbortReason } from "./messages";
+import { userMessageDisplayText } from "./transcript-entry";
 
 type AssistantAgentMessage = Extract<AgentMessage, { role: "assistant" }>;
 
