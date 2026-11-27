@@ -41,6 +41,7 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspMark, TspSpan } from "@oh-my-pi/pi-wire";
 import type { TranscriptReplica } from "../../../modes/interactive/transcript-replica";
@@ -53,8 +54,7 @@ import {
 	userTurnLabel,
 } from "../../../session/transcript/transcript-entry";
 import "../../styles/pickers/rewind";
-import type { RewindLookTerm } from "../../styles/pickers/rewind";
-import type { LaneItem } from "../../styles/pickers/transcript-view";
+import type { RewindLookTerm, RewindLookTurn } from "../../styles/pickers/rewind";
 import { editLine, type LineState } from "../settings/line-edit";
 import type { Keybinding } from "../../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
@@ -97,8 +97,6 @@ export interface RewindTarget {
 	/** The entry that opened the turn: sibling branches diverge there. */
 	readonly turnId: string;
 	readonly isUserTurn: boolean;
-	/** The turn's text, as the filter searches it. */
-	readonly text: string;
 	/** What the turn draws: its prompt, or its reply and the reply's tool results. */
 	readonly messages: readonly AgentMessage[];
 }
@@ -140,7 +138,6 @@ function rewindTargets(entries: readonly TranscriptEntryLike[]): RewindTarget[] 
 				entryId: entry.id,
 				turnId: entry.id,
 				isUserTurn: message.role === "user",
-				text: textOf(message.content),
 				messages: [message],
 			});
 		} else if (entry.type === "message" && entry.message.role === "toolResult" && targets.length > 0) {
@@ -150,7 +147,6 @@ function rewindTargets(entries: readonly TranscriptEntryLike[]): RewindTarget[] 
 			targets.push({
 				...last,
 				entryId: entry.id,
-				text: `${last.text}\n${textOf(message.content)}`,
 				messages: [...last.messages, message],
 			});
 		}
@@ -202,8 +198,11 @@ interface TurnLane {
 }
 
 /** The terminal look's lane: a turn whose blocks draw nothing (the empty reply an interrupt leaves) is stepped over. */
-function termLane(targets: readonly RewindTarget[], views: TurnViews): TurnLane {
-	const texts = targets.map(target => target.text.toLowerCase());
+function termLane(
+	targets: readonly RewindTarget[],
+	views: TurnViews,
+	searchText: (target: RewindTarget) => string,
+): TurnLane {
 	return {
 		turns: targets,
 		targets,
@@ -211,7 +210,10 @@ function termLane(targets: readonly RewindTarget[], views: TurnViews): TurnLane 
 			const target = targets[index];
 			return target !== undefined && views.blocks(target.entryId, target.messages).some(showsAnything);
 		},
-		text: index => texts[index] ?? "",
+		text: index => {
+			const target = targets[index];
+			return target ? searchText(target) : "";
+		},
 		holds: (index, entryId) => targets[index]?.entryId === entryId || targets[index]?.turnId === entryId,
 	};
 }
@@ -304,16 +306,24 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	const keep = <T,>(build: () => T): T => runWithOwner(owner, () => untrack(build));
 	const replay = props.replica;
 	const replicas = new Set<TranscriptReplica>();
+	const termPaint = signal<PaintContext | undefined>(undefined);
 	/** ^O: tool output and thinking expanded, in every replica (those replayed later too). */
-	let expanded = false;
+	const expanded = signal(false);
 	onCleanup(() => {
 		for (const replica of replicas) replica.dispose();
 	});
 	const views = new TurnViews();
 	const laneOf = (entries: readonly TranscriptEntryLike[], clipped: boolean): TurnLane => {
-		if (!replay) return termLane(rewindTargets(entries), views);
+		if (!replay)
+			return termLane(rewindTargets(entries), views, target => {
+				const cx = termPaint();
+				if (!cx) return "";
+				const width = Math.max(1, cx.width - 5);
+				const rows = views.blocks(target.entryId, target.messages).flatMap(block => cx.paint(block, width).rows);
+				return Bun.stripANSI(rows.join("\n")).toLowerCase();
+			});
 		const replica = keep(() => replay(entries, clipped));
-		replica.expanded.set(expanded);
+		replica.expanded.set(expanded.peek());
 		replicas.add(replica);
 		return pageLane(replica);
 	};
@@ -377,9 +387,13 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 					// A sibling branch below a fork leaves the turns above it out.
 					const lane = laneOf(path.entries, path.entries[0]!.parentId !== null);
 					const firstUser = path.entries.find(isUserTurnEntry);
+					const firstMessage = lane.targets?.[0]?.messages[0];
 					const label = replay
 						? (firstUser && userTurnLabel(firstUser)) || path.rootId
-						: (lane.targets?.[0]?.text.split("\n")[0] ?? "");
+						: textOf(firstMessage && "content" in firstMessage ? firstMessage.content : undefined).split(
+								"\n",
+								1,
+							)[0]!;
 					return { rootId: path.rootId, label, lane };
 				});
 			forks.set(turn.turnId, found);
@@ -392,7 +406,12 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		const patterns = filterPatterns(filter()?.text ?? "");
 		const shown: number[] = [];
 		for (let index = 0; index < lane.turns.length; index++) {
-			if (lane.shows(index) && patterns.every(pattern => pattern.test(lane.text(index)))) shown.push(index);
+			if (!lane.shows(index)) continue;
+			if (patterns.length === 0) shown.push(index);
+			else {
+				const text = lane.text(index);
+				if (patterns.every(pattern => pattern.test(text))) shown.push(index);
+			}
 		}
 		return shown;
 	});
@@ -469,6 +488,11 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			variant.set(0);
 			siblingSelected.set(0);
 		});
+	const outlineFilterMatch = (): void => {
+		const shown = matches();
+		const at = selected();
+		if (!shown.includes(at)) selected.set(shown.findLast(index => index < at) ?? shown.at(-1) ?? at);
+	};
 	/** A typed query: an outline the query no longer matches rests on the newest match above it. */
 	const setFilter = (line: LineState): void => {
 		// A query searches the whole branch, not just the replayed tail.
@@ -476,16 +500,16 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		batch(() => {
 			const changed = line.text !== filter()?.text;
 			filter.set(line);
-			if (!changed) return;
-			const shown = matches();
-			if (!shown.includes(selected()))
-				selected.set(shown.findLast(index => index < selected()) ?? shown.at(-1) ?? selected());
+			if (changed) outlineFilterMatch();
 		});
 	};
 	const toggleExpanded = (): void => {
-		views.toggleExpanded();
-		expanded = !expanded;
-		for (const replica of replicas) replica.expanded.set(expanded);
+		batch(() => {
+			views.toggleExpanded();
+			expanded.set(!expanded.peek());
+			for (const replica of replicas) replica.expanded.set(expanded.peek());
+			if (filter()?.text.trim()) outlineFilterMatch();
+		});
 	};
 	/** A click on a turn of the page: the outline moves there, as stepping would. */
 	const pick = (place: BlockPlace): void => {
@@ -593,16 +617,24 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	const term = (): RewindLookTerm => {
 		const line = filter();
 		const targets = main().targets ?? [];
-		const turnAt = (index: number): LaneItem => ({
-			blocks: views.blocks(targets[index]!.entryId, targets[index]!.messages),
-			outlined: variant() === 0 && index === selected(),
+		const lookTurn = (target: RewindTarget, outlined: boolean): RewindLookTurn => ({
+			id: target.entryId,
+			get blocks() {
+				return views.blocks(target.entryId, target.messages);
+			},
+			outlined,
 		});
+		const turnAt = (index: number): RewindLookTurn =>
+			lookTurn(targets[index]!, variant() === 0 && index === selected());
 		const base = {
 			// The terminal counts the turns of the current path, also while a branch column is outlined.
 			counter: line ? counter() : { t: `${selected() + 1}/${targets.length}`, s: "dim" },
 			filter: line,
 			sideLabel: !line && columns().length > 0 ? "branches" : "user turns",
 			truncated: truncated(),
+			selection: `${outlined()?.entryId ?? ""}:${truncated()}:${expanded()}:${line?.text ?? ""}`,
+			expanded: expanded(),
+			setPaintContext: termPaint.set,
 			rows: props.terminalRows?.(),
 		};
 		if (line) {
@@ -627,10 +659,9 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 				...siblings.map((column, index) => ({
 					label: column.label,
 					active: variant() === index + 1,
-					turns: (column.lane.targets ?? []).map((target, row) => ({
-						blocks: views.blocks(target.entryId, target.messages),
-						outlined: variant() === index + 1 && row === siblingSelected(),
-					})),
+					turns: (column.lane.targets ?? []).map((target, row) =>
+						lookTurn(target, variant() === index + 1 && row === siblingSelected()),
+					),
 				})),
 			],
 		};
@@ -876,12 +907,9 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 						placeholder="words…"
 						sendable={false}
 						onEdit={edit => {
-							// The terminal's own edit of the field: the query changes, the outline stays.
 							const line = filter.peek();
 							const next = line && applyEdit(line, edit);
-							if (!next) return;
-							if (next.text.trim()) loadFull();
-							filter.set(next);
+							if (next) setFilter(next);
 						}}
 					/>
 				) : null

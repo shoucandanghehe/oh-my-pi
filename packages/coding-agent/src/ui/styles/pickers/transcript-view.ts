@@ -38,6 +38,13 @@ export interface Lane {
 	readonly outline?: readonly [number, number];
 }
 
+/** A lane whose off-screen rows have estimated extents and are not painted. */
+export interface LaneViewport {
+	readonly length: number;
+	readonly outline: Lane["outline"];
+	slice(start: number, end: number): string[];
+}
+
 /** Rows a wheel notch scrolls. */
 const WHEEL_ROWS = 3;
 /** Rows of context kept on each side of the outline when there is room. */
@@ -82,52 +89,71 @@ export function wheelTranscriptView(node: UiNode, notches: -1 | 1): void {
 	wheel.set(wheel.peek() + notches * WHEEL_ROWS);
 }
 
-/**
- * `body` in `height` rows of `width` cells: all of it (blank rows below)
- * when it fits, else the last window moved by the wheel and clamped to
- * keep as much of the outline visible as possible, with a scrollbar.
- */
-function bodyWindow(node: UiNode, cx: PaintContext, body: Lane, width: number, height: number): string[] {
+/** Paint a window, following a changed selection and clamping the wheel within a tall selected turn. */
+function bodyWindow(
+	node: UiNode,
+	cx: PaintContext,
+	body: LaneViewport,
+	width: number,
+	height: number,
+	selection?: string,
+): string[] {
 	const theme = cx.theme;
-	const rows = body.rows;
 	const wheel = nodeState<number>(node, "transcript.wheel", () => 0)();
-	if (rows.length <= height) {
-		const out = rows.map(row => truncate(row, width, ""));
-		while (out.length < height) out.push("");
-		return out;
-	}
 	// Where the view was last drawn from, at whatever width (the painter's own output, so untracked).
-	const drawn = nodeState<{ start: number; wheel: number }>(node, "transcript.scroll", () => ({
+	const drawn = nodeState<{ start: number; wheel: number; selection?: string }>(node, "transcript.scroll", () => ({
 		start: 0,
 		wheel,
 	}));
 	const last = drawn.peek();
 	let start = last.start + wheel - last.wheel;
-	if (body.outline) {
-		const [top, bottom] = body.outline;
-		const tail = bottom - height;
-		if (top < tail) {
-			// A tall outline contains the window. The wheel stops at its edges; a
-			// window left outside it by a selection change lands on the far edge,
-			// so moving down opens a turn on its end and moving up on its top.
-			const wheeled = wheel !== last.wheel;
-			if (start < top) start = wheeled ? top : tail;
-			else if (start > tail) start = wheeled ? tail : top;
-		} else {
-			// A short outline fits inside the window with context around it.
-			const context = Math.min(OUTLINE_CONTEXT, Math.floor((top - tail) / 2));
-			start = Math.max(tail + context, Math.min(start, top - context));
+	const wheeled = wheel !== last.wheel;
+	const follow = selection === undefined || selection !== last.selection;
+	let visible: string[] = [];
+	let edge: "top" | "bottom" | undefined;
+	for (let pass = 0; pass < 3; pass++) {
+		const length = body.length;
+		const outline = body.outline;
+		if (outline) {
+			const [top, bottom] = outline;
+			const tail = bottom - height;
+			if (top < tail) {
+				if (follow || (last.start >= top && last.start <= tail)) {
+					if (wheeled) {
+						start = Math.max(top, Math.min(start, tail));
+					} else {
+						// Reaching a tall turn from above (including open) shows its end; from below, its top.
+						// Keep the same edge if measuring the turns moves it.
+						edge ??= start < top ? "bottom" : start > tail ? "top" : undefined;
+						if (edge === "top") start = top;
+						else if (edge === "bottom") start = tail;
+					}
+				}
+			} else if (follow) {
+				const context = Math.min(OUTLINE_CONTEXT, Math.floor((top - tail) / 2));
+				start = Math.max(tail + context, Math.min(start, top - context));
+			}
 		}
+		start = Math.max(0, Math.min(start, length - height));
+		visible = body.slice(start, start + height);
+		const measuredOutline = body.outline;
+		if (length === body.length && outline?.[0] === measuredOutline?.[0] && outline?.[1] === measuredOutline?.[1])
+			break;
+		if (!follow && start + height <= body.length) break;
 	}
-	const max = rows.length - height;
-	start = Math.max(0, Math.min(start, max));
-	drawn.set({ start, wheel });
-	const thumb = Math.max(1, Math.min(height, Math.floor((height * height) / rows.length)));
+	drawn.set({ start, wheel, selection });
+	if (body.length <= height) {
+		const out = visible.map(row => truncate(row, width, ""));
+		while (out.length < height) out.push("");
+		return out;
+	}
+	const max = body.length - height;
+	const thumb = Math.max(1, Math.min(height, Math.floor((height * height) / body.length)));
 	const thumbTop = Math.round((start / max) * (height - thumb));
 	const inner = Math.max(0, width - 1);
 	const out: string[] = [];
 	for (let row = 0; row < height; row++) {
-		const line = rows[start + row]!;
+		const line = visible[row] ?? "";
 		const bar = row >= thumbTop && row < thumbTop + thumb ? theme.style("accent", "█") : theme.style("dim", "│");
 		// A row cut short (a wide fork) runs its fill on under the scrollbar.
 		const fill =
@@ -145,15 +171,29 @@ function bodyWindow(node: UiNode, cx: PaintContext, body: Lane, width: number, h
 export function transcriptScreen(
 	node: UiNode,
 	cx: PaintContext,
-	screen: { readonly head: string; readonly body: Lane; readonly footer: string; readonly rows?: number },
+	screen: {
+		readonly head: string;
+		readonly body: Lane | LaneViewport;
+		readonly footer: string;
+		readonly rows?: number;
+		readonly selection?: string;
+	},
 ): Block {
 	const theme = cx.theme;
 	const width = cx.width;
 	const rule = theme.style("border", "─".repeat(width));
 	const height = cx.height ?? screen.rows;
 	const rows = [rule, truncate(screen.head, width, theme.symbols.ellipsis), rule];
-	if (height === undefined) rows.push(...screen.body.rows.map(row => truncate(row, width, "")));
-	else rows.push(...bodyWindow(node, cx, screen.body, width, Math.max(1, height - 5)));
+	const body =
+		"rows" in screen.body
+			? {
+					length: screen.body.rows.length,
+					outline: screen.body.outline,
+					slice: screen.body.rows.slice.bind(screen.body.rows),
+				}
+			: screen.body;
+	if (height === undefined) rows.push(...body.slice(0, Infinity).map(row => truncate(row, width, "")));
+	else rows.push(...bodyWindow(node, cx, body, width, Math.max(1, height - 5), screen.selection));
 	rows.push(truncate(screen.footer, width, theme.symbols.ellipsis), rule);
 	return { rows };
 }

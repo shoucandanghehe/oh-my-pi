@@ -243,6 +243,55 @@ describe("RewindSelector", () => {
 		expect(selected).toEqual(["u2"]);
 	});
 
+	it("searches folded tool output as drawn and reselects it when expanded", () => {
+		const entries = makeEntries();
+		const result = bashResult("call-1") as Extract<AgentMessage, { role: "toolResult" }>;
+		entries[2] = entry("tr1", "a1", {
+			...result,
+			content: [{ type: "text", text: `concealed token\n${"recent output\n".repeat(30)}final line` }],
+		});
+		const { press, screen, selected } = mount({ entries });
+		press("f", "concealed", ENTER);
+		expect(screen()).toContain("no matches");
+		expect(selected).toEqual([]);
+		press("\x0f", ENTER);
+		expect(screen()).toContain("1/1");
+		expect(selected).toEqual(["tr1"]);
+	});
+
+	it("follows the selected branch across a fork wider than the terminal", () => {
+		const labels = ["branchone", "branchtwo", "branchthree", "branchfour"];
+		const { press, screen, selected } = mount({
+			siblingPaths: id =>
+				id === "u2"
+					? labels.map((label, index) => ({
+							rootId: `b${index}`,
+							entries: [entry(`b${index}`, "tr1", userMessage(label))],
+						}))
+					: [],
+		});
+		expect(screen()).not.toContain("branchfour");
+		press(RIGHT, RIGHT, RIGHT, RIGHT, ENTER);
+		expect(screen()).toContain("branchfour");
+		expect(screen()).not.toContain("branchone");
+		expect(selected).toEqual(["b3"]);
+	});
+
+	it("scrolls a tall selected turn by the wheel and stops at its edges", () => {
+		const lines = (prefix: string) => Array.from({ length: 70 }, (_, i) => `${prefix} line ${i}`).join("\n");
+		const { press, screen, selected } = mount({
+			entries: [entry("u1", null, userMessage(lines("older"))), entry("u2", "u1", userMessage(lines("latest")))],
+		});
+		expect(screen()).toContain("latest line 69");
+		press("\x1b[<64;12;12M");
+		expect(screen()).not.toContain("latest line 69");
+		for (let i = 0; i < 30; i++) press("\x1b[<64;12;12M");
+		expect(screen()).toContain("latest line 0");
+		expect(screen()).not.toContain("older line");
+		press(ENTER);
+		expect(selected).toEqual(["u2"]);
+	});
+
 	it("matches words in scripts without spaces as substrings", () => {
 		const { screen, press, selected } = mount({
 			entries: [
