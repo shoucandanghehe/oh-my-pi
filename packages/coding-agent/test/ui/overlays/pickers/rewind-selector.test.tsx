@@ -68,7 +68,9 @@ test("the filter rests on the match nearest where typing began, not where a half
 		const view = () => (
 			<RewindSelector entries={entries} terminalRows={() => 30} onSelect={id => ids.push(id)} onCancel={noop} />
 		);
-		withPainted(view, (_paint, node) => {
+		withPainted(view, (paint, node) => {
+			// Terminal searches use the transcript as painted at the current width.
+			paint(100);
 			for (const raw of keys) bubbleKey([node], keyFromRaw(raw));
 		});
 		return ids;

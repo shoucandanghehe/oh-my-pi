@@ -183,6 +183,36 @@ describe("native rewind page and session reset", () => {
 		expect(textOf(ui, page!.dock.at(-1)!)).toContain("1/4");
 	});
 
+	it("opens an old sibling at its requested reply and picks the turn clicked in that column", async () => {
+		const manager = fixture.session.sessionManager;
+		const fork = manager.getLeafId()!;
+		const prompt = manager.appendMessage(user("other question"));
+		const answer = manager.appendMessage(assistant("requested answer"));
+		manager.appendMessage(user("follow-up question"));
+		manager.branch(prompt);
+		manager.appendMessage(assistant("different continuation"));
+		manager.branch(fork);
+		for (let i = 0; i < 620; i++) manager.appendMessage(user(`active prompt ${i}`));
+		const leaf = manager.getLeafId();
+		await using ui = await nativeShell(fixture.mode.shell);
+		await fixture.mode.showUserMessageSelector(answer);
+
+		const strip = ui.surface("screen")!.main.at(-1)!;
+		expect(strip.p.role).toBe("omp.rewind.strip");
+		const sibling = ui.children(strip).find(node => node.p.tone === "accent")!;
+		const picked = () => {
+			const turns = ui.children(ui.get(sibling.id));
+			return turns.flatMap(turn => [turn, ...ui.children(turn)]).find(node => node.p.mark === "pick")!;
+		};
+		expect(textOf(ui, picked())).toContain("requested answer");
+		expect(manager.getLeafId()).toBe(leaf);
+		const followup = ui.children(sibling).find(node => textOf(ui, node).includes("follow-up question"))!;
+		ui.send({ ev: "action", sf: ui.sf, id: followup.id, act: "rewind-pick" });
+		expect(textOf(ui, picked())).toContain("follow-up question");
+		ui.type(UP);
+		expect(textOf(ui, picked())).toContain("requested answer");
+	});
+
 	it("filters the page to the matching turns and Escape leaves the filter, then the page", async () => {
 		await using ui = await rewind();
 		ui.type("f");
@@ -201,6 +231,11 @@ describe("native rewind page and session reset", () => {
 		expect(page.main.map(sig)).toEqual(["text:omp.rewind.empty"]);
 		expect(textOf(ui, page.main[0]!)).toBe('No turns match "second zzz"');
 		expect(textOf(ui, page!.dock.at(-1)!)).toContain("no matches");
+
+		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 0, to: 10, text: "first prompt", cursor: 12, len: 10 });
+		page = ui.surface("screen")!;
+		expect(page.main.map(sig)).toEqual(["card:omp.user [pick]"]);
+		expect(textOf(ui, page.main[0]!)).toContain("first prompt");
 
 		ui.type(ESCAPE);
 		page = ui.surface("screen")!;
