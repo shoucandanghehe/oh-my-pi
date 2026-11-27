@@ -258,6 +258,7 @@ function createHandlerUIContext(
 	timeoutBudget?: HandlerTimeoutBudget,
 ): ExtensionUIContext {
 	const askDialog = ui.askDialog;
+	const localAskDialog = ui.localAskDialog;
 	const formDialog = ui.formDialog;
 	const declinableFormDialog = ui.declinableFormDialog;
 	const approve = ui.approve;
@@ -279,6 +280,10 @@ function createHandlerUIContext(
 		askDialog: askDialog
 			? (questions, dialogOptions) =>
 					runDialog(() => askDialog.call(ui, questions, attachHandlerSignal(dialogOptions, handlerSignal)))
+			: undefined,
+		localAskDialog: localAskDialog
+			? (questions, dialogOptions) =>
+					runDialog(() => localAskDialog.call(ui, questions, attachHandlerSignal(dialogOptions, handlerSignal)))
 			: undefined,
 		formDialog: formDialog
 			? (html, dialogOptions) =>
@@ -323,6 +328,7 @@ function createHandlerUIContext(
 		| "confirm"
 		| "input"
 		| "askDialog"
+		| "localAskDialog"
 		| "formDialog"
 		| "declinableFormDialog"
 		| "approve"

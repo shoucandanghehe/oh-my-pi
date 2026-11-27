@@ -205,6 +205,23 @@ describe("ExtensionUiController form dialog", () => {
 });
 
 describe("ExtensionUiController ask dialog", () => {
+	it("takes a fixed-choice answer on the host without sending the question to a guest", async () => {
+		const h = makeHarness();
+		const requestGuestUi = vi.fn();
+		Object.assign(h.ctx, { collabHost: { requestGuestUi } });
+		const ui = await h.init();
+		expect(ui.askDialogCapabilities?.allowCustomInput).toBe(true);
+		const pending = ui.localAskDialog!([{ ...confirmQuestion[0]!, allowCustomInput: false }]);
+		const screen = h.screen();
+		expect(screen).toContain("Continue?");
+		expect(screen).not.toContain("Other");
+		// Moving past the last choice must not reach a free-text editor.
+		h.press("down", "down", "enter");
+		expect(h.askSlot()).toBe(false);
+		expect(await pending).toMatchObject({ kind: "submit", results: [{ selectedOptions: ["No"] }] });
+		expect(requestGuestUi).not.toHaveBeenCalled();
+	});
+
 	it("shows an ask above a populated prompt, which keeps the keys until they move to the ask", async () => {
 		const h = makeHarness();
 		h.composer.setText("finish this word");
