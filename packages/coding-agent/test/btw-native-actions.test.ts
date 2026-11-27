@@ -54,7 +54,12 @@ async function mount(threads: readonly BtwThread[]) {
 			selected.set(threads.find(thread => thread.key === key));
 			pane.syncDraft();
 		},
-		setDraft() {},
+		setDraft(key, draft) {
+			const thread = threads.find(thread => thread.key === key)!;
+			thread.draft = draft.text;
+			thread.draftImages = draft.images;
+			thread.draftImageLinks = draft.imageLinks;
+		},
 		persistDraft() {},
 		submit: () => true,
 		newThread() {},
@@ -169,4 +174,21 @@ test("the native BTW thread picker searches titles and restores the selected dra
 	} finally {
 		ui.close();
 	}
+});
+
+test("closing the BTW pane keeps saved attachments without a visible chip", async () => {
+	const first = topic("image only");
+	const image = { type: "image", mimeType: "image/png", data: "eA==" } as const;
+	first.draftImages = [image];
+	const second = topic("link only");
+	second.draftImageLinks = ["saved-screenshot.png"];
+	const ui = await mount([first, second]);
+	try {
+		ui.key("tab");
+		expect(JSON.stringify(ui.doc.shape("dock"))).toContain("BTW · link only");
+	} finally {
+		ui.close();
+	}
+	expect(first.draftImages).toEqual([image]);
+	expect(second.draftImageLinks).toEqual(["saved-screenshot.png"]);
 });
