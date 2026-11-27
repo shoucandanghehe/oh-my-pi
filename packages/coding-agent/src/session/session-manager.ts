@@ -8,12 +8,12 @@ import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	ImageContent,
-	MediaContent,
 	Message,
 	MessageAttribution,
 	ServiceTierByFamily,
 	TextContent,
 	Usage,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import {
 	$env,
@@ -708,6 +708,7 @@ export class SessionEntryIndex {
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
+	#assistantUsage = emptyUsageStatistics();
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
@@ -747,6 +748,7 @@ export class SessionEntryIndex {
 		this.#labels.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
+		this.#assistantUsage = emptyUsageStatistics();
 		this.#generation++;
 		this.#branchCache = undefined;
 		this.#compactionMemo = undefined;
@@ -806,16 +808,18 @@ export class SessionEntryIndex {
 		if (usage && entry.type === "message" && entry.message.role === "toolResult") {
 			this.#usage.subagentCost += usage.cost.total;
 		}
+		const assistant = entry.type === "message" && entry.message.role === "assistant" ? entry.message : undefined;
+		if (assistant) addUsage(this.#assistantUsage, usage);
 		// Credits count only where calls are recorded; a reset fork's copies had theirs cleared.
-		const call: AiuCall | undefined =
-			entry.type === "model_usage"
-				? entry
-				: entry.type === "message" && entry.message.role === "assistant"
-					? entry.message
-					: undefined;
+		const call: AiuCall | undefined = entry.type === "model_usage" ? entry : assistant;
 		const aiu = call ? callAiu(call) : undefined;
-		if (aiu === "unknown") this.#usage.aiuUnknownCalls++;
-		else if (aiu !== undefined) this.#usage.aiuNano += aiu;
+		if (aiu === "unknown") {
+			this.#usage.aiuUnknownCalls++;
+			if (assistant) this.#assistantUsage.aiuUnknownCalls++;
+		} else if (aiu !== undefined) {
+			this.#usage.aiuNano += aiu;
+			if (assistant) this.#assistantUsage.aiuNano += aiu;
+		}
 	}
 
 	has(id: string): boolean {
@@ -981,6 +985,10 @@ export class SessionEntryIndex {
 
 	usageSnapshot(): UsageStatistics {
 		return { ...this.#usage };
+	}
+
+	assistantUsageSnapshot(): UsageStatistics {
+		return { ...this.#assistantUsage };
 	}
 
 	pathTo(id: string | null | undefined = this.#leaf): SessionEntry[] {
@@ -4539,6 +4547,11 @@ export class SessionManager {
 		return this.#index.assistantCacheUsage();
 	}
 
+	/** Cumulative usage from primary assistant messages only. */
+	getAssistantUsageStatistics(): UsageStatistics {
+		return this.#index.assistantUsageSnapshot();
+	}
+
 	/** Spend this session held when it was forked; its counters start from zero above it. */
 	getForkBaseline(): SessionSpend | undefined {
 		return this.#header.forkBaseline;
@@ -5261,6 +5274,7 @@ export class SessionManager {
 					.some(
 						entry =>
 							entry.type === "context_revision" ||
+							(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) ||
 							entry.type === "compaction" ||
 							entry.type === "branch_summary" ||
 							entry.type === "reset_boundary",
@@ -5345,7 +5359,7 @@ export class SessionManager {
 	/**
 	 * Append a custom message entry (for extensions) that participates in LLM context unless `excludeFromContext`.
 	 * @param customType Hook identifier for filtering on reload
-	 * @param content Message content (string or TextContent/ImageContent array)
+	 * @param content Message content (string or user content blocks)
 	 * @param display Whether to show in TUI (true = styled display, false = hidden)
 	 * @param details Optional extension-specific metadata (not sent to LLM)
 	 * @param attribution Who initiated this message for billing/attribution semantics
@@ -5354,7 +5368,7 @@ export class SessionManager {
 	 */
 	appendCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
-		content: string | (TextContent | MediaContent)[] | undefined,
+		content: string | UserContentBlock[] | undefined,
 		display: boolean | undefined,
 		details?: T,
 		attribution: MessageAttribution | undefined = "agent",
@@ -5553,6 +5567,7 @@ export class SessionManager {
 	getBranchView(): readonly SessionEntry[] {
 		return this.#index.branchView();
 	}
+
 	/** Snapshot of the branch as the model reads it; history inspectors use {@link getBranch} instead. */
 	getModelBranch(): SessionEntry[] {
 		return this.getModelBranchView().slice();

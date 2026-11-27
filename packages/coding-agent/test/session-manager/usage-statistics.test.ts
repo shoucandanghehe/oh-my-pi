@@ -136,6 +136,61 @@ describe("SessionManager usage statistics", () => {
 		expect(stats.subagentCost).toBeCloseTo(0.12);
 	});
 
+	it("keeps primary assistant tokens, cost, and AIU separate from task results and side calls after reopening", async () => {
+		using tempDir = TempDir.createSync("@omp-assistant-usage-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendMessage(userMsg("start"));
+		appendAssistant(session, usage({ input: 1, output: 1, totalTokens: 2, total: 0.38, aiu: { nano: 100 } }));
+		appendAssistant(session, usage({ aiuMissing: true }));
+		session.appendMessage({
+			role: "toolResult",
+			toolCallId: "task_1",
+			toolName: "task",
+			content: [{ type: "text", text: "task output" }],
+			details: { usage: usage({ input: 1, output: 1, totalTokens: 2, total: 0.12 }) },
+			isError: false,
+			timestamp: 3,
+		});
+		const parentId = session.getLeafId();
+		const sessionId = session.getSessionId();
+		session.appendModelUsage(
+			{ ...modelUsage, usage: { ...modelUsage.usage, aiu: { nano: 300 } } },
+			{ sessionId, parentId },
+		);
+		session.appendModelUsage({ ...modelUsage, usage: usage({ aiuMissing: true }) }, { sessionId, parentId });
+		await session.ensureOnDisk();
+		const sessionFile = session.getSessionFile()!;
+		await session.close();
+
+		const reopened = await SessionManager.open(sessionFile, undefined, undefined, { suppressBreadcrumb: true });
+		try {
+			const total = reopened.getUsageStatistics();
+			expect(total).toMatchObject({
+				input: 13,
+				output: 4,
+				totalTokens: 20,
+				subagentCost: 0.12,
+				aiuNano: 400,
+				aiuUnknownCalls: 2,
+			});
+			expect(total.cost).toBeCloseTo(0.50153);
+			const assistant = reopened.getAssistantUsageStatistics();
+			expect(assistant).toMatchObject({
+				input: 1,
+				output: 1,
+				totalTokens: 2,
+				cost: 0.38,
+				subagentCost: 0,
+				aiuNano: 100,
+				aiuUnknownCalls: 1,
+			});
+			assistant.output = 999;
+			expect(reopened.getAssistantUsageStatistics().output).toBe(1);
+		} finally {
+			await reopened.close();
+		}
+	});
+
 	it("sums full billed cost (cache reads included) and keeps orchestration out of ordinary input", () => {
 		// Cache-read cost is real billed spend: the aggregate sums each turn's `cost.total`, not input+output+cacheWrite.
 		const session = SessionManager.inMemory();
