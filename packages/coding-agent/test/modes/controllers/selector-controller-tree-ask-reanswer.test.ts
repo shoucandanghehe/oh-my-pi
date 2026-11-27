@@ -46,7 +46,15 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 	});
 	const order: string[] = [];
 	const ctx = {
-		composer: { text: () => "", richText: () => [], pendingImages: [], pendingImageLinks: [], setText: vi.fn() },
+		composer: {
+			text: () => "",
+			richText: () => [],
+			pendingImages: [],
+			pendingImageLinks: [],
+			pendingAudios: [],
+			pendingAudioLinks: [],
+			setText: vi.fn(),
+		},
 		showEditorAreaDialog: vi.fn((factory: () => unknown) => {
 			createRoot(factory);
 			return { node: {}, closed: false, close: vi.fn() };
@@ -67,7 +75,7 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 			resumeAfterAskReanswer: vi.fn(() => order.push("resume")),
 		},
 		statusLine: { refresh: () => {} },
-		shell: { size: () => ({ columns: 80, rows: 24 }) },
+		shell: { size: () => ({ columns: 80, rows: 24 }), nextFrame: async () => {} },
 		truncateTranscriptFromMessage: () => {
 			order.push("truncate");
 			return true;

@@ -208,13 +208,13 @@ describe("RewindSelector", () => {
 		expect(rewind.selected).toEqual([...selected]);
 	});
 
+	const interrupted = {
+		...assistantWithBashCall("unused"),
+		content: [],
+		stopReason: "aborted",
+		errorMessage: "Interrupted by user",
+	} as unknown as AgentMessage;
 	it("opens on the cancelled prompt, not the empty reply its interrupt left", () => {
-		const interrupted = {
-			...assistantWithBashCall("unused"),
-			content: [],
-			stopReason: "aborted",
-			errorMessage: "Interrupted by user",
-		} as unknown as AgentMessage;
 		const rewind = mount({ entries: [...makeEntries(), entry("a2", "u2", interrupted)] });
 		// Up from the prompt reaches the reply above it; Down never lands on the empty turn.
 		rewind.press(ENTER, UP, DOWN, DOWN, ENTER);
@@ -239,6 +239,107 @@ describe("RewindSelector", () => {
 		// Both words must appear: "second" rules out u1 even though it has "prompt".
 		press(..."pt second");
 		expect(screen()).toContain("1/1");
+		press(ENTER);
+		expect(selected).toEqual(["u2"]);
+	});
+
+	it("searches folded tool output as drawn and reselects it when expanded", () => {
+		const entries = makeEntries();
+		const result = bashResult("call-1") as Extract<AgentMessage, { role: "toolResult" }>;
+		entries[2] = entry("tr1", "a1", {
+			...result,
+			content: [{ type: "text", text: `concealed token\n${"recent output\n".repeat(30)}final line` }],
+		});
+		const { press, screen, selected } = mount({ entries });
+		press("f", "concealed", ENTER);
+		expect(screen()).toContain("no matches");
+		expect(selected).toEqual([]);
+		press("\x0f", ENTER);
+		expect(screen()).toContain("1/1");
+		expect(selected).toEqual(["tr1"]);
+	});
+
+	it("follows the selected branch across a fork wider than the terminal", () => {
+		const labels = Array.from({ length: 9 }, (_, index) => `branch-${index}`);
+		const { press, screen, selected } = mount({
+			siblingPaths: id =>
+				id === "u2"
+					? labels.map((label, index) => ({
+							rootId: `b${index}`,
+							entries: [entry(`b${index}`, "tr1", userMessage(label))],
+						}))
+					: [],
+		});
+		expect(screen()).not.toContain("branch-8");
+		press(...labels.map(() => RIGHT), ENTER);
+		expect(screen()).toContain("branch-8");
+		expect(screen()).not.toContain("branch-0");
+		expect(selected).toEqual(["b8"]);
+	});
+
+	it("scrolls past a tall fork turn without moving the pick, then follows keyboard selection again", () => {
+		const tall = Array.from({ length: 80 }, (_, i) => `branch line ${i}`).join("\n");
+		const { press, screen, selected } = mount({
+			siblingPaths: id =>
+				id === "u2"
+					? [
+							{
+								rootId: "alt",
+								entries: [
+									entry("alt", "notice", userMessage(tall)),
+									entry("next", "alt", userMessage("next prompt")),
+								],
+							},
+						]
+					: [],
+		});
+		press(RIGHT);
+		for (let i = 0; i < 32; i++) press("\x1b[<65;12;12M");
+		expect(screen()).toContain("next prompt");
+		press(ENTER);
+		for (let i = 0; i < 32; i++) press("\x1b[<64;12;12M");
+		expect(screen()).toContain("first prompt");
+		press(DOWN, ENTER);
+		expect(
+			screen()
+				.split("\n")
+				.find(line => line.includes("next prompt")),
+		).toContain("┆");
+		expect(selected).toEqual(["alt", "next"]);
+	});
+
+	it("steps between unequal sibling lanes without landing on a hidden or missing turn", () => {
+		const { press, selected } = mount({
+			siblingPaths: id =>
+				id === "u2"
+					? [
+							{ rootId: "short", entries: [entry("short", "notice", userMessage("short branch"))] },
+							{
+								rootId: "empty",
+								entries: [
+									entry("empty", "notice", interrupted),
+									entry("visible", "empty", userMessage("visible prompt")),
+									entry("more", "visible", userMessage("another prompt")),
+								],
+							},
+						]
+					: [],
+		});
+		press(RIGHT, RIGHT, ENTER, DOWN, ENTER, LEFT, ENTER);
+		expect(selected).toEqual(["visible", "more", "short"]);
+	});
+
+	it("scrolls a tall selected turn by the wheel and stops at its edges", () => {
+		const lines = (prefix: string) => Array.from({ length: 70 }, (_, i) => `${prefix} line ${i}`).join("\n");
+		const { press, screen, selected } = mount({
+			entries: [entry("u1", null, userMessage(lines("older"))), entry("u2", "u1", userMessage(lines("latest")))],
+		});
+		expect(screen()).toContain("latest line 69");
+		press("\x1b[<64;12;12M");
+		expect(screen()).not.toContain("latest line 69");
+		for (let i = 0; i < 30; i++) press("\x1b[<64;12;12M");
+		expect(screen()).toContain("latest line 0");
+		expect(screen()).not.toContain("older line");
 		press(ENTER);
 		expect(selected).toEqual(["u2"]);
 	});
@@ -273,6 +374,15 @@ describe("RewindSelector", () => {
 	});
 
 	describe("past the startup tail", () => {
+		it("shows the actual selected prompt in the first frame of a long branch", () => {
+			const { screen } = mount({ entries: longEntriesWithBoundaryTool() });
+			expect(
+				screen()
+					.split("\n")
+					.find(line => line.includes("prompt 638")),
+			).toContain("┆");
+		});
+
 		it("steps into earlier history without splitting the cutoff tool exchange", () => {
 			const entries = longEntriesWithBoundaryTool();
 			const { selector, selected, screen } = mount({ entries });

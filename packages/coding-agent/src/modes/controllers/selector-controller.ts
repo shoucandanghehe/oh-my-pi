@@ -1,11 +1,11 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
+import { legacyTextToRichText, shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -67,8 +67,8 @@ import {
 } from "../../session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource } from "../../session/foreign-session-store";
 import { previewModelCompactionPoint, setModelCompactionPoint } from "../../session/model-compaction-threshold";
-import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-context";
-import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
+import { isTranscriptEntry } from "../../session/session-context";
+import { isUserRequestEntry, transcriptEntryMessage } from "../../session/transcript/transcript-entry";
 import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
@@ -223,7 +223,6 @@ const pickerFocus = (root: UiNode): UiNode => firstOfKind(root, "picker");
 const SLOW_TRANSCRIPT_PICKER_ENTRIES = 300;
 const SLOW_TREE_PICKER_ENTRIES = 20_000;
 
-/** The entries under `roots`, counted without recursion: a long session nests thousands deep. */
 /** The session forest indexed for the rewind selector's fork questions. */
 interface BranchIndex {
 	readonly roots: readonly SessionTreeNode[];
@@ -271,23 +270,31 @@ function forkSiblings(index: BranchIndex, entryId: string): SessionTreeNode[] {
 	return siblings;
 }
 
-/**
- * Alternate branches of `entryId`'s turn for the rewind selector's strip ({@link forkSiblings}), each unrolled
- * along its newest child that leads to a transcript entry (children are timestamp-ordered; a usage record
- * journaled after the turn went on is no continuation) and filtered to message entries.
- */
-function siblingBranchPaths(index: BranchIndex, entryId: string): BranchVariantPath[] {
+/** Follow each sibling through the requested reply (if any), then its newest continuation. */
+function siblingBranchPaths(
+	index: BranchIndex,
+	entryId: string,
+	manager: SessionManager,
+	requested?: SessionTreeNode,
+	requestedRoot?: string,
+): BranchVariantPath[] {
 	return forkSiblings(index, entryId).map(sibling => {
-		const entries: TranscriptEntry[] = [];
-		let node: SessionTreeNode | undefined = sibling;
-		while (node) {
-			if (isTranscriptEntry(node.entry)) entries.push(node.entry);
-			node = node.children.findLast(child => index.carries.has(child));
+		let leaf = requested && sibling.entry.id === requestedRoot ? requested : sibling;
+		for (;;) {
+			const next = leaf.children.findLast(
+				child => index.carries.has(child) || child.entry.type === "context_revision",
+			);
+			if (!next) break;
+			leaf = next;
 		}
-		return { rootId: sibling.entry.id, entries };
+		// Read through the manager to apply the branch's context revisions.
+		const path = manager.getBranch(leaf.entry.id);
+		const start = path.findIndex(entry => entry.id === sibling.entry.id);
+		return { rootId: sibling.entry.id, entries: path.slice(start).filter(isTranscriptEntry) };
 	});
 }
 
+/** The entries under `roots`, counted without recursion: a long session nests thousands deep. */
 function treeSize(roots: readonly SessionTreeNode[]): number {
 	let size = 0;
 	const pending = [...roots];
@@ -1553,18 +1560,25 @@ export class SelectorController {
 
 	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
 	async showUserMessageSelector(options?: RewindOpen): Promise<void> {
-		const entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
+		const sessionManager = this.ctx.sessionManager;
+		const branch = sessionManager.getBranch();
+		const entries = branch.filter(isTranscriptEntry);
 		if (!hasRewindPoint(entries)) {
 			this.ctx.showStatus("No messages to branch from");
 			return;
 		}
-		const sessionManager = this.ctx.sessionManager;
 		const forest = sessionManager.getTree();
 		// Fork column heads count the branches under their turn: counted on the first head drawn.
 		let leavesUnder: Map<string, number> | undefined;
 		// Where branches part, indexed once on the first question: the page asks for every turn.
 		let branches: BranchIndex | undefined;
 		const branchIndex = (): BranchIndex => (branches ??= indexBranches(forest));
+		const startAt = options?.startAt;
+		const requested =
+			startAt && !branch.some(entry => entry.id === startAt) ? branchIndex().byId.get(startAt) : undefined;
+		const target = requested ? sessionManager.getBranch(requested.entry.id) : [];
+		const split = target.findIndex((entry, index) => entry.id !== branch[index]?.id);
+		const anchor = split < 0 ? undefined : branch.slice(split).find(isTranscriptEntry)?.id;
 
 		return this.#openHistoryPicker(entries.length >= SLOW_TRANSCRIPT_PICKER_ENTRIES, () => {
 			const done = () => {
@@ -1581,11 +1595,14 @@ export class SelectorController {
 						RewindSelector({
 							entries,
 							jobResults: jobResults(sessionManager.getEntries()),
-							siblingPaths: entryId => siblingBranchPaths(branchIndex(), entryId),
+							siblingPaths: entryId =>
+								siblingBranchPaths(branchIndex(), entryId, sessionManager, requested, target[split]?.id),
 							branchesAt: entryId => forkSiblings(branchIndex(), entryId).length + 1,
 							branchCount: entryId =>
 								(leavesUnder ??= sessionLeafCounts(forest, sessionManager.getLeafId())).get(entryId) ?? 1,
 							...options,
+							startAt: anchor ?? startAt,
+							startOnSibling: anchor ? startAt : undefined,
 							terminalRows: () => this.ctx.shell.size().rows,
 							...(native
 								? { replica: (turns, clipped) => this.ctx.createTranscriptReplica(turns, clipped) }
@@ -1665,6 +1682,8 @@ export class SelectorController {
 			richText: composer.richText(),
 			images: composer.pendingImages.slice(),
 			links: composer.pendingImageLinks.slice(),
+			audios: composer.pendingAudios.slice(),
+			audioLinks: composer.pendingAudioLinks.slice(),
 		};
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
@@ -1696,7 +1715,14 @@ export class SelectorController {
 				if (typeof target !== "string") {
 					// Cancelled before dispatch: there is no persisted turn to rewind past.
 					await this.#rebuildEditedTranscript();
-					if (target.richText) composer.setRichText(target.richText, target.images ?? [], target.imageLinks);
+					if (target.richText)
+						composer.setRichText(
+							target.richText,
+							target.images ?? [],
+							target.imageLinks,
+							target.audios,
+							target.audioLinks,
+						);
 					else composer.setDraft(target.text, target.images);
 					if (turn === "retry") this.ctx.composer.submit();
 				}
@@ -1741,6 +1767,8 @@ export class SelectorController {
 					// Cancelling the custom prompt returns to the summary choice.
 					if (customInstructions !== undefined) break;
 				}
+				// "No summary" dismisses the prompt without mounting a progress indicator.
+				if (!summarize) await this.ctx.shell.nextFrame();
 			}
 
 			// A cut copy lands on a new entry: the transcript is drawn again, not truncated in place.
@@ -1818,18 +1846,34 @@ export class SelectorController {
 					result.editorRichText ??
 					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
 				const restoredImages = result.editorImages ?? [];
+				const request = transcriptEntryMessage(entry);
+				const restoredAudios =
+					request && (request.role === "user" || request.role === "custom") && typeof request.content !== "string"
+						? request.content.filter((part): part is AudioContent => part.type === "audio")
+						: [];
 				const later =
-					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0) ? draft : undefined;
+					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0 || draft.audios.length > 0)
+						? draft
+						: undefined;
 				if (later && restoredRich) {
 					// The prompt the turn took, then whatever was typed or attached since Enter.
 					composer.setRichText(
 						later.richText.length > 0
-							? [restoredRich, "\n", shiftImageAtoms(later.richText, restoredImages.length)]
+							? [
+									restoredRich,
+									"\n",
+									shiftAudioAtoms(
+										shiftImageAtoms(later.richText, restoredImages.length),
+										restoredAudios.length,
+									),
+								]
 							: restoredRich,
 						[...restoredImages, ...later.images],
 						[...restoredImages.map(() => undefined), ...later.links],
+						[...restoredAudios, ...later.audios],
+						[...restoredAudios.map(() => undefined), ...later.audioLinks],
 					);
-				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
+				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages, undefined, restoredAudios);
 				else composer.setDraft(result.editorText ?? "", result.editorImages);
 				if (turn === "retry") composer.submit();
 			}
@@ -1887,7 +1931,15 @@ export class SelectorController {
 	 */
 	async #undoRewind(
 		leafId: string,
-		draft: { richText: readonly RichTextPart[]; images: ImageContent[]; links: (string | undefined)[] } | undefined,
+		draft:
+			| {
+					richText: readonly RichTextPart[];
+					images: ImageContent[];
+					links: (string | undefined)[];
+					audios: AudioContent[];
+					audioLinks: (string | undefined)[];
+			  }
+			| undefined,
 	): Promise<void> {
 		try {
 			const result = await this.ctx.session.navigateTree(leafId, { requireIdle: true });
@@ -1898,7 +1950,8 @@ export class SelectorController {
 			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 			await this.ctx.reloadTodos();
 			this.ctx.statusLine.refresh();
-			if (draft) this.ctx.composer.setRichText(draft.richText, draft.images, draft.links);
+			if (draft)
+				this.ctx.composer.setRichText(draft.richText, draft.images, draft.links, draft.audios, draft.audioLinks);
 			this.ctx.showStatus("Rewind undone");
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -2031,12 +2084,16 @@ export class SelectorController {
 				roots: tree,
 				currentLeafId: realLeafId,
 				terminalHeight: untrack(this.ctx.shell.size).rows,
-				onSelect: (entryId, options) =>
-					this.#rewindTo(entryId, {
-						done,
+				onSelect: async (entryId, options) => {
+					// Unlike fullscreen Rewind, this inline picker shares the transcript's screen.
+					// Return the editor and paint it before navigation or replay can hold up a frame.
+					done();
+					await this.ctx.shell.nextFrame();
+					await this.#rewindTo(entryId, {
 						reopen: () => void this.showTreeSelector(),
 						summarize: options.summarize,
-					}),
+					});
+				},
 				onCancel: done,
 				onLabelChange: (entryId, label) => this.ctx.sessionManager.appendLabelChange(entryId, label),
 				initialFilterMode: cfgTreeFilterMode.get(settings),
