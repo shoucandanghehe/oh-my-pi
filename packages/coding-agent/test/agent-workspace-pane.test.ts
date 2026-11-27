@@ -29,6 +29,7 @@ import {
 } from "../src/modes/settings";
 import { type AgentRef, AgentRegistry } from "../src/registry/agent-registry";
 import { AgentSession } from "../src/session/agent-session";
+import type { AgentSessionEvent, AgentSessionEventListener } from "../src/session/agent-session-events";
 import type { AgentViewSession } from "../src/session/agent-session-handle";
 import type { DequeuedMessage, PromptOptions, RestoredQueuedInput } from "../src/session/agent-session-types";
 import type { SessionTreeNode } from "../src/session/session-entries";
@@ -81,6 +82,10 @@ async function display(create: (supports: (kind: string) => boolean) => AgentWor
 			tern.event({ ev: "action", sf: doc.root, id: node.id, act });
 			refresh();
 		},
+		toggle(id: string, collapsed: boolean) {
+			tern.event({ ev: "toggle", sf: doc.root, id, collapsed });
+			refresh();
+		},
 		resize(cols: number) {
 			tern.event({ ev: "resize", cols });
 			refresh();
@@ -124,6 +129,9 @@ function workspaceAgent(
 	const steering: string[] = [];
 	const followUp: string[] = [];
 	let idleGate: Promise<void> | undefined;
+	const state = { streamMessage: null as AssistantMessage | null, pendingToolCalls: new Set<string>() };
+	const listeners = new Set<AgentSessionEventListener>();
+	const publish = (event: AgentSessionEvent) => listeners.forEach(listener => listener(event));
 	let retryCount = 0;
 	let compacted: { instructions?: string; mode?: string } | undefined;
 	let compactionGate: Promise<void> | undefined;
@@ -156,7 +164,7 @@ function workspaceAgent(
 		state: { messages, model, thinkingLevel: "high" },
 		modelRegistry: { isUsingSubscription: () => false },
 		messages,
-		agent: { state: { streamMessage: null, pendingToolCalls: new Set<string>() }, getPendingToolResults: () => [] },
+		agent: { state, getPendingToolResults: () => [] },
 		sessionManager: {
 			getCwd: () => options.cwd ?? process.cwd(),
 			getUsageStatistics: () => ({ input: 1_234, output: 766, cacheRead: 0, cacheWrite: 0, cost: 2.5 }),
@@ -181,7 +189,7 @@ function workspaceAgent(
 		prewarmModelConnection: () => {},
 		emitInteractiveInput: async () => undefined,
 		get isStreaming() {
-			return claimed.length > 0;
+			return state.streamMessage !== null || claimed.length > 0;
 		},
 		get queuedMessageCount() {
 			return steering.length + followUp.length;
@@ -219,11 +227,17 @@ function workspaceAgent(
 				followUp: followUp.splice(0).map(text => ({ text })),
 			});
 		},
-		subscribe: () => () => {},
 		waitForIdle: async () => idleGate,
+		subscribe(listener: AgentSessionEventListener) {
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+			};
+		},
+		subscribeRunState: () => () => {},
 		waitForAdmittedSubmissions: async () => {},
 		waitForRunEnd: async () => {},
-		buildTranscriptSessionContext: () => ({ messages }),
+		buildTranscriptSessionContext: () => ({ messages: [...messages] }),
 		activeToolExecutionUpdates: () => [],
 		activeToolStreamUpdates: () => [],
 		async prompt(text: string, options?: PromptOptions) {
@@ -304,6 +318,15 @@ function workspaceAgent(
 		},
 		compactionStarted: compactionStarted.promise,
 		prompted: prompted.promise,
+		stream(message: AssistantMessage) {
+			state.streamMessage = message;
+			publish({ type: "message_start", message });
+		},
+		commit(message: AssistantMessage) {
+			state.streamMessage = null;
+			messages.push(message);
+			publish({ type: "message_end", message });
+		},
 		holdCompaction(gate: Promise<void>) {
 			compactionGate = gate;
 		},
@@ -434,6 +457,45 @@ test("native agent panes target their own transcript, draft and slash actions af
 	} finally {
 		left.close();
 		right.close();
+	}
+});
+
+test("the native agent pane keeps its displayed reply nodes when a streamed turn enters history", async () => {
+	const agent = workspaceAgent("mixed reply");
+	const pane = await agent.mount();
+	const replyNodes = () => pane.doc.tree("main").c?.filter(node => node.p?.role === "omp.assistant") ?? [];
+	const preview = answer("Before the tool");
+	preview.timestamp = 41;
+	preview.content.unshift({ type: "thinking", thinking: "Check the tool evidence" });
+	preview.content.push(
+		{ type: "toolCall", id: "interleaved", name: "read", arguments: { path: "notes.md" } },
+		{ type: "text", text: "After the tool" },
+	);
+	try {
+		agent.stream(preview);
+		await admit();
+		pane.refresh();
+		const nodes = replyNodes();
+		expect(nodes).toHaveLength(2);
+		expect(JSON.stringify(pane.doc.tree(nodes[0]!.id))).toContain("Before the tool");
+		expect(JSON.stringify(pane.doc.tree(nodes[1]!.id))).toContain("After the tool");
+		const thinking = nodes[0]!.c!.find(node => node.k === "section" && node.p?.role === "omp.thinking")!;
+		expect(pane.doc.nodes.get(thinking.id)?.p.collapsed).toBe(true);
+		pane.toggle(thinking.id, false);
+		expect(pane.doc.nodes.get(thinking.id)?.p.collapsed).toBe(false);
+
+		agent.commit({
+			...preview,
+			responseId: "final-provider-id",
+			content: [...preview.content.slice(0, -1), { type: "text", text: "After the tool, finished" }],
+		});
+		await admit();
+		pane.refresh();
+		expect(replyNodes().map(node => node.id)).toEqual(nodes.map(node => node.id));
+		expect(pane.doc.nodes.get(thinking.id)?.p.collapsed).toBe(false);
+		expect(JSON.stringify(pane.doc.tree(nodes[1]!.id))).toContain("After the tool, finished");
+	} finally {
+		pane.close();
 	}
 });
 
