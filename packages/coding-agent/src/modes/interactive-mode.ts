@@ -45,6 +45,7 @@ import {
 	resolveExactModelIdentity,
 } from "../config/model-resolver";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { DEFAULT_MAX_FPS } from "../config/frame-rate";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
 import type {
 	AutocompleteProviderFactory,
@@ -1956,11 +1957,13 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** `tui.maxFps`, `tui.motion`, `tui.hyperlinks`, `tui.textSizing` and `tui.screen` into the running renderer. */
 	#syncFrameSettings(): void {
-		this.#frame.frameInterval.set(1000 / cfgTuiMaxFps.get(this.settings));
 		const motion = cfgMotionResolved.get(this.settings);
 		this.#frame.spinnerInterval.set(motion.spinnerInterval);
 		this.#frame.reduceMotion.set(!motion.effects);
-		this.#frame.screen.set(cfgTuiScreen.get(this.settings));
+		const screen = cfgTuiScreen.get(this.settings);
+		this.#frame.screen.set(screen);
+		const fps = cfgTuiMaxFps.get(this.settings) ?? (screen === "inline" ? DEFAULT_MAX_FPS : undefined);
+		this.#frame.frameInterval.set(fps === undefined ? 0 : 1000 / fps);
 		this.#frame.copyOnSelect.set(cfgTuiCopyOnSelect.get(this.settings));
 		this.#frame.wheelLines.set(cfgTuiWheelLines.get(this.settings));
 		this.#frame.scrollbar.set(cfgTuiScrollbar.get(this.settings));
@@ -8870,7 +8873,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const below = this.shell.rowsBelow("report");
 		if (below === undefined) return undefined;
 		// Fullscreen keeps the screen above the editor for the transcript: every report opens as a page there.
-		return this.#frame.screen() === "fullscreen" ? 0 : this.shell.size().rows - below;
+		return this.#frame.screen() === "fullscreen" ? 0 : Math.max(1, this.shell.mainSize().rows - below);
 	}
 
 	cycleThinkingLevel(): void {
