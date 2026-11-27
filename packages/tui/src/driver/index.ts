@@ -57,7 +57,9 @@ export interface TerminalDriverOptions extends ProcessInputOptions {
 }
 
 /** The full terminal driver plus what the app and painters reach beyond the contract. */
-export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInput, "tspExpected" | "onHelloSettled"> {
+export interface ProcessTerminalDriver
+	extends TerminalDriver,
+		Pick<TerminalInput, "tspExpected" | "tspProbed" | "onHelloSettled"> {
 	readonly identity: TerminalIdentity;
 	/** Inline images: painters ask it for rows, frames carry its sequences. */
 	readonly images: TerminalImages;
@@ -65,6 +67,8 @@ export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInpu
 	setResizeScrollback(mode: ResizeScrollback): void;
 	setMouse(tracking: MouseTracking, reportFocus?: boolean): void;
 	refreshAppearance(): void;
+	/** Relinquish ANSI frames before the native renderer takes the same driver. Raw output stays live. */
+	finishFrames(): void;
 	/** `sequence` wrapped so it reaches the outer terminal through a multiplexer. */
 	passthrough(sequence: string): string;
 	/** Deliver `event` to the input listeners as if the terminal sent it (debug-socket input injection). */
@@ -555,6 +559,7 @@ export function createTerminalDriver(
 			return undefined;
 		},
 		viewportRow: row => writer.viewportRow(row),
+		finishFrames: () => writer.handoff(),
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
 			if (!running) return;
@@ -600,6 +605,9 @@ export function createTerminalDriver(
 			return () => disconnectListeners.delete(listener);
 		},
 		setTitle: title => terminal.setTitle(title),
+		get tspProbed() {
+			return terminal.tspProbed;
+		},
 		get tspExpected() {
 			return terminal.tspExpected;
 		},

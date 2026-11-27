@@ -53,13 +53,15 @@ afterEach(async () => {
 async function launch(
 	surface: Surface,
 	stdin: Stdin,
-	options: { env?: Record<string, string>; probeTimeoutMs?: number; write?: (data: string) => void } & Pick<
-		HostOptions,
-		"screen"
-	> = {},
+	options: {
+		env?: Record<string, string>;
+		probeTimeoutMs?: number;
+		write?: (data: string) => void;
+		stdout?: EventEmitter & { columns: number; rows: number };
+	} & Pick<HostOptions, "screen"> = {},
 	beforeReady?: () => void,
 ): Promise<Host> {
-	const { env = {}, probeTimeoutMs = 1, write = () => {}, screen } = options;
+	const { env = {}, probeTimeoutMs = 1, write = () => {}, screen, stdout } = options;
 	const starting = startHost({
 		surface,
 		...(screen ? { screen } : {}),
@@ -72,7 +74,7 @@ async function launch(
 			probeTimeoutMs,
 			sink: { write, flush: () => Promise.resolve() },
 			stdin,
-			stdout: Object.assign(new EventEmitter(), { columns: 40, rows: 10 }),
+			stdout: stdout ?? Object.assign(new EventEmitter(), { columns: 40, rows: 10 }),
 			events: new EventEmitter(),
 		},
 	});
@@ -84,9 +86,10 @@ async function launch(
 
 async function start(env: Record<string, string>, screen?: HostOptions["screen"]) {
 	const stdin = new Stdin();
+	const stdout = Object.assign(new EventEmitter(), { columns: 40, rows: 10 });
 	const writes: string[] = [];
 	const surface = createSurface(() => ({ main: <text>hello there</text> }));
-	const host = await launch(surface, stdin, { env, screen, write: data => void writes.push(data) });
+	const host = await launch(surface, stdin, { env, screen, stdout, write: data => void writes.push(data) });
 	let changes = 0;
 	host.onChange(() => changes++);
 	const out = () => writes.join("");
@@ -96,6 +99,10 @@ async function start(env: Record<string, string>, screen?: HostOptions["screen"]
 		/** TSP messages of `verb` written so far. */
 		sent: (verb: string) => out().split(`\x1b_tsp;${verb};`).length - 1,
 		feed: (data: string) => stdin.emit("data", Buffer.from(data)),
+		resize: () => {
+			stdout.columns++;
+			stdout.emit("resize");
+		},
 		raw: () => stdin.isRaw,
 		changes: () => changes,
 	};
@@ -170,7 +177,7 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		expect(rows(h.out())).toContain("hello there");
 	});
 
-	it("exposes the fullscreen workspace only after Tern declines", async () => {
+	it("hands a resizing fullscreen workspace back to Tern on late hello without popping the parent keyboard stack", async () => {
 		const h = await start(TERN, () => "fullscreen");
 		expect(h.host.renderBackend).toBe("native");
 		expect(h.host.ansiWorkspace).toBeUndefined();
@@ -180,6 +187,19 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		expect(h.changes()).toBe(1);
 		expect(h.out()).toContain("\x1b[?1049h");
 		expect(rows(h.out())).toContain("hello there");
+		h.feed("\x1b[?0u");
+		h.resize();
+		const before = h.out().length;
+		h.feed(HELLO_REPLY);
+		expect(h.host.native).toBe(true);
+		expect(h.host.ansiWorkspace).toBeUndefined();
+		expect(h.out().slice(before)).toContain("\x1b[<u\x1b[?1049l\x1b[>5u");
+		expect(h.sent("o")).toBe(2);
+		const stopped = h.host.stop();
+		h.feed(DA1);
+		await stopped;
+		expect(h.out().match(/\x1b\[>5u/g)).toHaveLength(2);
+		expect(h.out().match(/\x1b\[<u/g)).toHaveLength(2);
 	});
 
 	it("falls back to rows when the terminal answers an unsupported version", async () => {
@@ -207,6 +227,15 @@ describe("startHost optimistic native start in a Tern pane", () => {
 });
 
 describe("startHost in a plain terminal", () => {
+	it("keeps a late hello that reaches the driver before the renderer starts", async () => {
+		const stdin = new Stdin();
+		const surface = createSurface(() => ({ main: <text>ready</text> }));
+		const host = await launch(surface, stdin, {}, () => {
+			stdin.emit("data", Buffer.from(DA1.repeat(3) + HELLO_REPLY));
+		});
+		expect([host.native, host.hour12]).toEqual([true, true]);
+	});
+
 	it("keeps keys typed while the terminal is probed for the focused editor", async () => {
 		// A user typing as soon as omp starts: the keys arrive before any renderer listens.
 		const stdin = new Stdin();

@@ -269,6 +269,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	// Keyboard negotiation.
 	#kittyFlags: number | null = null;
+	#enteredBeforeKitty = false;
 	#modifyOtherKeys = false;
 	#win32Input = false;
 	// Modes enabled after DECRQM confirmed them, restored on stop.
@@ -276,6 +277,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#colorSchemeReports = false;
 	#restoreModes: number[] = [];
 	#mouse: MouseTracking = "off";
+	#supportsPixelMouse = false;
+	#pixelMouse = false;
 	#reportFocus = false;
 	#titlePushed = false;
 	/** Re-assert bracketed paste before input and output: some hosts reset it (iTerm2's state toggle, tmux panes). */
@@ -421,8 +424,12 @@ export class ProcessTerminalInput implements TerminalInput {
 		return () => this.#disconnectListeners.delete(listener);
 	}
 
+	get tspProbed(): boolean {
+		return this.#started && this.#helloSent;
+	}
+
 	get tspExpected(): boolean {
-		return this.#started && this.#helloSent && isTernPane(this.#env);
+		return this.tspProbed && isTernPane(this.#env);
 	}
 
 	onHelloSettled(listener: () => void): () => void {
@@ -608,6 +615,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 
 		this.#kittyFlags = null;
+		this.#enteredBeforeKitty = false;
 		this.#modifyOtherKeys = false;
 		this.#win32Input = false;
 		this.#decoder.kitty = false;
@@ -616,6 +624,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#colorSchemeReports = false;
 		this.#restoreModes = [];
 		this.#mouse = "off";
+		this.#supportsPixelMouse = false;
+		this.#pixelMouse = false;
 		this.#reportFocus = false;
 		this.#titlePushed = false;
 		this.#sixelAdvertised = false;
@@ -651,12 +661,34 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#reportFocus = reportFocus;
 			this.#port.write(reportFocus ? "\x1b[?1004h" : "\x1b[?1004l");
 		}
-		if (tracking === this.#mouse) return;
+		if (tracking === this.#mouse) {
+			this.#syncPixelMouse();
+			return;
+		}
 		let out = this.#mouse === "off" ? "" : `\x1b[?${MOUSE_MODES[this.#mouse]}l`;
-		if (tracking !== "off") out += `\x1b[?${MOUSE_MODES[tracking]}h\x1b[?1006h`;
-		else out += this.#alternateScroll && this.#alternate ? `\x1b[?1006l${ALTERNATE_SCROLL_ON}` : "\x1b[?1006l";
+		if (tracking === "off") {
+			out += this.#alternateScroll && this.#alternate ? `\x1b[?1006l${ALTERNATE_SCROLL_ON}` : "\x1b[?1006l";
+		} else {
+			out += `\x1b[?${MOUSE_MODES[tracking]}h${this.#mouse === "off" ? "\x1b[?1006h" : ""}`;
+		}
 		this.#mouse = tracking;
 		this.#port.write(out);
+		this.#syncPixelMouse();
+	}
+
+	#syncPixelMouse(): void {
+		const cell = this.#capabilities.cell;
+		const pixel = !!(
+			this.#reportFocus &&
+			this.#supportsPixelMouse &&
+			this.#mouse !== "off" &&
+			cell &&
+			cell.w > 0 &&
+			cell.h > 0
+		);
+		if (pixel === this.#pixelMouse) return;
+		this.#pixelMouse = pixel;
+		this.#port.write(pixel ? "\x1b[?1016h" : "\x1b[?1016l");
 	}
 
 	refreshAppearance(): void {
@@ -716,6 +748,9 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	switchScreen(alternate: boolean): ScreenSwitch {
+		// Negotiation inside the alternate screen leaves no push on the main screen yet.
+		const pushMain = !alternate && this.#enteredBeforeKitty;
+		this.#enteredBeforeKitty = alternate && this.#kittyFlags === null;
 		this.#alternate = alternate;
 		const scroll = this.#alternateScroll ? (alternate ? ALTERNATE_SCROLL_ON : ALTERNATE_SCROLL_OFF) : "";
 		if (this.#kittyFlags !== null) {
@@ -723,7 +758,10 @@ export class ProcessTerminalInput implements TerminalInput {
 			// screen's flags after (some Windows Terminal builds drop them on `?1049l`).
 			return alternate
 				? { before: "", after: `\x1b[>${this.#kittyFlags}u${scroll}` }
-				: { before: `\x1b[<u${scroll}`, after: `\x1b[=${this.#kittyFlags};1u` };
+				: {
+						before: `\x1b[<u${scroll}`,
+						after: pushMain ? `\x1b[>${this.#kittyFlags}u` : `\x1b[=${this.#kittyFlags};1u`,
+					};
 		}
 		// modifyOtherKeys is one global flag: re-assert on entry, never reset on exit.
 		if (alternate) return { before: "", after: `${this.#modifyOtherKeys ? "\x1b[>4;2m" : ""}${scroll}` };
@@ -770,7 +808,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		// The user's own cursor shape: a Vim Normal-mode block must not outlive the session in their shell.
 		if (this.#cursorShape !== undefined && this.#cursorShape !== "default") out += "\x1b[0 q";
 		// Mouse reporting off whoever turned it on: a program that shared the terminal may have left it set.
-		out += `\x1b[?1006l\x1b[?1003l\x1b[?1000l${NORMAL_KEYS}`;
+		out += `\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l${NORMAL_KEYS}`;
 		if (this.#alternateScroll) out += ALTERNATE_SCROLL_OFF;
 		if (this.#graphemeClustering) out += "\x1b[?2027l";
 		return out;
@@ -904,11 +942,25 @@ export class ProcessTerminalInput implements TerminalInput {
 		const next = { ...this.#capabilities, ...patch };
 		if (Bun.deepEquals(next, this.#capabilities)) return;
 		this.#capabilities = next;
+		if (patch.cell) this.#syncPixelMouse();
 		for (const listener of this.#capabilityListeners) listener(next);
 	}
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
+		if (event.type === "mouse" && this.#pixelMouse) {
+			const cell = this.#capabilities.cell!;
+			const row = event.mouse.row / cell.h;
+			event = {
+				type: "mouse",
+				mouse: {
+					...event.mouse,
+					row: Math.floor(row),
+					col: Math.floor(event.mouse.col / cell.w),
+					rowFraction: (event.mouse.row % cell.h) / cell.h,
+				},
+			};
+		}
 		if (event.type === "tsp" && event.verb === "r" && !this.#capabilities.tsp) {
 			try {
 				const reply = JSON.parse(event.body) as { r?: unknown };
@@ -946,8 +998,8 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#modeQueries(): string {
 		// DECRQM: synchronized output, in-band resize, color-scheme reports, bracketed paste,
-		// xterm scroll-to-bottom on output/keypress, alternate scroll.
-		let out = "\x1b[?2026$p\x1b[?2048$p\x1b[?2031$p\x1b[?2004$p\x1b[?1010$p\x1b[?1011$p\x1b[?1007$p";
+		// xterm scroll-to-bottom on output/keypress, alternate scroll, and SGR pixel mouse.
+		let out = "\x1b[?2026$p\x1b[?2048$p\x1b[?2031$p\x1b[?2004$p\x1b[?1010$p\x1b[?1011$p\x1b[?1007$p\x1b[?1016$p";
 		// Grapheme clustering (emoji presentation widths); a multiplexer's grid decides those itself.
 		if (!insideMultiplexer(this.#env)) out += "\x1b[?2027$p";
 		// XTVERSION and the cell size in pixels. iTerm2 answers `CSI 16 t` in points, so it is also asked
@@ -1277,6 +1329,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		// DECRPM: 1 set, 2 reset, 3 permanently set; 0 unrecognized, 4 permanently reset.
 		const on = status >= 1 && status <= 3;
 		switch (mode) {
+			case 1016:
+				this.#supportsPixelMouse = on;
+				this.#syncPixelMouse();
+				return;
 			case 2026: {
 				const override = synchronizedOutputOverride(this.#env);
 				// Herdr's pane honors 2026 whatever its DECRQM answer says.

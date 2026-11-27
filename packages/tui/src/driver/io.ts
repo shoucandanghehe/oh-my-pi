@@ -88,6 +88,8 @@ export interface TerminalInput extends Pick<
 	readonly rearmsPaste: boolean;
 	/** The terminal went away (stdin ended, closed or failed) while started. */
 	onDisconnect(listener: (reason: string) => void): () => void;
+	/** The current session sent a TSP `hello` probe. */
+	readonly tspProbed: boolean;
 	/**
 	 * A Tern pane (`TERM_PROGRAM=tern`) got the TSP `hello` with the startup
 	 * probes: a host may render natively before the reply arrives. False
@@ -96,8 +98,8 @@ export interface TerminalInput extends Pick<
 	readonly tspExpected: boolean;
 	/**
 	 * `listener` runs when the startup batch that carried the TSP `hello`
-	 * settles (its DA1 answer, or the reply deadline): a `hello` reply not seen
-	 * by then is not coming. Never under tmux, which answers DA1 itself.
+	 * settles (its DA1 answer, or the reply deadline). Never under tmux,
+	 * which answers DA1 itself.
 	 */
 	onHelloSettled(listener: () => void): () => void;
 }

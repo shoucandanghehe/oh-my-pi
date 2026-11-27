@@ -543,6 +543,12 @@ export class FrameWriter {
 		this.#pushedCursor = undefined;
 	}
 
+	/** Hand off the screen without writing a frame held by backpressure or resize into history. */
+	handoff(): void {
+		this.#deferred = undefined;
+		this.stop();
+	}
+
 	/**
 	 * Hand the terminal back: leave the alternate screen, write the last frame
 	 * a resize or an anchor probe held back (inline, from where the viewport

@@ -110,7 +110,7 @@ describe("ProcessTerminalInput lifecycle", () => {
 		expect([h.stdin.isRaw, h.stdin.paused]).toEqual([true, false]);
 		const out = h.out();
 		expect(out.startsWith("\x1b[?2004h\x1b[?1l\x1b>\x1b7\x1b[?7l\x1b[8m")).toBe(true);
-		const modes = [2026, 2048, 2031, 2004, 1010, 1011, 1007].map(mode => `\x1b[?${mode}$p`);
+		const modes = [2026, 2048, 2031, 2004, 1010, 1011, 1007, 1016].map(mode => `\x1b[?${mode}$p`);
 		for (const probe of ["\x1b[?u\x1b[c", "\x1b]11;?\x07\x1b[c", "\x1b[>0q", "\x1b[16t", "\x1b[?2;1;0S", ...modes]) {
 			expect(out).toContain(probe);
 		}
@@ -142,7 +142,8 @@ describe("ProcessTerminalInput lifecycle", () => {
 		const h = await started();
 		h.writes.length = 0;
 		await h.input.stop();
-		expect(h.out()).toContain("\x1b[?2004l\x1b[?5522l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?1l\x1b>");
+		for (const mode of [2004, 5522, 1016, 1006, 1003, 1002, 1000, 1]) expect(h.out()).toContain(`\x1b[?${mode}l`);
+		expect(h.out()).toEndWith("\x1b[?1l\x1b>");
 		expect([h.stdin.isRaw, h.stdin.paused]).toEqual([false, true]);
 		expect(h.stdin.listenerCount("data")).toBe(0);
 		expect(h.stdout.listenerCount("resize")).toBe(0);
@@ -244,6 +245,14 @@ describe("ProcessTerminalInput keyboard negotiation", () => {
 		expect(h.input.capabilities.kittyKeyboard).toBe(false);
 		expect(h.input.switchScreen(true)).toEqual({ before: "", after: enterAlt });
 		expect(h.input.switchScreen(false)).toEqual({ before: "", after: "" });
+	});
+
+	it("pushes Kitty flags on the main screen after first negotiating on the alternate screen", () => {
+		const h = begin();
+		expect(h.input.switchScreen(true)).toEqual({ before: "", after: "" });
+		h.feed("\x1b[?1u", DA1, DA1, DA1);
+		expect(h.input.switchScreen(false)).toEqual({ before: "\x1b[<u", after: "\x1b[>5u" });
+		h.input.stop();
 	});
 
 	it("gives the writer per-screen kitty bytes and pops the single push on stop", async () => {
@@ -541,9 +550,23 @@ describe("ProcessTerminalInput input, resize, title and mouse", () => {
 		h.input.setMouse("click");
 		h.input.setMouse("any");
 		h.input.setMouse("any");
-		expect(h.writes).toEqual(["\x1b[?1000h\x1b[?1006h", "\x1b[?1000l\x1b[?1003h\x1b[?1006h"]);
+		expect(h.writes).toEqual(["\x1b[?1000h\x1b[?1006h", "\x1b[?1000l\x1b[?1003h"]);
 		await h.input.stop();
 		expect(h.out()).toContain("\x1b[?1003l\x1b[?1006l");
+	});
+
+	it("only interprets SGR coordinates as pixels after both the mode and cell geometry are known", () => {
+		const h = begin();
+		h.input.setMouse("drag", true);
+		h.feed("\x1b[?1016;2$y", "\x1b[<0;4;3M");
+		expect(h.out()).not.toContain("\x1b[?1016h");
+		expect(h.received.at(-1)).toMatchObject({ mouse: { col: 3, row: 2 } });
+		h.feed("\x1b[6;16;8t", "\x1b[<32;4;3M", "\x1b[<32;17;25M");
+		expect(h.out()).toContain("\x1b[?1016h");
+		expect(h.received.at(-2)).toMatchObject({ mouse: { col: 0, row: 0, rowFraction: 0.125 } });
+		expect(h.received.at(-1)).toMatchObject({ mouse: { col: 2, row: 1, rowFraction: 0.5 } });
+		h.events.emit("exit");
+		expect(h.out()).toContain("\x1b[?1016l");
 	});
 
 	it("wraps passthrough for the multiplexer it runs in", () => {
