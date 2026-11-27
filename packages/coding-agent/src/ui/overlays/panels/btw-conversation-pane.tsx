@@ -4,6 +4,7 @@ import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	batch,
 	computed,
+	createRoot,
 	createSurface,
 	effect,
 	For,
@@ -11,6 +12,7 @@ import {
 	type KeyEvent,
 	onCleanup,
 	signal,
+	type Signal,
 	type Surface,
 	untrack,
 } from "@oh-my-pi/pi-tui";
@@ -126,6 +128,14 @@ interface SummaryApproval {
 	finish(approved: boolean): void;
 }
 
+interface BtwDraftView {
+	readonly thread: BtwThread | undefined;
+	readonly composer: Composer;
+	readonly pasteOrder: PanePaste;
+	readonly dispose: () => void;
+	loading: boolean;
+}
+
 interface BtwPasteTarget {
 	readonly cwd: string;
 	isCurrent(): boolean;
@@ -155,7 +165,9 @@ const COMMANDS = [
 export class BtwConversationPane implements NativeWorkspaceSurface {
 	readonly surface: Surface;
 	readonly ansiRail: BtwTopicRail | undefined;
-	readonly #composer: Composer;
+	readonly #draftViews = new Map<BtwThread | undefined, BtwDraftView>();
+	readonly #activeDraft: Signal<BtwDraftView>;
+	readonly #autocomplete: CombinedAutocompleteProvider;
 	readonly #overlays: Overlays;
 	readonly #selected;
 	readonly #threads;
@@ -165,16 +177,17 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 	readonly #heldQueueIds = new WeakMap<object, number>();
 	#heldQueueSeq = 0;
 	readonly #lifetime = new AbortController();
-	readonly #pasteOrder = new PanePaste();
 	readonly #enhancedPaste?: EnhancedPasteController;
 	readonly #notice = signal<string | undefined>(undefined);
 	readonly #scroll: NativePaneScroll;
 	#approvalTail = Promise.resolve();
 	#mode: "steer" | "followUp" = "steer";
-	#draftKey: string | undefined;
 	#draftGeneration = 0;
-	#loadingDraft = false;
 	#disposed = false;
+
+	get #composer(): Composer {
+		return this.#activeDraft().composer;
+	}
 
 	constructor(private readonly options: BtwPaneOptions) {
 		this.#scroll = new NativePaneScroll(options.nativeSupports, options.keybindings, message =>
@@ -188,20 +201,14 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			options.revision();
 			return options.threads();
 		});
-		let composer!: Composer;
-		let rail: BtwTopicRail | undefined;
-		this.surface = createSurface(() => {
-			composer = new Composer({
-				placeholder: "Ask BTW…",
-				autocomplete: new CombinedAutocompleteProvider(
-					[...COMMANDS, ...BUILTIN_SLASH_COMMANDS.filter(cmd => cmd.name === "queue" || cmd.name === "compact")],
-					options.cwd,
-				),
-				deferSubmit: replay => this.#pasteOrder.hold(replay),
-			});
-			if (options.nativeSupports) composer.setSlots(this.#nativeStatus());
-			else {
-				rail = new BtwTopicRail({
+		this.#autocomplete = new CombinedAutocompleteProvider(
+			[...COMMANDS, ...BUILTIN_SLASH_COMMANDS.filter(cmd => cmd.name === "queue" || cmd.name === "compact")],
+			options.cwd,
+		);
+		this.#activeDraft = signal(this.#createDraft(this.#thread()));
+		this.ansiRail = options.nativeSupports
+			? undefined
+			: new BtwTopicRail({
 					rows: options.rows,
 					threads: this.#threads,
 					selected: this.#selected,
@@ -209,7 +216,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 					select: key => this.#select(key),
 					newThread: () => this.#action("new"),
 				});
-			}
+		this.surface = createSurface(() => {
 			effect(() => {
 				const key = this.#selected();
 				if (key !== undefined) untrack(() => options.loadPresentation(key));
@@ -250,31 +257,17 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 						},
 				dock: () => {
 					const approval = this.#approval();
-					return approval ? this.#confirmation(approval) : [this.#chrome, above, composer.node, below];
+					return approval ? this.#confirmation(approval) : [this.#chrome, above, this.#composer.node, below];
 				},
 				layer: () => this.#overlays.nodes(),
 			};
 		});
-		this.ansiRail = rail;
-		this.#composer = composer;
 		this.#overlays = new Overlays({
 			focused: this.surface.focused,
 			focus: node => this.surface.focus(node),
-			fallback: () => (this.#approval.peek() ? null : composer.field),
+			fallback: () => (this.#approval.peek() ? null : this.#composer.field),
 		});
-		// The surface's dynamic regions are lazy; all callbacks above run after the composer exists.
-		this.surface.focus(composer.field);
-		composer.onSubmit = text => this.#submit(text);
-		composer.addPasteHandler(paste => {
-			if (!paste.text) return this.#pasteClipboard("image");
-			const paths = extractImagePastePathsFromText(paste.text, { allowRelativeFile: true });
-			return !!paths && this.#startPaste(target => pastePaneImagePaths(paths, target.cwd, target));
-		});
-		composer.addActionHandler(action => {
-			if (action !== "interrupt") return false;
-			this.#interruptOrClear();
-			return true;
-		});
+		this.surface.focus(this.#composer.field);
 		if (options.writeRaw) {
 			this.#enhancedPaste = new EnhancedPasteController({
 				write: options.writeRaw,
@@ -285,18 +278,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 				if (!this.#disposed) this.#enhancedPaste?.enable();
 			});
 		}
-		composer.setSpaceHold(
-			options.keybindings.keysFor("app.stt.pushToTalk").map(canonicalKeyId),
-			options.dictation?.(composer),
-		);
-		this.#loadDraft();
-		this.ansiRail?.selectionChanged(this.#draftKey);
-		// Track undo, recall, typing, pasted atoms and dictation alike; the keyed editor must
-		// never persist an old draft into the newly selected thread.
-		this.#composer.addEditListener(() => {
-			this.ansiRail?.preview.set(undefined);
-			this.saveDraft(false);
-		});
+		this.ansiRail?.selectionChanged(this.#thread()?.key);
 	}
 
 	readonly #thread = (): BtwThread | undefined => {
@@ -417,50 +399,111 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		);
 	}
 
-	#draft(text = this.#composer.expandedText(), take = false): BtwPaneDraft {
-		const images = take ? this.#composer.pendingImages.splice(0) : this.#composer.pendingImages;
-		const links = take ? this.#composer.pendingImageLinks.splice(0) : this.#composer.pendingImageLinks;
+	#draft(composer: Composer, text = composer.expandedText(), take = false): BtwPaneDraft {
+		const images = take ? composer.pendingImages.splice(0) : composer.pendingImages;
+		const links = take ? composer.pendingImageLinks.splice(0) : composer.pendingImageLinks;
 		const compacted = compactImageMarkers(text, images.length);
 		const keep = compacted?.keep ?? images.map((_, index) => index);
 		return { text: compacted?.text ?? text, images: keep.map(i => images[i]!), imageLinks: keep.map(i => links[i]) };
 	}
 
-	#loadDraft(): void {
-		const thread = this.#thread();
+	#createDraft(thread: BtwThread | undefined): BtwDraftView {
+		const { options } = this;
+		const view = createRoot<BtwDraftView>(dispose => {
+			const pasteOrder = new PanePaste();
+			const composer = new Composer({
+				placeholder: thread ? "Reply in BTW…" : "Ask a side question without interrupting Main…",
+				autocomplete: this.#autocomplete,
+			});
+			composer.setSpaceHold(
+				options.keybindings.keysFor("app.stt.pushToTalk").map(canonicalKeyId),
+				options.dictation?.(composer),
+			);
+			return {
+				thread,
+				composer,
+				pasteOrder,
+				loading: false,
+				dispose: () => {
+					pasteOrder.reset();
+					composer.setSpaceHold([], undefined);
+					dispose();
+				},
+			};
+		});
+		this.#draftViews.set(thread, view);
+		const { composer } = view;
+		if (options.nativeSupports) composer.setSlots(this.#nativeStatus());
+		composer.setSubmitDeferral(replay => this.#holdDraftInput(view, replay));
+		composer.onSubmit = text => {
+			if (this.#activeDraft.peek() === view) this.#submit(view, text);
+		};
+		composer.addPasteHandler(paste => {
+			if (this.#activeDraft.peek() !== view) return false;
+			if (!paste.text) return this.#pasteClipboard("image");
+			const paths = extractImagePastePathsFromText(paste.text, { allowRelativeFile: true });
+			return !!paths && this.#startPaste(target => pastePaneImagePaths(paths, target.cwd, target));
+		});
+		composer.addActionHandler(action => {
+			if (action !== "interrupt" || this.#activeDraft.peek() !== view) return false;
+			this.#interruptOrClear();
+			return true;
+		});
+		this.#loadDraft(view);
+		composer.addEditListener(() => {
+			if (this.#activeDraft.peek() === view) this.ansiRail?.preview.set(undefined);
+			this.#saveDraft(view, false);
+		});
+		return view;
+	}
+
+	#loadDraft(view: BtwDraftView): void {
 		this.#draftGeneration++;
-		this.#draftKey = thread?.key;
-		this.#loadingDraft = true;
+		const { thread, composer } = view;
+		view.loading = true;
 		try {
-			this.#composer.setDraft(thread?.draft ?? "", thread?.draftImages);
-			if (thread) this.#composer.pendingImageLinks.splice(0, Infinity, ...thread.draftImageLinks);
-			this.#composer.setPlaceholder(thread ? "Reply in BTW…" : "Ask a side question without interrupting Main…");
-			this.#composer.relinkImages();
+			composer.setDraft(thread?.draft ?? "", thread?.draftImages);
+			if (thread) composer.pendingImageLinks.splice(0, Infinity, ...thread.draftImageLinks);
+			composer.relinkImages();
 		} finally {
-			this.#loadingDraft = false;
+			view.loading = false;
 		}
 	}
 
-	/** A model change may select a different thread or restore a rejected submission. */
+	/** Replace the visible draft without retargeting reads owned by the previous draft. */
 	syncDraft(): void {
 		if (this.#disposed) return;
 		const thread = this.#thread();
-		if (thread?.key !== this.#draftKey) {
-			const previous = this.#draftKey;
+		const previous = this.#activeDraft.peek();
+		if (thread !== previous.thread) {
+			this.#draftGeneration++;
 			this.#notice.set(undefined);
-			const draft = this.#draft();
 			this.#menu.set(undefined);
-			this.#cancelPaste();
-			this.#loadDraft();
+			batch(() => {
+				this.#overlays.closeAll();
+				const next = this.#draftViews.get(thread) ?? this.#createDraft(thread);
+				previous.composer.setDisableSubmit(true);
+				next.composer.setDisableSubmit(false);
+				this.#activeDraft.set(next);
+				if (this.surface.focused() === previous.composer.field) this.surface.focus(next.composer.field);
+			});
+			this.#saveDraft(previous);
 			this.ansiRail?.selectionChanged(thread?.key);
-			if (previous !== undefined) {
-				this.options.setDraft(previous, draft);
-				this.options.persistDraft(previous);
+		}
+		const threads = this.#threads();
+		for (const [topic, view] of this.#draftViews) {
+			if (topic && !threads.includes(topic)) {
+				this.#draftViews.delete(topic);
+				view.dispose();
 			}
 		}
 	}
 
 	restoreDraft(key: string): void {
-		if (!this.#disposed && this.#draftKey === key) this.#loadDraft();
+		if (this.#disposed) return;
+		const thread = this.#threads().find(thread => thread.key === key);
+		const view = thread && this.#draftViews.get(thread);
+		if (view) this.#loadDraft(view);
 	}
 
 	showTree(
@@ -511,26 +554,28 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		);
 		return true;
 	}
-	saveDraft(persist = true): void {
-		const key = this.#draftKey;
-		if (key === undefined || this.#loadingDraft) return;
-		this.options.setDraft(key, this.#draft());
-		if (persist) this.options.persistDraft(key);
+	saveDraft(): void {
+		this.#saveDraft(this.#activeDraft.peek());
 	}
 
-	#submit(text: string): void {
+	#saveDraft({ thread, composer, loading }: BtwDraftView, persist = true): void {
+		if (!thread || loading || !this.#threads().includes(thread)) return;
+		this.options.setDraft(thread.key, this.#draft(composer));
+		if (persist) this.options.persistDraft(thread.key);
+	}
+
+	#submit(view: BtwDraftView, text: string): void {
 		this.ansiRail?.preview.set(undefined);
-		const input = this.#draft(text, true);
-		const key = this.#draftKey;
-		const sent = this.options.submit(key, input, this.#mode);
-		if (!sent && this.#draftKey === key) {
-			this.#composer.setDraft(input.text, input.images);
-			this.#composer.pendingImageLinks.splice(0, Infinity, ...input.imageLinks);
-		} else if (sent) {
-			this.#composer.addToHistory(text);
-			// A send can synchronously select a different thread. Never clear its draft.
-			if (this.#draftKey === key) this.saveDraft();
+		const { thread, composer } = view;
+		const input = this.#draft(composer, text, true);
+		const sent = this.options.submit(thread?.key, input, this.#mode);
+		if (sent) composer.addToHistory(text);
+		else {
+			composer.setDraft(input.text, input.images);
+			composer.pendingImageLinks.splice(0, Infinity, ...input.imageLinks);
+			composer.relinkImages();
 		}
+		this.#saveDraft(view, sent);
 	}
 
 	#select(key: string): void {
@@ -552,11 +597,14 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		);
 	}
 
-	#capturePasteTarget(isPending: () => boolean): BtwPasteTarget {
-		const thread = this.#thread();
+	#capturePasteTarget(view: BtwDraftView, isPending: () => boolean): BtwPasteTarget {
+		const { composer, thread } = view;
 		const manager = thread?.conversation.sessionManager;
 		const isCurrent = () =>
-			isPending() && !this.#disposed && this.#thread() === thread && thread?.conversation.sessionManager === manager;
+			isPending() &&
+			!this.#disposed &&
+			this.#draftViews.get(thread) === view &&
+			(!thread || (this.#threads().includes(thread) && thread.conversation.sessionManager === manager));
 		return {
 			cwd: manager?.getCwd() ?? this.options.cwd,
 			isCurrent,
@@ -568,18 +616,18 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 				const attachment = sourcePath ? tagImageAttachmentSource(normalized, sourcePath, "image") : normalized;
 				const link = sourcePath ?? (manager && (await materializeImageChipLinks([attachment], manager))[0]);
 				if (!isCurrent()) return;
-				const number = this.#composer.pendingImages.length + 1;
-				this.#composer.insertAtom(this.#composer.chipLabel("image", number), formatVisionMarker("image", number), {
+				const number = composer.pendingImages.length + 1;
+				composer.insertAtom(composer.chipLabel("image", number), formatVisionMarker("image", number), {
 					kind: "image",
 					image: attachment,
 					link,
 				});
-				this.saveDraft();
+				this.#saveDraft(view);
 			},
 			pasteText: text => {
 				if (!isCurrent()) return;
-				this.#composer.insertText(text);
-				this.saveDraft();
+				composer.insertText(text);
+				this.#saveDraft(view);
 			},
 			showError: error => {
 				if (isCurrent()) this.options.showError(error);
@@ -607,8 +655,9 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 
 	#startPaste(work: (target: BtwPasteTarget) => Promise<unknown>): boolean {
 		if (!this.#acceptsPaste()) return false;
-		const { ready, isPending, finish } = this.#pasteOrder.begin();
-		const target = this.#capturePasteTarget(isPending);
+		const view = this.#activeDraft.peek();
+		const { ready, isPending, finish } = view.pasteOrder.begin();
+		const target = this.#capturePasteTarget(view, isPending);
 		void (async () => {
 			if (ready) await ready;
 			if (target.isCurrent()) await work(target);
@@ -624,8 +673,9 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 
 	#beginEnhancedPaste(): EnhancedPasteDelivery | undefined {
 		if (!this.#acceptsPaste()) return undefined;
-		const reservation = this.#pasteOrder.begin();
-		const target = this.#capturePasteTarget(reservation.isPending);
+		const view = this.#activeDraft.peek();
+		const reservation = view.pasteOrder.begin();
+		const target = this.#capturePasteTarget(view, reservation.isPending);
 		return {
 			...reservation,
 			acceptsHtml: true,
@@ -651,7 +701,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 	}
 
 	#cancelPaste(): void {
-		this.#pasteOrder.reset();
+		for (const view of this.#draftViews.values()) view.pasteOrder.reset();
 		this.#enhancedPaste?.cancel();
 	}
 
@@ -704,6 +754,12 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			},
 			error => this.options.showError(`Failed to open external editor: ${String(error)}`),
 		);
+	}
+
+	#holdDraftInput(view: BtwDraftView, replay: () => void): boolean {
+		return view.pasteOrder.hold(() => {
+			if (!this.#disposed && this.#activeDraft.peek() === view) replay();
+		});
 	}
 
 	async approve(title: string, summary: string, signal?: AbortSignal): Promise<boolean> {
@@ -881,7 +937,11 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 				return this.onKey(key);
 			}
 		}
-		if ((event.type === "key" || event.type === "paste") && this.#acceptsPaste() && this.#pasteOrder.hold(replay))
+		if (
+			(event.type === "key" || event.type === "paste") &&
+			this.#acceptsPaste() &&
+			this.#holdDraftInput(this.#activeDraft.peek(), replay)
+		)
 			return true;
 		if (event.type === "key") return this.onKey(event.key);
 		return event.type === "paste" && (this.#approval.peek() !== undefined || this.#menu.peek() !== undefined);
@@ -1118,16 +1178,24 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		);
 	}
 
+	pendingPasteThreads(): ReadonlySet<BtwThread> {
+		const threads = new Set<BtwThread>();
+		for (const { thread, pasteOrder } of this.#draftViews.values()) {
+			if (thread && pasteOrder.pending) threads.add(thread);
+		}
+		return threads;
+	}
+
 	readonly dispose = (): void => {
 		if (this.#disposed) return;
 		this.saveDraft();
 		this.#disposed = true;
-		this.#pasteOrder.reset();
+		for (const view of this.#draftViews.values()) view.dispose();
+		this.#draftViews.clear();
 		this.#enhancedPaste?.disable();
 		this.#lifetime.abort();
 		this.ansiRail?.dispose();
 		this.#overlays.closeAll();
-		this.#composer.setSpaceHold([], undefined);
 	};
 }
 
