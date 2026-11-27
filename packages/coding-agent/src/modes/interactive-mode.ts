@@ -1845,8 +1845,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#eventBus?: EventBus;
 	#subagentEventBus?: EventBus;
 	#eventBusUnsubscribers: Array<() => void> = [];
-	/** Mirror of `tui.mouse`. */
-	#mouseCapture = false;
 	#linkBrowser: { replies: Signal<readonly LinkReply[]>; handle: OverlayHandle } | undefined;
 	#observerUiSyncTimer?: NodeJS.Timeout;
 	/** Feeds the dock tray; idle unless a native host advertises `tray`. */
@@ -1965,10 +1963,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.#eventBusUnsubscribers.push(onDownloadActivity(activity => this.hud.progress.downloads.update(activity)));
 		applyFileLinkSetting();
-		this.#mouseCapture = cfgTuiMouse.get(this.settings);
 		this.#eventBusUnsubscribers.push(
 			cfgTuiMouse.listen(this.settings, on => {
-				this.#mouseCapture = on;
 				this.shell.setInlineMouse(on ? "any" : "off");
 				this.syncExtensionLinks();
 			}),
@@ -2509,7 +2505,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#appearanceRefreshDeadline = 0;
 			untrack(() => this.shell.host?.replayHistory());
 		});
-		this.shell.setInlineMouse(this.#mouseCapture ? "any" : "off");
+		this.shell.setInlineMouse(cfgTuiMouse.get(this.settings) ? "any" : "off");
 		// Tern routes link clicks back once it lists `links`: follow it as it comes and goes.
 		this.#effect(() => {
 			this.shell.native();
@@ -4314,7 +4310,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const schemes = this.viewSession.extensionRunner?.getLinkSchemes() ?? [];
 		if (schemes.length === 0) return false;
 		if (this.shell.native()) return this.shell.host?.feature("links") === true;
-		return this.#mouseCapture || this.keybindings.keysFor("app.links.hint").length > 0;
+		return cfgTuiMouse.get(this.settings) || this.keybindings.keysFor("app.links.hint").length > 0;
 	}
 
 	/** Re-evaluate link routing (mouse capture, native rendering, bindings, schemes changed). */
@@ -4341,6 +4337,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#onTranscriptSelect(href: string): void {
+		if (!cfgTuiMouse.get(this.settings)) return;
 		const colon = href.indexOf(":");
 		if (colon <= 0 || !this.#linkSchemes.includes(href.slice(0, colon).toLowerCase())) return;
 		this.#activateLink(href, this.viewSession.extensionRunner);

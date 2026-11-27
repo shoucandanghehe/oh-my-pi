@@ -8,15 +8,15 @@ import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extens
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { cfgExtensionAssistantTextRenderers } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { cfgTuiMouse, cfgTuiScreen } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { jsx, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { createSurface, jsx, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal, transcriptText } from "./helpers/mode-terminal";
 
@@ -360,6 +360,41 @@ describe("inline click-to-focus geometry", () => {
 		clickLabel("the docs");
 		clickLabel("the details");
 		await firstActivation;
+		expect(activated).toEqual(["demo:open/7"]);
+	});
+
+	it("leaves extension links for the hint key when split fullscreen still reports clicks with tui.mouse off", async () => {
+		cfgTuiScreen.set(mode.settings, "fullscreen");
+		cfgTuiMouse.set(mode.settings, true);
+		const { activated, firstActivation } = installDemoLinkExtension();
+		await start();
+		expect(
+			mode.shell.host?.ansiWorkspace?.open("other", () => ({ surface: createSurface(() => ({})) }), {
+				target: "main",
+				edge: "right",
+				focus: false,
+				label: "Other",
+			}),
+		).toBe(true);
+		await showReply("Open [the details](demo:open/7) now.", "the details");
+
+		const click = () => {
+			const y = screenRow("the details");
+			const x = term.screen()[y]!.indexOf("the details");
+			const press = term.engine.encodeMouse({ x, y, button: "left", action: "press" });
+			const release = term.engine.encodeMouse({ x, y, button: "left", action: "release" });
+			expect(press).not.toBe("");
+			term.feed(press);
+			term.feed(release);
+		};
+		click();
+		await firstActivation;
+
+		cfgTuiMouse.set(mode.settings, false);
+		await term.settle();
+		expect(session.extensionRunner?.getUIContext()?.getLinkClicksAvailable()).toBe(true);
+		click();
+		await term.settle();
 		expect(activated).toEqual(["demo:open/7"]);
 	});
 
