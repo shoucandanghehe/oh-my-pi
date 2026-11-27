@@ -186,6 +186,22 @@ describe("extension hooks", () => {
 	});
 });
 
+test("a pane placeholder clears on focus without hiding a composer notice", () => {
+	const { composer } = make({ placeholder: "Message Worker", hideFocusedPlaceholder: true });
+	const term = createTestTerminal(() => ({ dock: composer.node }), { columns: 40, rows: 8 });
+	try {
+		term.focus(null);
+		expect(term.screen().join("\n")).toContain("Message Worker");
+		term.focus(composer.field);
+		expect(term.screen().join("\n")).not.toContain("Message Worker");
+		composer.setNotice("Agent was interrupted");
+		term.render();
+		expect(term.screen().join("\n")).toContain("Agent was interrupted");
+	} finally {
+		term.dispose();
+	}
+});
+
 test("undo: typing is one step per word and its blanks; ctrl+- undoes it", () => {
 	const { composer, type } = make();
 	type("one two", "\x1f");

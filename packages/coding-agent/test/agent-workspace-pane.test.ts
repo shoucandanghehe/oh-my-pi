@@ -20,6 +20,13 @@ import type { ExtensionPresentationSource } from "../src/extensibility/extension
 import { AgentPaneDraft, type AgentWorkspaceSurface, mountAgentWorkspacePane } from "../src/modes/agent-workspace-pane";
 import { NativeAgentPanes } from "../src/modes/controllers/native-agent-panes";
 import type { NativeWorkspaceView } from "../src/modes/native-workspace/workspace";
+import {
+	cfgStatusLineCompactThinkingLevel,
+	cfgStatusLineLeftSegments,
+	cfgStatusLinePreset,
+	cfgStatusLineRightSegments,
+	cfgStatusLineSegmentOptions,
+} from "../src/modes/settings";
 import { type AgentRef, AgentRegistry } from "../src/registry/agent-registry";
 import { AgentSession } from "../src/session/agent-session";
 import type { AgentViewSession } from "../src/session/agent-session-handle";
@@ -249,6 +256,7 @@ function workspaceAgent(
 	});
 	return {
 		prompts,
+		settings,
 		copied,
 		setStatus(key: string, text: string) {
 			statuses.set(key, text);
@@ -473,6 +481,11 @@ test("native agent pane scrolls its empty transcript and edits rather than sendi
 
 test("agent transcript controls copy and retry only that pane, beside its own model and extension status", async () => {
 	const first = workspaceAgent("CopyAgent", { assistant: answer("partial agent answer", "fixture failure") });
+	cfgStatusLinePreset.set(first.settings, "custom");
+	cfgStatusLineLeftSegments.set(first.settings, ["model"]);
+	cfgStatusLineRightSegments.set(first.settings, ["context_pct"]);
+	cfgStatusLineSegmentOptions.set(first.settings, { model: { showThinkingLevel: true } });
+	cfgStatusLineCompactThinkingLevel.set(first.settings, false);
 	const second = workspaceAgent("OtherAgent");
 	second.setStatus("hook", "other agent hook");
 	const left = await first.mount();
@@ -496,6 +509,13 @@ test("agent transcript controls copy and retry only that pane, beside its own mo
 		expect(status).toContain("25.0%");
 		expect(status).toContain("copy agent hook");
 		expect(status).not.toContain("other agent hook");
+
+		cfgStatusLineRightSegments.set(first.settings, []);
+		await Promise.resolve();
+		left.refresh();
+		const updated = JSON.stringify(left.doc.shape("dock"));
+		expect(updated).toContain("model-CopyAgent");
+		expect(updated).not.toContain("25.0%");
 	} finally {
 		left.close();
 		right.close();
@@ -542,6 +562,7 @@ test("a live worktree and a parked journal resolve the same relative reply link 
 		expect(JSON.stringify(live.doc.shape("main"))).not.toContain(parkedPath);
 		expect(JSON.stringify(parked.doc.shape("main"))).not.toContain(livePath);
 		expect(JSON.stringify(parked.doc.shape("dock"))).toContain("no live session");
+		expect(parked.doc.nodes.get(parked.doc.focus!)?.p.placeholder).toBe("Message parked");
 
 		parked.type("/tr");
 		await waitFor(() => {
