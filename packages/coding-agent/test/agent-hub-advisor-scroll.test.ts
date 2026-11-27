@@ -15,6 +15,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
@@ -233,6 +234,50 @@ describe("AgentTranscriptViewer", () => {
 		expect(body.match(/RACEMARK/g)?.length ?? 0).toBe(1);
 	});
 
+	it("shows large parked transcripts in batches and resumes from a split UTF-8 record", async () => {
+		vi.useRealTimers();
+		const content = "x".repeat(8_000);
+		const ids = Array.from({ length: 300 }, (_, i) => `user-${i}`);
+		const file = localFile(HEADER + ids.map(id => userLine(id, content)).join(""));
+		const trailing = Buffer.from(userLine("trailing", "🧪 completed"));
+		const split = trailing.indexOf(Buffer.from("🧪")) + 2;
+		fs.appendFileSync(file, trailing.subarray(0, split));
+		const model = new AgentTranscriptViewerModel({
+			transcript: agentTranscriptSource,
+			agentId: "advisor",
+			registry: { get: () => ({ kind: "advisor", status: "parked", sessionFile: file }) },
+			terminalRows: () => 24,
+			expandKeys: [],
+			hubKeys: [],
+			onClose: () => {},
+			onHubClose: () => {},
+		});
+		const first = Promise.withResolvers<readonly string[]>();
+		const finished = Promise.withResolvers<void>();
+		const stop = createRoot(dispose => {
+			effect(() => {
+				const rows = model.blocks();
+				if (rows.length > 0) first.resolve(rows.map(block => block.id));
+				if (rows.at(-1)?.id === ids.at(-1)) finished.resolve();
+			});
+			return dispose;
+		});
+		try {
+			expect(model.blocks.peek()).toEqual([]);
+			const batch = await first.promise;
+			expect(batch[0]).toBe(ids[0]!);
+			expect(batch).not.toContain(ids.at(-1)!);
+			await finished.promise;
+			expect(model.blocks.peek().map(block => block.id)).toEqual(ids);
+			fs.appendFileSync(file, trailing.subarray(split));
+			model.poll();
+			expect(model.blocks.peek().at(-1)).toMatchObject({ kind: "user", id: "trailing", text: "### 🧪 completed" });
+		} finally {
+			stop();
+			model.dispose();
+		}
+	});
+
 	it("reloads a rewrite that keeps the file size and mtime within a few idle polls", async () => {
 		const file = localFile(`${LONG}${userLine("same", "OLDMARKER")}`);
 		const original = fs.statSync(file);
@@ -240,12 +285,16 @@ describe("AgentTranscriptViewer", () => {
 		expect(text(viewer)).toContain("OLDMARKER");
 		fs.writeFileSync(file, `${LONG}${userLine("same", "NEWMARKER")}`);
 		fs.utimesSync(file, original.atime, original.mtime);
-		const readFile = vi.spyOn(fs.promises, "readFile");
+		const visit = vi.spyOn(agentTranscriptSource, "visitEntries");
 		vi.advanceTimersByTime(250 * 5);
-		expect(readFile).toHaveBeenCalledTimes(1);
-		await readFile.mock.results[0]!.value;
+		expect(text(viewer)).toContain("OLDMARKER");
+		const reload = visit.mock.results[0];
+		if (!reload) throw new Error("the changed transcript did not begin reloading after five idle polls");
+		await reload.value;
 		await settleRemoteRefresh();
-		expect(text(viewer)).toContain("NEWMARKER");
+		const body = text(viewer);
+		expect(body).toContain("NEWMARKER");
+		expect(body).not.toContain("OLDMARKER");
 	});
 
 	it("preserves a partial trailing line through the full rebuild so the completion lands on the next poll", () => {
