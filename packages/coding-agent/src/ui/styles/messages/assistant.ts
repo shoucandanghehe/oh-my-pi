@@ -23,7 +23,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
-import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
+import { markdownTableWidths, routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import {
 	type MarkdownLook,
 	markdownLook,
@@ -155,6 +155,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		codeIndent: thinking ? undefined : 0,
 		textStyle,
 		stream: props.stream === true,
+		tableWidths: markdownTableWidths(child, props.stream === true),
 		hyperlinks,
 		linkTarget: links?.size
 			? href => {
@@ -174,7 +175,10 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		});
 		frame = { rows, stable: frame.stable, ...(hits.length > 0 ? { hits } : {}) };
 	}
-	if (cacheable) child[kCompleted] = { source, width, theme, paddingX, hyperlinks, textStyle, schemes, look, frame };
+	if (cacheable) {
+		if (!child[kCompleted]) child.onDispose(() => delete child[kCompleted]);
+		child[kCompleted] = { source, width, theme, paddingX, hyperlinks, textStyle, schemes, look, frame };
+	}
 	return frame;
 }
 
