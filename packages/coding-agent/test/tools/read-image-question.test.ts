@@ -43,7 +43,7 @@ interface SessionOptions {
 	/** Model the `vision` role names; defaults to the active model. */
 	vision?: ResponsesModel;
 	/** Explicit `vision` role selector, replacing the default one. */
-	visionRole?: string;
+	visionRole?: string | false;
 	activeModel?: ResponsesModel;
 	availableModels?: ResponsesModel[];
 	settings?: Record<string, unknown>;
@@ -55,7 +55,8 @@ function createSession(options: SessionOptions = {}): ToolSession {
 	const vision = options.vision ?? activeModel;
 	const settings = Settings.isolated(options.settings);
 	cfgImagesNoAutoResize.set(settings, true);
-	settings.setModelRole("vision", options.visionRole ?? `${vision.provider}/${vision.id}`);
+	if (options.visionRole !== false)
+		settings.setModelRole("vision", options.visionRole ?? `${vision.provider}/${vision.id}`);
 	const session: ToolSession = {
 		cwd: testDir,
 		hasUI: false,
@@ -150,6 +151,48 @@ describe("read image questions", () => {
 		const parts = sentParts(stub.calls);
 		expect(parts[0]?.type).toBe("image");
 		expect(parts[1]).toEqual({ type: "text", text: "What text is visible?" });
+	});
+
+	it("returns the original pixels instead of asking the default model when the active model can see", async () => {
+		const stub = completion(null);
+		const session = createSession({
+			visionRole: false,
+			availableModels: [visionModel, reasoningVisionModel],
+		});
+		session.settings.setModelRole("default", `${reasoningVisionModel.provider}/${reasoningVisionModel.id}`);
+		const result = await new ReadTool(session, stub.fn).execute("call", {
+			path: `${imagePath}?q=Describe the image`,
+		});
+		expect(result.content).toContainEqual({ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" });
+		expect(stub.calls).toHaveLength(0);
+	});
+
+	it("honors a configured vision role for a question even when the active model can see", async () => {
+		const stub = completion("Separate visual opinion");
+		const session = createSession({
+			activeModel: visionModel,
+			vision: reasoningVisionModel,
+			availableModels: [visionModel, reasoningVisionModel],
+		});
+		const result = await new ReadTool(session, stub.fn).execute("call", {
+			path: `${imagePath}?q=Describe the image`,
+		});
+		expect(result.content).toEqual([{ type: "text", text: "Separate visual opinion" }]);
+		expect(stub.calls[0]?.[0]).toBe(reasoningVisionModel);
+	});
+
+	it("answers through a separate request when the active model cannot see tool-result images", async () => {
+		const stub = completion("Detected a rectangle");
+		const session = createSession({
+			activeModel: { ...visionModel, toolResultInput: ["text"] },
+			vision: visionModel,
+			visionRole: false,
+		});
+		const result = await new ReadTool(session, stub.fn).execute("call", {
+			path: `${imagePath}?q=Describe the image`,
+		});
+		expect(result.content).toEqual([{ type: "text", text: "Detected a rectangle" }]);
+		expect(stub.calls).toHaveLength(1);
 	});
 
 	it("answers questions about attachment URLs and rasters behind a JSON backup suffix", async () => {
@@ -279,7 +322,7 @@ describe("read image questions", () => {
 	});
 
 	it("answers with an SDK model and its credential without a model registry", async () => {
-		const session = createSession({ settings: { "images.questionRouting": "active" } });
+		const session = createSession({ visionRole: false, settings: { "images.questionRouting": "active" } });
 		session.modelRegistry = undefined;
 		session.getApiKey = model => {
 			expect(model).toBe(visionModel);
