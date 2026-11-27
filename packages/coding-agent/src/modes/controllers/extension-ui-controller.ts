@@ -269,7 +269,10 @@ export class ExtensionUiController {
 			searchSelect: (title, source, dialogOptions) => this.showSearchSelector(title, source, dialogOptions),
 			confirm: (title, message, dialogOptions) => this.showHookConfirm(title, message, dialogOptions),
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
+			askDialogCapabilities: Object.freeze({ allowCustomInput: true }),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
+			localAskDialog: (questions, dialogOptions) =>
+				this.#showLocalAskDialog(normalizeDialogQuestions(questions), dialogOptions?.signal, dialogOptions),
 			formDialog: (html, dialogOptions) => this.showFormDialog(html, dialogOptions),
 			declinableFormDialog: (html, dialogOptions) => this.showDeclinableFormDialog(html, dialogOptions),
 			approve: (prompt, dialogOptions) => this.showCollabAwareApproval(prompt, dialogOptions),
@@ -1432,7 +1435,7 @@ export class ExtensionUiController {
 		);
 		const originalByDisplay = new Map(question.options.map((option, index) => [displayLabels[index]!, option.label]));
 		const displayQuestion = sanitizeCarriageReturns(question.question);
-		const baseOptions: CollabUiSelectItem[] = question.options.map((option, index) =>
+		const options: CollabUiSelectItem[] = question.options.map((option, index) =>
 			option.description?.trim()
 				? {
 						label: displayLabels[index]!,
@@ -1440,6 +1443,11 @@ export class ExtensionUiController {
 					}
 				: displayLabels[index]!,
 		);
+		const allowCustomInput = question.allowCustomInput !== false;
+		if (allowCustomInput) options.push(ASK_OTHER_OPTION);
+		// Next is always offered: an empty answer is the guest's to give, as in the local dialog.
+		if (question.multi) options.push(ASK_NEXT_OPTION);
+		options.push(ASK_CHAT_OPTION);
 		const markableCount = question.options.length;
 		const recommended =
 			typeof question.recommended === "number" && Number.isInteger(question.recommended) ? question.recommended : 0;
@@ -1449,8 +1457,7 @@ export class ExtensionUiController {
 				? {
 						kind: "select",
 						title: displayQuestion,
-						// Next is always offered: an empty answer is the guest's to give, as in the local dialog.
-						options: [...baseOptions, ASK_OTHER_OPTION, ASK_NEXT_OPTION, ASK_CHAT_OPTION],
+						options,
 						selectionMarker: "checkbox",
 						checkedIndices: question.options.flatMap((option, index) =>
 							selected.has(option.label) ? [index] : [],
@@ -1461,7 +1468,7 @@ export class ExtensionUiController {
 				: {
 						kind: "select",
 						title: displayQuestion,
-						options: [...baseOptions, ASK_OTHER_OPTION, ASK_CHAT_OPTION],
+						options,
 						initialIndex,
 						selectionMarker: "radio",
 						markableCount,
@@ -1471,7 +1478,7 @@ export class ExtensionUiController {
 			if (choice.kind !== "answered") return choice;
 			if (choice.value === ASK_CHAT_OPTION) return { kind: "answered", value: "chat" };
 			if (question.multi && choice.value === ASK_NEXT_OPTION) break;
-			if (choice.value === ASK_OTHER_OPTION) {
+			if (allowCustomInput && choice.value === ASK_OTHER_OPTION) {
 				const input = await this.#requestGuestAsk(
 					host,
 					{
