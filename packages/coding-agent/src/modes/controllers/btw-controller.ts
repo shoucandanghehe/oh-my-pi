@@ -29,7 +29,7 @@ import {
 	type BtwTurnStart,
 	patchLatestBtwTurn,
 	renderBtwSteerPrompt,
-	runBtwTurn,
+	runEphemeralBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
@@ -2963,7 +2963,7 @@ export class BtwController {
 				signal: request.abortController.signal,
 			};
 			const result = request.span
-				? await runBtwTurn(request.session, {
+				? await runEphemeralBtwTurn(request.session, {
 						...options,
 						working: true,
 						replay: this.#replays.get(request.record.id),

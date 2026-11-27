@@ -29,6 +29,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { BtwSessionStore } from "@oh-my-pi/pi-coding-agent/session/btw-session-store";
+import type { BtwTurnOptions } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
@@ -61,18 +62,12 @@ import { keyEvent } from "../../helpers/input-harness";
 import { nativeShell } from "../../helpers/native-shell";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
-interface TurnArgs {
-	promptText: string;
-	promptImages?: ImageContent[];
-	onTextDelta?: (delta: string) => void;
-	signal?: AbortSignal;
-}
 interface TurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
 	messages: Message[];
 }
-type Turn = Mock<(args: TurnArgs) => Promise<TurnResult>>;
+type Turn = Mock<(args: BtwTurnOptions) => Promise<TurnResult>>;
 type Session = InteractiveModeContext["session"];
 type Ctx = InteractiveModeContext & {
 	setTestLeafId(nextLeafId: string | null): void;
@@ -93,16 +88,33 @@ const failing = (): Turn =>
 /** A turn held open until the test resolves `pending`. */
 function held() {
 	const pending = Promise.withResolvers<TurnResult>();
-	return { pending, turn: vi.fn((_args: TurnArgs) => pending.promise) as Turn };
+	return { pending, turn: vi.fn((_args: BtwTurnOptions) => pending.promise) as Turn };
 }
 
-function fakeSession(runEphemeralTurn: Turn, extra: object = {}): Session {
-	return Object.assign(
+type FakeSession = Session & {
+	queuedMessages: unknown[];
+	emit(event: { type: string; message?: unknown }): void;
+};
+
+function fakeSession(runEphemeralTurn: Turn, extra: object = {}): FakeSession {
+	const listeners = new Set<(event: { type: string; message?: unknown }) => void>();
+	const queuedMessages: unknown[] = [];
+	const session = Object.assign(
 		{
 			model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 			isStreaming: false,
-			messages: [],
+			messages: [] as Message[],
 			runEphemeralTurn,
+			runBtwTurn: runEphemeralTurn,
+			subscribe(listener: (event: { type: string; message?: unknown }) => void) {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+			emit(event: { type: string; message?: unknown }) {
+				for (const listener of Array.from(listeners)) listener(event);
+			},
+			queuedMessages,
+			isQueuedMessage: (message: unknown) => queuedMessages.includes(message),
 			/** A `btw → main` message reaches the same `prompt` mock, its type in the options. */
 			promptCustomMessage(
 				this: { prompt?: (text: unknown, options?: object) => Promise<boolean>; isStreaming?: boolean },
@@ -580,7 +592,7 @@ describe("BtwController", () => {
 		await drain();
 
 		expect(turn).toHaveBeenCalledTimes(2);
-		expect(turn.mock.calls[1]?.[0].promptText).toContain("More?");
+		expect(turn.mock.calls[1]?.[0].question).toBe("More?");
 		// The same note carries the follow-up; no second note.
 		expect(notesIn(ctx.shell).map(each => each.block)).toEqual([note.block]);
 		expect(note.text()).toContain("More?");
@@ -681,7 +693,7 @@ describe("BtwController", () => {
 
 	it("shows an error message when no model is configured", async () => {
 		const turn = answering();
-		const { ctx } = await ask({ session: { model: undefined, runEphemeralTurn: turn } as unknown as Session });
+		const { ctx } = await ask({ session: { model: undefined, runBtwTurn: turn } as unknown as Session });
 		expect(turn).not.toHaveBeenCalled();
 		expect(ctx.showError).toHaveBeenCalled();
 	});
@@ -796,7 +808,7 @@ describe("BtwController", () => {
 			await drain();
 			await controller.flush();
 
-			expect(turn.mock.calls[0]?.[0].promptText).toContain(template);
+			expect(turn.mock.calls[0]?.[0].question).toBe(template);
 			const saved = (await BtwHistoryStore.open(manager.getArtifactsDir()!)).getRecords();
 			expect(saved.map(record => [record.title, record.question])).toEqual([["/sitrep", template]]);
 			const inline = inlineText(ctx.shell, 100);
@@ -880,7 +892,7 @@ describe("BtwController", () => {
 			messages: [message],
 		}));
 		const { ctx, controller } = await ask({ turn, images: [screenshot] });
-		expect(turn.mock.calls[0]?.[0].promptImages).toEqual([screenshot]);
+		expect(turn.mock.calls[0]?.[0].images).toEqual([screenshot]);
 
 		expect(controller.canBranch()).toBe(true);
 		expect(await controller.handleBranch()).toBe(true);
@@ -1087,7 +1099,7 @@ describe("BtwController secret names", () => {
 });
 
 describe("BtwController while working", () => {
-	type SpanTurnArgs = TurnArgs & { history?: readonly unknown[] };
+	type SpanTurnArgs = Parameters<Session["runEphemeralTurn"]>[0];
 	type MainPrompt = (text: string, options?: { onPromptAdmitted?: () => void }) => Promise<boolean>;
 
 	/** Main's `prompt`: every send is admitted as a steer. */
@@ -1142,6 +1154,8 @@ describe("BtwController while working", () => {
 		let rich: RichText = [];
 		return {
 			pendingImages: [] as ImageContent[],
+			pendingAudios: [],
+			pendingAudioLinks: [],
 			pendingImageLinks: [] as (string | undefined)[],
 			tabIdle: () => flattenRichText(rich).length === 0,
 			richText: () => rich,
@@ -2328,12 +2342,12 @@ describe("BtwController inject", () => {
 		const session = injectSession(steeringTurn(), options.prompt, options.extra);
 		const settings = options.inject === false ? { "btw.inject": false } : {};
 		const fixture = await ask({ session, settings, native: options.native, question });
-		return { ...fixture, turn: session.runEphemeralTurn as unknown as Turn, session };
+		return { ...fixture, turn: session.runBtwTurn as unknown as Turn, session };
 	}
 
 	it("by default, offers actionable steers and sends the block verbatim and unexpanded, exactly once", async () => {
 		const { ctx, controller, turn, session } = await steer();
-		expect(turn.mock.calls[0]?.[0].promptText).toContain("<inject>");
+		expect(turn.mock.calls[0]?.[0].inject).toBe(true);
 		expect(shown(ctx)).toContain(BTW_INJECT_LABEL);
 		expect(shown(ctx)).not.toContain("<inject>");
 
@@ -2401,17 +2415,20 @@ describe("BtwController inject", () => {
 
 	it("with btw.inject off or as a collab guest (/btw refused: turns run on the host), neither asks for a block nor sends one", async () => {
 		const off = await steer({ inject: false });
-		const guest = injectSession(steeringTurn());
+		const checkpointed = steeringTurn();
+		const runEphemeralTurn = vi.fn(async (_args: { promptText: string }) => reply(steeringReply));
+		const guest = injectSession(checkpointed, undefined, { runEphemeralTurn });
 		const guestCtx = Object.assign(makeCtx(guest, { "btw.inject": true }), { collabGuest: {} });
 		const guestController = track(new BtwController(guestCtx));
 		await guestController.start(question);
 		await drain();
 
-		expect(off.turn.mock.calls[0]?.[0].promptText).not.toContain("<inject>");
-		expect(guest.runEphemeralTurn).not.toHaveBeenCalled();
-		for (const { controller, session, ctx } of [
+		expect(off.turn.mock.calls[0]?.[0].inject).toBe(false);
+		expect(runEphemeralTurn).not.toHaveBeenCalled();
+		expect(checkpointed).not.toHaveBeenCalled();
+		for (const { ctx, controller, session } of [
 			off,
-			{ controller: guestController, session: guest, ctx: guestCtx },
+			{ ctx: guestCtx, controller: guestController, session: guest },
 		]) {
 			expect(shown(ctx)).not.toContain(BTW_INJECT_LABEL);
 			expect(controller.handleInject()).toBe(false);
@@ -2427,7 +2444,7 @@ describe("BtwController inject", () => {
 		await controller.start("What is the worker doing?");
 		await drain();
 
-		expect(focusedTurn.mock.calls[0]?.[0].promptText).not.toContain("<inject>");
+		expect(focusedTurn.mock.calls[0]?.[0].inject).toBe(false);
 		expect(controller.handleInject()).toBe(false);
 		expect(main.prompt).not.toHaveBeenCalled();
 	});

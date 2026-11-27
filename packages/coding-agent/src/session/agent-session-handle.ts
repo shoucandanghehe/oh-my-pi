@@ -58,6 +58,7 @@ import type {
 import type { BlobPutOptions, BlobPutResult } from "./blob-store";
 import type { PendingColdCompaction } from "./compaction/types";
 import type { BtwTurnOptions } from "./btw-turn";
+import type { EphemeralTurnResult as BtwTurnResult } from "./ephemeral-conversation";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
 import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
@@ -519,6 +520,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	spotlightAccessProbe?(): Promise<void> | undefined;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
+	/** Run a read-only BTW history turn over frozen context on the owning thread. */
+	runBtwTurn(args: BtwTurnOptions): Promise<BtwTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */
 	ephemeralMaxTokensPreservesRequest(): boolean;
 	/** Export the transcript to HTML; returns the written path. */

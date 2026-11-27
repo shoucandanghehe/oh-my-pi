@@ -548,6 +548,7 @@ import {
 } from "./exit-diagnostics";
 import { BtwExtensionRuntime } from "./btw-extension-runtime";
 import { type BtwTurnOptions, runCheckpointedBtwTurn } from "./btw-turn";
+import type { EphemeralTurnResult as BtwTurnResult } from "./ephemeral-conversation";
 import type { BtwPromotionLifecycle, BtwPromotionRequest } from "./btw-thread";
 import {
 	EphemeralConversation,
@@ -18520,7 +18521,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Run a checkpointed BTW turn on the session that owns its context and tools. */
-	runBtwTurn(args: BtwTurnOptions): Promise<EphemeralTurnResult> {
+	runBtwTurn(args: BtwTurnOptions): Promise<BtwTurnResult> {
 		return runCheckpointedBtwTurn(this, args);
 	}
 	/**
