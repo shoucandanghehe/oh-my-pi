@@ -526,9 +526,7 @@ export class TermBackend {
 					surface,
 					isPrompt,
 					env: this.#env,
-					get copySelection() {
-						return options.copySelection ?? (split.peek() ? copyOsc52 : undefined);
-					},
+					copySelection: options.copySelection ?? copyOsc52,
 					acceptsPointer: () => {
 						const input = split.peek() ? this.#workspace.pane(id)?.input : this.#inlineInput;
 						return this.#running && this.#pointerFocused && surface.layer() === input?.layer;
@@ -794,7 +792,7 @@ export class TermBackend {
 	 * Every height change repaints the subtree, so the painter's last run is the block composed on
 	 * screen.
 	 */
-	#paintDock(surface: Surface, width: number, height: number): Block[] {
+	#paintDock(surface: Surface, width: number, height: number): { node: UiNode; block: Block }[] {
 		const nodes = surface.dock();
 		const blocks = nodes.map(node => this.#paint(node, width, this.#dockFit.get(node)?.height));
 		let total = blocks.reduce((sum, block) => sum + block.rows.length, 0);
@@ -822,7 +820,7 @@ export class TermBackend {
 			total += next.rows.length - block.rows.length;
 			blocks[i] = next;
 		}
-		return blocks;
+		return blocks.map((block, i) => ({ node: nodes[i]!, block }));
 	}
 
 	/** History must be written again: the next frame prepares a replay (a batch not yet written is dropped). */
@@ -1079,7 +1077,7 @@ export class TermBackend {
 		let dockRows = 0;
 		/** Dock rows drawn over the transcript (a completion popup): they take no room from `main`. */
 		let covering = 0;
-		for (const block of this.#paintDock(surface, width, height)) {
+		for (const { block } of this.#paintDock(surface, width, height)) {
 			dock.push({ block, top: dockRows, left: 0 });
 			dockRows += block.rows.length;
 			covering += Math.min(block.covering ?? 0, block.rows.length);
@@ -1650,9 +1648,9 @@ export class TermBackend {
 			}
 		}
 		if (!pointer || cover) return;
-		if (pane && !input.layer.length && mouse.action === "press" && mouse.button === "right") {
+		if (!input.layer.length && mouse.action === "press" && mouse.button === "right") {
 			if (pointer.copySelection()) pointer.resetPointer();
-			else pane.mount.onPasteRequest?.();
+			else (pane ?? this.#workspace.main).mount.onPasteRequest?.();
 			return;
 		}
 		pointer.pointerInput(contentMouse, viewportRow);
