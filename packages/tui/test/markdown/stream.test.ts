@@ -37,6 +37,22 @@ const DOCUMENTS = [
 	"Report follows.\n\n```\n## Summary\n\n| a | b |\n|---|---|\n| 1 | 2 |",
 ];
 
+it("keeps a streamed table's columns after it settles and finalizes", () => {
+	const header = "Intro.\n\n| Key | Value |\n| --- | --- |\n| a | b |\n";
+	const tableWidths = new Map<string, Map<number, readonly number[]>>();
+	const rows = (text: string, streaming: boolean) =>
+		plainRows(renderMarkdownFrame(text, 60, { ...stream, stream: streaming, tableWidths }).rows);
+	const first = rows(`${header}| a`, true);
+	const final = `${header}| abcdefghijk | b |\n\nNext paragraph`;
+	const narrower = " ┌─────┬───────┐";
+	expect(first).toContain(narrower);
+	expect(rows(final, true)).toContain(narrower);
+	const completed = rows(final, false);
+	expect(completed).toContain(narrower);
+	for (const part of ["abc", "def", "ghi", "jk"]) expect(completed.join("\n")).toContain(part);
+	expect(plainRows(renderMarkdownFrame(final, 60, { ...stream, stream: false }).rows)).not.toContain(narrower);
+});
+
 describe("stable prefix", () => {
 	const cases = DOCUMENTS.flatMap((document, index) => [20, 40, 80].map(width => [index, width, document] as const));
 	it.each(cases)("never changes a stable row as document %i grows (width %i)", (_, width, document) => {
