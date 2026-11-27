@@ -113,6 +113,7 @@ function makeRenderCtx(
 		sessionManager,
 		settings: Settings.isolated({ "terminal.showImages": showImages, "composer.recallClearedDrafts": false }),
 		session: {
+			instanceKey: "render-session",
 			buildTranscriptSessionContext: transcriptSpy,
 			getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
 		},
@@ -231,6 +232,7 @@ describe("UiHelpers.renderInitialMessages", () => {
 				sessionManager: manager,
 				settings: harness.ctx.settings,
 				model: () => undefined,
+				activeRouteModel: () => undefined,
 				localProtocolOptions: () => ({}),
 				imageDescriptions: undefined,
 				transformContext: messages => messages,
@@ -311,6 +313,10 @@ describe("UiHelpers.renderInitialMessages", () => {
 
 	it("keeps the queued-message bar after a mid-turn rebuild such as rewind (#13680)", async () => {
 		const harness = makeRenderCtx(transcriptWith());
+		spyOn(harness.ctx.viewSession, "getQueuedMessageEditIds").mockReturnValue({
+			steering: ["steer-id"],
+			followUp: ["first-id", "second-id"],
+		});
 		spyOn(harness.ctx.viewSession, "getQueuedMessages").mockReturnValue({
 			steering: ["steer now"],
 			followUp: ["queued one", "queued two"],
@@ -318,9 +324,18 @@ describe("UiHelpers.renderInitialMessages", () => {
 		});
 		await harness.helpers.renderInitialMessages({ clearTerminalHistory: true });
 
-		expect(harness.ctx.hud.queue.groups()).toEqual([
-			{ kind: "steering", messages: [legacyTextToRichText("steer now")] },
-			{ kind: "follow-up", messages: [legacyTextToRichText("queued one"), legacyTextToRichText("queued two")] },
+		const groups = harness.ctx.hud.queue.groups().map(({ kind, messages, edits }) => ({
+			kind,
+			messages,
+			editIds: edits?.map(edit => edit?.id),
+		}));
+		expect(groups).toEqual([
+			{ kind: "steering", messages: [legacyTextToRichText("steer now")], editIds: ["render-session/steer-id"] },
+			{
+				kind: "follow-up",
+				messages: [legacyTextToRichText("queued one"), legacyTextToRichText("queued two")],
+				editIds: ["render-session/first-id", "render-session/second-id"],
+			},
 		]);
 	});
 

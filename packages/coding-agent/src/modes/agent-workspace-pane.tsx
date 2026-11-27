@@ -25,6 +25,8 @@ import { BUILTIN_SLASH_COMMANDS, lookupBuiltinSlashCommand } from "../slash-comm
 import { restoreDetachedDraft } from "../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import { Composer } from "../ui/composer/composer";
+import { QueueModel, QueuedMessages } from "../ui/dock/queue";
+import type { QueuedMessageEdit } from "../ui/dock/queue";
 import { PaneExtensionWidgets, useExtensionPresentation } from "../ui/dock/widgets";
 import { AgentTranscriptViewerModel } from "../ui/overlays/panels/agent-transcript-viewer-model";
 import { AgentWorkspaceStatus, AgentWorkspaceTranscript } from "../ui/overlays/panels/agent-transcript-viewer";
@@ -48,7 +50,12 @@ import { cfgAutocompleteMaxVisible, cfgTuiVimMode, cfgTuiVimStartMode, cfgTuiVim
 import type { NativeWorkspaceSurface } from "./native-workspace/workspace";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 import { compactImageMarkers, shiftImageMarkers } from "./view-model/prompt/composer-attachments";
-import { mergeQueueEntries, parseQueueShorthand, splitQueuedMessages } from "./view-model/prompt/queue-input";
+import {
+	formatQueueShorthand,
+	mergeQueueEntries,
+	parseQueueShorthand,
+	splitQueuedMessages,
+} from "./view-model/prompt/queue-input";
 import { materializeImageChipLinks } from "./utils/ui-helpers";
 import { conversationPosition } from "./utils/conversation-position";
 
@@ -155,6 +162,10 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 	let composer: Composer;
 	const sendable = ref()?.kind !== "advisor" && (lifecycle !== undefined || remote !== undefined);
 	const local = sendable && lifecycle !== undefined && !remote;
+	const queueModel = new QueueModel();
+	queueModel.dequeueKey.set(keybindings.keysFor("app.message.dequeue")[0] ?? "alt+up");
+	const heldEditIds = new WeakMap<object, number>();
+	let heldEditSeq = 0;
 	const model = new AgentTranscriptViewerModel({
 		agentId,
 		transcript: agentTranscriptSource,
@@ -213,6 +224,121 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			.catch(error => notice(String(error)));
 	}
 
+	function updateQueue(session: AgentViewSession | undefined): void {
+		if (disposed || session !== current()) return;
+		if (!session) {
+			queueModel.groups.set([]);
+			return;
+		}
+		const queued = session.getQueuedMessages();
+		const ids = local ? session.getQueuedMessageEditIds() : undefined;
+		const held = sessionCommandQueue(session);
+		const request = held.request;
+		const pending = held.messages.filter(message => message !== held.drainingMessage);
+		const edit = (id: string, take: () => Draft | undefined): QueuedMessageEdit => ({
+			id: `${session.instanceKey}/${id}`,
+			restore() {
+				if (disposed || current() !== session || overlays.open()) return;
+				interacted = true;
+				const restored = take();
+				if (restored) draft.restore(restored);
+				else notice("That message is no longer queued");
+				updateQueue(session);
+				surface.focus(composer.field);
+			},
+		});
+		const ordinaryEdits = (queue: "steering" | "followUp") =>
+			queued[queue].map((text, index) => {
+				const id = ids?.[queue][index];
+				if (id === undefined) return undefined;
+				return edit(id, () => {
+					const message = session.takeQueuedMessageAt(queue, index, text, id);
+					if (!message) return undefined;
+					return {
+						text: queue === "followUp" ? formatQueueShorthand([message.text]) : message.text,
+						images: message.images,
+					};
+				});
+			});
+		const heldEdit = (entry: object, take: () => Draft | undefined) => {
+			if (!local) return undefined;
+			let id = heldEditIds.get(entry);
+			if (id === undefined) {
+				id = ++heldEditSeq;
+				heldEditIds.set(entry, id);
+			}
+			return edit(`held:${id}`, take);
+		};
+		queueModel.groups.set([
+			{ kind: "steering", messages: queued.richText?.steering ?? queued.steering, edits: ordinaryEdits("steering") },
+			{ kind: "follow-up", messages: queued.richText?.followUp ?? queued.followUp, edits: ordinaryEdits("followUp") },
+			{
+				kind: "follow-up",
+				label: "Compaction queued",
+				messages: request ? [request.richText ?? request.text] : [],
+				edits: request
+					? [
+							heldEdit(request, () => {
+								if (held.request !== request) return undefined;
+								held.request = undefined;
+								return { text: `/queue ${request.text}` };
+							}),
+						]
+					: [],
+			},
+			{
+				kind: "follow-up",
+				label: "After compaction",
+				messages: pending.map(message => message.richText ?? message.text),
+				edits: pending.map(message =>
+					heldEdit(message, () => {
+						const index = held.messages.indexOf(message);
+						if (index < 0 || held.drainingMessage === message) return undefined;
+						held.messages.splice(index, 1);
+						return {
+							text: message.mode === "followUp" ? formatQueueShorthand([message.text]) : message.text,
+							images: message.images,
+							links: message.imageLinks,
+						};
+					}),
+				),
+			},
+		]);
+	}
+
+	function dequeue(): void {
+		interacted = true;
+		const session = current();
+		if (!session || disposed || !local) return;
+		const held = sessionCommandQueue(session);
+		const hasSteering = session.getQueuedMessageEditIds().steering.some(id => id !== undefined);
+		let message = hasSteering ? session.popLastQueuedMessage() : undefined;
+		const last = held.messages.at(-1);
+		let restored: Draft | undefined;
+		if (!message && last && last !== held.drainingMessage) {
+			held.messages.pop();
+			restored = {
+				text: last.mode === "followUp" ? formatQueueShorthand([last.text]) : last.text,
+				images: last.images,
+				links: last.imageLinks,
+			};
+		} else if (!message && held.request) {
+			restored = { text: `/queue ${held.request.text}` };
+			held.request = undefined;
+		} else {
+			message ??= session.popLastQueuedMessage();
+			if (message)
+				restored = {
+					text: message.queue === "followUp" ? formatQueueShorthand([message.text]) : message.text,
+					images: message.images,
+				};
+		}
+		if (restored) draft.restore(restored);
+		else notice("This agent has no queued messages to restore");
+		updateQueue(session);
+		surface.focus(composer.field);
+	}
+
 	function tree(session: AgentViewSession): void {
 		if (session.isStreaming || session.isCompacting)
 			throw new Error("Wait for this agent before navigating its tree");
@@ -268,6 +394,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 				const { text, images, imageLinks } = mergeQueueEntries(entries, 0);
 				draft.restore({ text, images, links: imageLinks });
 			}
+			updateQueue(session);
 		}, hasHeldInput);
 	}
 
@@ -278,6 +405,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			const { text, images, imageLinks } = mergeQueueEntries(entries, 0);
 			draft.restore({ text, images, links: imageLinks });
 		}
+		updateQueue(session);
 	}
 
 	function flushHeld(session: AgentViewSession): Promise<void> {
@@ -287,9 +415,13 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 				admit(session, message, undefined, generation, () => {
 					const index = queue.messages.indexOf(message);
 					if (index !== -1) queue.messages.splice(index, 1);
+					updateQueue(session);
 				}),
 			restore: () => restoreHeld(session),
-			changed: () => model.poll(),
+			changed: () => {
+				updateQueue(session);
+				model.poll();
+			},
 		});
 	}
 
@@ -366,6 +498,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 					mode: args.mode,
 				};
 				for (const followUp of followUps ?? []) queue.messages.push({ text: followUp, mode: "followUp" });
+				updateQueue(session);
 				void queue
 					.run(session, {
 						settleSubmissions: () => submissionTail,
@@ -376,7 +509,10 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 						},
 						flush: () => flushHeld(session),
 						restore: () => restoreHeld(session),
-						changed: () => model.poll(),
+						changed: () => {
+							updateQueue(session);
+							model.poll();
+						},
 					})
 					.catch(error => {
 						restoreHeld(session);
@@ -398,6 +534,8 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			queue.origin ??= conversationPosition(session.sessionManager);
 			queue.messages.push({ text, images, imageLinks: input.links, mode });
 			for (const followUp of followUps ?? []) queue.messages.push({ text: followUp, mode: "followUp" });
+			updateQueue(session);
+			model.poll();
 			return;
 		}
 		await admit(session, { text, images, imageLinks: input.links, mode }, followUps, submittedGeneration);
@@ -555,9 +693,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			return true;
 		}
 		if (keybindings.matches(key, "app.message.dequeue")) {
-			const message = current()?.popLastQueuedMessage();
-			if (message) draft.restore({ text: message.text, images: message.images });
-			else notice("This agent has no queued messages");
+			dequeue();
 			return true;
 		}
 		if (keybindings.matches(key, "app.retry")) {
@@ -617,6 +753,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		});
 		effect(() => {
 			const session = model.live();
+			updateQueue(session);
 			if (!session) return;
 			const queue = sessionCommandQueue(session);
 			const recoverHeld = () => {
@@ -628,8 +765,11 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			};
 			onCleanup(
 				session.subscribe(event => {
-					if (event.type === "manual_compaction_end" || event.type === "auto_compaction_end")
+					if (event.type === "queue_update") updateQueue(session);
+					if (event.type === "manual_compaction_end" || event.type === "auto_compaction_end") {
+						updateQueue(session);
 						queueMicrotask(recoverHeld);
+					}
 				}),
 			);
 			queueMicrotask(recoverHeld);
@@ -643,6 +783,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 				<>
 					<AgentWorkspaceStatus model={model} />
 					<PaneExtensionWidgets runner={presentationSource} placement="aboveEditor" size={size} />
+					<QueuedMessages model={queueModel} />
 					{sendable && composer.node}
 					<PaneExtensionWidgets runner={presentationSource} placement="belowEditor" size={size} />
 					<Show
