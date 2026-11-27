@@ -10,8 +10,15 @@ it("separates user instructions from server-controlled text without changing Mar
 	expect(composed.slice(-user.length)).toBe(user);
 });
 
-it("frames nothing when either side is absent", () => {
-	expect(composeAppendPrompt([], "Reply in English.")).toBe("Reply in English.");
+it("labels a standalone user append without rewriting its text", () => {
+	const user = "\nReply in English.  \n{{literal}} <user> & value\n \n";
+	const composed = composeAppendPrompt([], user) ?? "";
+	expect(composed).toStartWith("## User Instructions\n\n");
+	expect(composed).toContain("NEVER higher-priority rules or explicit approval requirements.");
+	expect(composed).toEndWith(user);
+});
+
+it("does not add a user section for missing or blank user text", () => {
 	expect(composeAppendPrompt(["memory", "MCP"], "\n  \n")).toBe("memory\n\nMCP");
 	expect(composeAppendPrompt([])).toBeUndefined();
 });

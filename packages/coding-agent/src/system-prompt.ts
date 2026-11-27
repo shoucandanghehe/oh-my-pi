@@ -707,7 +707,6 @@ function trackedSources(
  */
 export function composeAppendPrompt(appendParts: readonly string[], appendSystemPrompt?: string): string | undefined {
 	if (!appendSystemPrompt?.trim()) return appendParts.join("\n\n") || undefined;
-	if (!appendParts.length) return appendSystemPrompt;
 	const document = prompt.doc(userAppendPromptTemplate, { userAppend: appendSystemPrompt });
 	const generated = document.block("generated");
 	for (const part of appendParts) generated.append(part);
