@@ -4,6 +4,9 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { batch, isSettled, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { StreamingRevealController } from "@oh-my-pi/pi-tui/chat/streaming-reveal";
+import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
+import { toolArgsRevealTarget, ToolArgsRevealController } from "@oh-my-pi/pi-tui/chat/tool-args-reveal";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { formatDuration, isRecord, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
@@ -29,7 +32,6 @@ import {
 	readArgsHaveTarget,
 } from "../../session/transcript/read-tool-group";
 import { isReplyWrite, replyDisplayMessage, toolResultReplies } from "../../session/transcript/reply-write";
-import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import {
 	asyncJobState,
 	followsViewportOnly,
@@ -73,8 +75,6 @@ import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row"
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { recapBlock, usageRowBlock } from "./event-blocks";
-import { StreamingRevealController } from "./streaming-reveal";
-import { toolArgsRevealTarget, ToolArgsRevealController } from "./tool-args-reveal";
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
 

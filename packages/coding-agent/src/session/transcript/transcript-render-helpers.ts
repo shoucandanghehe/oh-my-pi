@@ -1,10 +1,10 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import { flattenLine, normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import { resolveAbortLabel, shouldRenderAbortReason } from "./messages";
-import { canonicalizeMessage } from "./thinking-display";
 
 type AssistantAgentMessage = Extract<AgentMessage, { role: "assistant" }>;
 

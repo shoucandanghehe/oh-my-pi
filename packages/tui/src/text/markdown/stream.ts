@@ -4,6 +4,30 @@
  */
 import { mathSpanAt } from "@oh-my-pi/pi-utils/math-delimiters";
 
+/** Match a Markdown fenced-code opener and capture its indentation and marker. */
+const FENCE_RE = /^( {0,3})([`~]{3,})/;
+
+/** The fence `line` opens (marker char and length), or `undefined`; a backtick fence's info string may not contain a backtick. */
+export function openingFence(line: string): { char: string; len: number } | undefined {
+	const open = FENCE_RE.exec(line);
+	if (!open) return undefined;
+	const marker = open[2]!;
+	const char = marker[0]!;
+	if (char === "`" && line.slice(open[1]!.length + marker.length).includes("`")) return undefined;
+	return { char, len: marker.length };
+}
+
+/** Whether `line` closes a fence opened with `char` × `len`: the same char, at least as long, with nothing else on the line. */
+export function closesFence(line: string, char: string, len: number): boolean {
+	const close = FENCE_RE.exec(line);
+	return (
+		close !== null &&
+		close[2]![0] === char &&
+		close[2]!.length >= len &&
+		line.slice(close[1]!.length + close[2]!.length).trim() === ""
+	);
+}
+
 const FENCE_LINE = /^((?:[ \t]*>)*)([ \t]*)(`{3,}|~{3,})(.*)$/;
 const LIST_ITEM = /^(?:[ \t]*>)*([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)\S/;
 
