@@ -4140,8 +4140,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(): void {
-		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
-		// their live blocks in place, the replay lands above them (#3656).
+		// Keep mounted live blocks across a rebuild. Replay committed tool calls at their original
+		// positions; uncommitted blocks stay after the replay (#3656).
 		const transcript = this.shell.transcript;
 		const live = new Set<TranscriptBlock>();
 		const livePendingTools = new Map<string, PendingTool>();
@@ -4156,27 +4156,48 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const context = this.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			keepInFlightToolCalls: this.viewSession.isStreaming,
 		});
-		const preservedLiveToolCallIds = new Set<string>();
-		// A call whose result already landed in the replay is drawn by the replay (#6516), except a running
-		// background job's (later frames still fill its block, unless it follows the viewport only) and a read
-		// group another pending read still shares.
+		const preservedLiveTools = new Map(livePendingTools);
+		// Replay owns terminal results (#6516), except that running jobs keep their live handle
+		// and completed reads keep sharing a block with any pending sibling. Viewport-only jobs
+		// (including Tern task cards) are redrawn in place from their latest frame.
 		const native = this.shell.native();
 		for (const message of context.messages) {
 			if (message.role !== "toolResult") continue;
-			const resolved = livePendingTools.get(message.toolCallId);
-			if (!resolved) continue;
 			const details = message.details as { async?: { state?: string } } | undefined;
-			if (details?.async?.state === "running" && !followsViewportOnly(message.toolName, native)) {
-				preservedLiveToolCallIds.add(message.toolCallId);
-				continue;
+			if (details?.async?.state !== "running" || followsViewportOnly(message.toolName, native)) {
+				livePendingTools.delete(message.toolCallId);
 			}
-			livePendingTools.delete(message.toolCallId);
-			if ([...livePendingTools.values()].includes(resolved)) {
-				preservedLiveToolCallIds.add(message.toolCallId);
-				continue;
+		}
+		const pendingBlocks = new Set(Array.from(livePendingTools.values(), tool => tool.block));
+		for (const [id, tool] of preservedLiveTools) {
+			if (pendingBlocks.has(tool.block)) continue;
+			preservedLiveTools.delete(id);
+			live.delete(tool.block);
+		}
+
+		// The journal distinguishes live calls hidden by display compaction from calls not yet committed.
+		const compactedBlocks = new Set<TranscriptBlock>();
+		if (preservedLiveTools.size > 0 && context.messages.some(message => message.role === "compactionSummary")) {
+			const replayedCallIds = new Set<string>();
+			for (const message of context.messages) {
+				if (message.role !== "assistant") continue;
+				for (const content of message.content) {
+					if (content.type === "toolCall") replayedCallIds.add(content.id);
+				}
 			}
-			live.delete(resolved.block);
+			const branch = this.viewSession.sessionManager.getBranch();
+			const boundary = branch.findLastIndex(entry => entry.type === "compaction");
+			for (let i = 0; i < boundary; i++) {
+				const entry = branch[i]!;
+				if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+				for (const content of entry.message.content) {
+					if (content.type !== "toolCall" || replayedCallIds.has(content.id)) continue;
+					const tool = preservedLiveTools.get(content.id);
+					if (tool) compactedBlocks.add(tool.block);
+				}
+			}
 		}
 		this.transcriptBlocks = new WeakMap();
 		this.#frame.welcomeBlock = undefined;
@@ -4189,7 +4210,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				if (!cfgStartupQuiet.get(settings)) this.#frame.showWelcome();
 				this.#syncHeaderExtras();
-				this.renderSessionContext(context, { preservedLiveToolCallIds });
+				for (const block of transcript.blocks()) {
+					if (compactedBlocks.has(block)) transcript.placeRetainedBlock(block);
+				}
+				this.renderSessionContext(context, { preservedLiveTools });
 			} finally {
 				transcript.setInsertionPoint(undefined);
 			}
