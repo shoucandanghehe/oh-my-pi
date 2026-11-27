@@ -20,7 +20,8 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 	const rows = [""];
 	const displayOptions = { singleLine: true, symbols: (key: string) => theme.symbols.symbol(key) };
 	for (const group of groups) {
-		rows.push(line("muted", `${QUEUE_LABEL[group.kind]}${theme.symbols.symbol("sep.dot")}${group.messages.length}`));
+		const label = group.label ?? QUEUE_LABEL[group.kind];
+		rows.push(line("muted", `${label}${theme.symbols.symbol("sep.dot")}${group.messages.length}`));
 		group.messages.forEach((message, index) => {
 			let text = theme.fg("dim", `  ${index + 1}. `);
 			for (const span of richTextToSpans(message, displayOptions)) {

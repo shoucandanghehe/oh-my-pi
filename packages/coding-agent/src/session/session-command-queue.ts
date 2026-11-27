@@ -62,6 +62,7 @@ export class SessionCommandQueue {
 	origin: ConversationPosition | undefined;
 	#watcher: Promise<void> | undefined;
 	#flushing: Promise<void> | undefined;
+	#drainingMessage: CompactionQueuedMessage | undefined;
 	#executing = false;
 	readonly #submissions = new Set<Promise<void>>();
 
@@ -71,6 +72,11 @@ export class SessionCommandQueue {
 
 	get isFlushing(): boolean {
 		return this.#flushing !== undefined;
+	}
+
+	/** The held message already reserved by the drain; the rest remain editable. */
+	get drainingMessage(): CompactionQueuedMessage | undefined {
+		return this.#drainingMessage;
 	}
 
 	get holdsInput(): boolean {
@@ -124,7 +130,13 @@ export class SessionCommandQueue {
 					return;
 				}
 				const message = this.messages[0]!;
-				await host.execute(message);
+				this.#drainingMessage = message;
+				try {
+					host.changed();
+					await host.execute(message);
+				} finally {
+					this.#drainingMessage = undefined;
+				}
 				const index = this.messages.indexOf(message);
 				if (index >= 0) this.messages.splice(index, 1);
 			}
