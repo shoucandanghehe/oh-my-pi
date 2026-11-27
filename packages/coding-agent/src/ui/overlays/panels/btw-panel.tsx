@@ -3,11 +3,11 @@
  * The `/btw` side-answer sheet: the question as head (spinner while streaming or branching), the answer, and a
  * footer of status and key hints. Capability checks (`canFollowUp`, …) are asked when the state changes.
  */
-import { type JSXNode, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, nativeRendering, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { BtwAnswerBody } from "./btw-answer";
-import { Hints, type KeyHint } from "./common";
+import { ActionButton, Hints, type KeyHint } from "./common";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import { interruptKbd } from "../../keys/hints";
@@ -17,6 +17,7 @@ export type BtwPanelStatus = "streaming" | "complete" | "branching" | "aborted" 
 /** The panel's live state, driven by the btw controller; frozen once closed. */
 export class BtwPanelState {
 	readonly answer = signal("");
+	readonly toolActivity = signal("");
 	readonly status = signal<BtwPanelStatus>("streaming");
 	readonly error = signal<string | undefined>(undefined);
 	readonly copied = signal(false);
@@ -38,6 +39,7 @@ export class BtwPanelState {
 		this.copied.set(false);
 	}
 	setAnswer = (text: string): void => this.#set(this.answer, text);
+	setToolActivity = (activity: string): void => this.#set(this.toolActivity, activity);
 	markComplete = (): void => this.#set(this.status, "complete");
 	markCopied = (): void => this.#set(this.copied, true);
 	setInjected = (injected: boolean): void => this.#set(this.injected, injected);
@@ -70,10 +72,16 @@ export interface BtwPanelProps {
 	onOpenThread?(): void;
 }
 
-/** What the footer says beside its hints; `note` replaces both (branching). */
+interface FooterAction extends KeyHint {
+	readonly id: string;
+	readonly button: string;
+	readonly run?: () => void;
+}
+
 interface Footer {
 	readonly status?: TspSpan;
-	readonly hints: readonly KeyHint[];
+	readonly hints: readonly FooterAction[];
+	/** Replaces status and hints (branching). */
 	readonly note?: TspSpan;
 }
 
@@ -90,13 +98,23 @@ function footerOf(props: BtwPanelProps): Footer {
 	const status = state.status();
 	const copied = state.copied();
 	const hasText = state.answer().trim() !== "";
-	const open = props.onOpenThread ? [{ keys: ["enter"], label: "to open thread" }] : [];
+	const open: FooterAction[] = props.onOpenThread
+		? [{ id: "open", button: "Open thread", keys: ["enter"], label: "to open thread", run: props.onOpenThread }]
+		: [];
+	const close: FooterAction = {
+		id: "close",
+		button: "Close",
+		keys: interruptKbd(),
+		label: "to close",
+		run: props.onClose,
+	};
 	const symbols = currentTheme().symbols;
 	return untrack(() => {
-		const close: KeyHint = { keys: interruptKbd(), label: "to close" };
 		switch (status) {
 			case "streaming":
-				return { hints: [...open, { keys: interruptKbd(), label: "to cancel" }] };
+				return {
+					hints: [...open, { ...close, button: "Cancel", label: "to cancel", run: props.onCancel }],
+				};
 			case "branching":
 				return { hints: [], note: { s: "muted", t: `${symbols.symbol("status.pending")} Branching to chat…` } };
 			case "aborted":
@@ -105,14 +123,32 @@ function footerOf(props: BtwPanelProps): Footer {
 					hints: [...open, close],
 				};
 			case "error":
-				return { status: { s: "error", t: `${symbols.symbol("status.error")} Error` }, hints: [...open, close] };
+				return {
+					status: { s: "error", t: `${symbols.symbol("status.error")} Error` },
+					hints: [...open, close],
+				};
 		}
 		if (!hasText) return { hints: [...open, close] };
-		const hints: KeyHint[] = [...open];
-		if (props.canInject?.()) hints.push({ keys: ["alt", "i"], label: "to inject" });
-		hints.push({ keys: ["c"], label: copied ? "to copy again" : "to copy" });
-		if (props.canBranch?.() ?? true) hints.push({ keys: ["b"], label: "to branch" });
-		if (props.canFollowUp()) hints.push({ keys: ["f"], label: "to follow up" });
+		const hints = [...open];
+		if (props.canInject?.())
+			hints.push({ id: "inject", button: "Inject", keys: ["alt", "i"], label: "to inject", run: props.onInject });
+		hints.push({
+			id: "copy",
+			button: copied ? "Copied" : "Copy",
+			keys: ["c"],
+			label: copied ? "to copy again" : "to copy",
+			run: props.onCopy,
+		});
+		if (props.canBranch?.() ?? true)
+			hints.push({ id: "promote", button: "Promote", keys: ["b"], label: "to branch", run: props.onBranch });
+		if (props.canFollowUp())
+			hints.push({
+				id: "follow-up",
+				button: "Follow up",
+				keys: ["f"],
+				label: "to follow up",
+				run: props.onFollowUp,
+			});
 		hints.push(close);
 		return copied ? { status: { s: "success", t: "✓ Copied to clipboard" }, hints } : { hints };
 	});
@@ -128,6 +164,7 @@ function headSpans(title: string | undefined, question: string): TspSpan[] {
 
 export function BtwPanel(props: BtwPanelProps): JSXNode {
 	const { state } = props;
+	const footer = computed(() => footerOf(props));
 	// The native head keeps the title the panel opened with.
 	const head = headSpans(untrack(state.title), props.question);
 	const body = (): JSXNode => {
@@ -156,6 +193,10 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 				const copied = title === undefined && state.copied() && state.status() === "complete";
 				return { title: title ?? `/btw ${props.question}`, copied };
 			}}
+			onAction={act => {
+				const action = footer().hints.find(hint => hint.id === act);
+				action?.run?.();
+			}}
 			onKey={key => {
 				if (key.kind === "release") return false;
 				const status = untrack(state.status);
@@ -178,10 +219,30 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 				{() => (state.status() === "streaming" || state.status() === "branching") && <spinner />}
 				<text lines={1} truncate="end" spans={head} />
 			</row>
+			{() => {
+				const activity = state.toolActivity();
+				return activity && <text lines={1} truncate="end" spans={[{ t: activity, s: "muted" }]} />;
+			}}
 			{body}
 			{() => {
-				const { status, hints, note } = footerOf(props);
+				const { status, hints, note } = footer();
 				if (note) return <text spans={[note]} />;
+				const actions = nativeRendering() ? hints.filter(hint => hint.run) : [];
+				if (actions.length > 0)
+					return (
+						<row key="actions" role="omp.actions" align="center" gap="sm" wrap>
+							{status && <text spans={[status]} />}
+							{actions.map(action => (
+								<ActionButton
+									key={action.id}
+									id={action.id}
+									label={action.button}
+									keys={action.keys}
+									tone={action.id === "open" ? "accent" : undefined}
+								/>
+							))}
+						</row>
+					);
 				if (!status) return <Hints hints={hints} />;
 				return (
 					<row align="center" gap="md" wrap>

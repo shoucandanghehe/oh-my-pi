@@ -1,9 +1,11 @@
 import { serializeConversation } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { jsx, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "../../utils/text-width";
-import type { TspMenuEntry } from "@oh-my-pi/pi-wire";
+import { type TspMenuEntry, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { logger, prompt, Snowflake, toError, withTimeout } from "@oh-my-pi/pi-utils";
+import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
 import btwConversationPrompt from "../../prompts/system/btw-conversation.md" with { type: "text" };
 import btwHandoffPrompt from "../../prompts/system/btw-handoff.md" with { type: "text" };
 import type { AgentSession } from "../../session/agent-session";
@@ -52,6 +54,7 @@ import type { OverlayHandle, TranscriptBlock } from "../../ui/shell";
 import { actionKey } from "../../ui/keys/hints";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import "../../ui/styles/apps/screen/look";
+import { toolCallSummary } from "../view-model/overlays/agent-activity";
 import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
 import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
@@ -65,6 +68,7 @@ import { shiftImageMarkers } from "../view-model/prompt/composer-attachments";
 import { mergeQueueEntries, parseQueueShorthand, splitQueuedMessages } from "../view-model/prompt/queue-input";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
+import { type BtwNoteCommand, BtwTranscriptNotes } from "./btw-transcript-notes";
 
 export interface BtwWorkspaceAdapter {
 	available?(): boolean;
@@ -774,6 +778,33 @@ export class BtwController {
 
 	#refreshDurable(): void {
 		this.#durableRevision.set(this.#durableRevision.peek() + 1);
+		const quick = this.#quick;
+		const thread = quick?.workspace.manager.thread(quick.key);
+		if (!quick || !thread) return;
+		const { request } = thread;
+		const messages = request
+			? [...request.messages, ...(request.streamMessage ? [request.streamMessage] : [])]
+			: (thread.turns.at(-1)?.intermediateMessages ?? []);
+		const calls = new Map<string, string>();
+		for (const message of messages) {
+			if (message.role !== "assistant") continue;
+			for (const part of message.content) {
+				if (part.type !== "toolCall") continue;
+				const partialJson = message === request?.streamMessage ? getStreamingPartialJson(part) : undefined;
+				const rawInput = part.customWireName !== undefined;
+				const args = partialJson
+					? decodeStreamedToolArgs(partialJson, {
+							rawInput,
+							fullArgs: part.arguments,
+							streamingStringKeys: streamingStringKeysForTool(part.name, rawInput),
+						})
+					: part.arguments;
+				const { summary, summaryIsToolIntent } = toolCallSummary(part.name, args);
+				const detail = summaryIsToolIntent ? toolIntentLabel(summary) : summary;
+				calls.set(part.id, sanitizeDisplaySingleLine(`${part.name.toUpperCase()} ${detail}`));
+			}
+		}
+		quick.panel.setToolActivity([...calls.values()].join(" · "));
 	}
 
 	closeView(): void {
@@ -1830,9 +1861,9 @@ export class BtwController {
 				request.panel.markComplete();
 				// Tern: an answer folded away or left only in history says it is ready.
 				if (this.ctx.shell.native() && !this.#historyOverlay) {
-					const note = this.#notes.get(request.record.id);
-					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it", feedback.hint);
-					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready", feedback.hint);
+					const folded = this.#notes.isFolded(request.record.id);
+					if (folded === undefined) this.ctx.showStatus("/btw answer ready · /btw to read it", feedback.hint);
+					else if (folded) this.ctx.showStatus("/btw answer ready", feedback.hint);
 				}
 				if (isCopyable(request.panel)) {
 					request.completed = {
