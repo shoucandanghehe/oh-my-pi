@@ -439,6 +439,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * unrecorded for the host to requeue.
 	 */
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
+	/** The provider accepted a live-steering claim; it is not yet necessarily in session context. */
+	onLiveSteeringAccepted?: (messages: AgentMessage[]) => void;
 
 	/**
 	 * Peeks whether a queued IRC message should interrupt the running batch.
