@@ -22,7 +22,7 @@
  * settles. See docs/tui-core-renderer.md and docs/tui-runtime-internals.md.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import { widthEpoch } from "../../text/width";
+import { visibleWidth, widthEpoch } from "../../text/width";
 import type { FramePlan } from "../contract";
 import { KITTY_PLACEHOLDER } from "../images/kitty";
 import { alternatePlacements, rasterDamage } from "../images/viewport";
@@ -156,6 +156,9 @@ function schedule(callback: () => void, ms: number): () => void {
 
 /** A row that never equals a real one: screen content whose text is unknown. */
 const UNKNOWN_ROW = "\u0000?";
+
+/** A plain row padded to a styled, separately paintable final cell. */
+const STYLED_EDGE = /^([^\x00-\x1f\x7f-\x9f]* {4})(\x1b\[[\d;:]*m([^\x00-\x20\x7f-\x9f])(?:\x1b\[[\d;:]*m)+)$/u;
 
 /**
  * Cursor movement within one frame, in rows relative to an origin. Rows
@@ -974,6 +977,15 @@ export class FrameWriter {
 		for (let row = 0; row < height; row++) {
 			const text = next[row]!;
 			if (this.#altShown && baseline[row] === text && !damaged?.[row]) continue;
+			if (baseline !== shown && nextWidths[row] === width) {
+				// The scroll moved the row body intact. Repaint just its changing scrollbar cell
+				// when no styles or hyperlinks from the retained prefix need to be replayed.
+				const edge = STYLED_EDGE.exec(text);
+				if (edge && baseline[row]?.startsWith(edge[1]!) && visibleWidth(edge[3]!) === 1) {
+					body += position(row, width - 1) + edge[2]!;
+					continue;
+				}
+			}
 			body += `${position(row, 0)}${drawRow(text, width, altOsc66 ? coveredCells(next, row) : 0, nextWidths[row])}`;
 		}
 		this.#altShown = next;
