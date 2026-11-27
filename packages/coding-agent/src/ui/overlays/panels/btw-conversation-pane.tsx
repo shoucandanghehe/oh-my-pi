@@ -560,7 +560,17 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 
 	#saveDraft({ thread, composer, loading }: BtwDraftView, persist = true): void {
 		if (!thread || loading || !this.#threads().includes(thread)) return;
-		this.options.setDraft(thread.key, this.#draft(composer));
+		const text = composer.expandedText();
+		const { pendingImages, pendingImageLinks } = composer;
+		// Saving an unchanged draft must not drop an attachment without a visible marker.
+		const unchanged =
+			text === thread.draft &&
+			pendingImages.length === thread.draftImages.length &&
+			pendingImages.every((image, index) => image === thread.draftImages[index]);
+		this.options.setDraft(
+			thread.key,
+			unchanged ? { text, images: [...pendingImages], imageLinks: [...pendingImageLinks] } : this.#draft(composer, text),
+		);
 		if (persist) this.options.persistDraft(thread.key);
 	}
 
@@ -1099,13 +1109,16 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 				? this.#threads().map(topic => ({
 						id: topic.key,
 						label: sanitizeDisplayLine(topic.title),
-						detail: [
-							topic.phase === "running" ? "Replying" : topic.phase === "error" ? "Error" : undefined,
-							topic.unread ? `${topic.unread} unread` : undefined,
-							topic.draft || topic.draftImages.length || topic.draftImageLinks.some(Boolean) ? "Draft" : undefined,
-						]
-							.filter(Boolean)
-							.join(" · ") || undefined,
+						detail:
+							[
+								topic.phase === "running" ? "Replying" : topic.phase === "error" ? "Error" : undefined,
+								topic.unread ? `${topic.unread} unread` : undefined,
+								topic.draft || topic.draftImages.length || topic.draftImageLinks.some(Boolean)
+									? "Draft"
+									: undefined,
+							]
+								.filter(Boolean)
+								.join(" · ") || undefined,
 					}))
 				: this.#thread()?.key === thread?.key && thread
 					? this.#threadActions(thread)
