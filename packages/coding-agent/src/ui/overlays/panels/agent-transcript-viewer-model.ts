@@ -240,6 +240,8 @@ export class AgentTranscriptViewerModel {
 	readonly linkTargets = signal<ReadonlyMap<string, string>>(new Map());
 	/** Tools and thinking expanded (Ctrl+O). */
 	readonly expanded = signal(false);
+	/** `undefined` uses the existing viewer-wide expansion; `null` means no ANSI replay is visible. */
+	readonly #replayAnchor = signal<string | null | undefined>(undefined);
 	readonly runner = signal<ExtensionRunner | undefined>(undefined);
 	readonly settings = signal<Settings | undefined>(undefined);
 	readonly tools: SideToolCalls;
@@ -910,9 +912,19 @@ export class AgentTranscriptViewerModel {
 
 	// ─── Input ────────────────────────────────────────────────────────────
 
-	toggleExpanded(): void {
-		const expanded = !untrack(this.expanded);
-		this.expanded.set(expanded);
+	replayExpanded(id: string): boolean {
+		const anchor = this.#replayAnchor();
+		return this.expanded() && (anchor === undefined || anchor === id);
+	}
+
+	toggleExpanded(replayAnchor?: string | null): void {
+		const before = this.#replayAnchor.peek();
+		const movedToReplay = typeof replayAnchor === "string" && before !== undefined && before !== replayAnchor;
+		const expanded = !this.expanded.peek() || movedToReplay;
+		batch(() => {
+			this.#replayAnchor.set(replayAnchor);
+			this.expanded.set(expanded);
+		});
 		this.tools.setExpanded(expanded);
 		this.touch();
 	}

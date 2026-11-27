@@ -34,7 +34,6 @@ import {
 } from "@oh-my-pi/pi-tui";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
-import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 
@@ -122,6 +121,8 @@ export class Shell {
 	#host: Host | undefined;
 	#theme: Accessor<Theme> | undefined;
 
+	onWorkspacePasteRequest: (() => void) | undefined;
+
 	constructor() {
 		this.overlays = new Overlays({
 			focused: () => this.surface.focused(),
@@ -169,14 +170,6 @@ export class Shell {
 		return promise;
 	}
 
-	/**
-	 * Scroll the fullscreen transcript (a page, a line, its start or end); its end follows the tail
-	 * again. False when none is on screen (inline mode, a page up, Tern, not started).
-	 */
-	scrollTranscript(by: TranscriptScroll): boolean {
-		return this.#host?.scroll(by) ?? false;
-	}
-
 	/** Set inline mouse reporting; a modal screen's override lasts until it closes. */
 	setInlineMouse(tracking: MouseTracking): void {
 		this.#inlineMouse.set(tracking);
@@ -195,6 +188,8 @@ export class Shell {
 			...(options.version ? { version: options.version } : {}),
 			onKey: key => (options.onKey?.(key) ?? false) || this.#globalKeys.toReversed().some(handler => handler(key)),
 			intercept: event => this.#intercept(event, this.#interceptors.length - 1),
+			onPasteRequest: () => this.onWorkspacePasteRequest?.(),
+			ansiWorkspaceMainMinimum: { minWidth: 40, minHeight: 8 },
 			...(options.native === undefined ? {} : { native: options.native }),
 			...(options.driver ? { driver: options.driver } : {}),
 			...(options.frameInterval !== undefined ? { frameInterval: options.frameInterval } : {}),
@@ -224,7 +219,7 @@ export class Shell {
 					? inline
 					: options.fullscreenMouse?.() === false
 						? "off"
-						: inline === "any"
+						: inline === "any" || host.ansiWorkspace?.pointerMotion()
 							? "any"
 							: "drag";
 				host.setMouse(this.overlays.mouse() ?? tracking);

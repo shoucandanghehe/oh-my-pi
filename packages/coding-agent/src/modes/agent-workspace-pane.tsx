@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import { createSurface, effect, onCleanup, Show, untrack, type KeyEvent } from "@oh-my-pi/pi-tui";
+import { type AnsiWorkspace, createSurface, effect, onCleanup, Show, untrack, type KeyEvent } from "@oh-my-pi/pi-tui";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { CombinedAutocompleteProvider } from "../autocomplete/autocomplete";
 import { getKeybindings } from "../config/keybindings/keybindings";
@@ -29,11 +29,13 @@ import { Composer } from "../ui/composer/composer";
 import { QueueModel, QueuedMessages } from "../ui/dock/queue";
 import type { QueuedMessageEdit } from "../ui/dock/queue";
 import { PaneExtensionWidgets, useExtensionPresentation } from "../ui/dock/widgets";
+import { handleTranscriptKey } from "../ui/keys/transcript";
 import { AgentTranscriptViewerModel } from "../ui/overlays/panels/agent-transcript-viewer-model";
 import { AgentWorkspaceStatus, AgentWorkspaceTranscript } from "../ui/overlays/panels/agent-transcript-viewer";
 import { TreeSelector } from "../ui/overlays/pickers/tree-selector";
 import { Overlays } from "../ui/shell/overlays";
 import { StatusLine } from "../ui/status/status-line";
+import { isUserPrompt, syntheticReplayId } from "../ui/transcript/messages/user-message";
 import {
 	copyToClipboard,
 	isClipboardTerminalLocal,
@@ -135,6 +137,7 @@ interface AgentPaneOptions {
 	readonly rows: () => number;
 	readonly columns: () => number;
 	readonly writeRaw?: (data: string) => void;
+	readonly ansiWorkspace?: Pick<AnsiWorkspace, "transcript" | "visibleMain">;
 	readonly registry: Pick<AgentHubRegistry<AgentRef>, "get">;
 	readonly lifecycle?: Pick<AgentLifecycleApi, "ensureLive">;
 	readonly remote?: AgentHubRemote;
@@ -635,8 +638,20 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;
+
+		if (
+			!overlays.open() &&
+			!composer.completing() &&
+			handleTranscriptKey(key, keybindings, options.ansiWorkspace?.transcript(surface))
+		) {
+			return true;
+		}
 		if (matchesAnyKey(key, appToolsExpandKeys(keybindings))) {
-			model.toggleExpanded();
+			if (options.ansiWorkspace) {
+				const view = options.ansiWorkspace.visibleMain(surface);
+				const replays = view?.nodes.map(syntheticReplayId).filter(id => id !== undefined);
+				model.toggleExpanded((view?.followingTail ? replays?.at(-1) : replays?.[0]) ?? null);
+			} else model.toggleExpanded();
 			return true;
 		}
 		if (keybindings.matches(key, "app.clipboard.pasteImage")) {
@@ -993,6 +1008,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 	return {
 		surface,
 		onKey,
+		isPrompt: isUserPrompt,
 		onPasteRequest: () => pasteNative("smart"),
 		intercept(event, replay) {
 			if (event.type === "osc") return paste?.handleInput(event.raw) ?? false;

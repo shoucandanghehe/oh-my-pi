@@ -2,6 +2,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import {
+	type AnsiWorkspace,
 	batch,
 	computed,
 	createRoot,
@@ -60,6 +61,7 @@ import { ensureSupportedImageInput } from "../../../utils/image-input";
 import { tagImageAttachmentSource } from "../../../utils/image-source";
 import { Composer, type ComposerSlots } from "../../composer/composer";
 import { PaneExtensionWidgets } from "../../dock/widgets";
+import { handleTranscriptKey } from "../../keys/transcript";
 import { Overlays } from "../../shell/overlays";
 import { UserMessage } from "../../transcript/messages/user-message";
 import { SideToolCalls } from "../../transcript/side-tool-calls";
@@ -97,6 +99,7 @@ interface BtwPaneOptions {
 	readonly writeRaw?: (data: string) => void;
 	readonly editInTerminal?: (run: () => Promise<string | null>) => Promise<string | null>;
 	readonly copyText?: (text: string) => Promise<void>;
+	readonly ansiWorkspace?: Pick<AnsiWorkspace, "transcript">;
 	readonly keybindings: KeybindingsManager;
 	readonly revision: () => number;
 	threads(): readonly BtwThread[];
@@ -569,7 +572,9 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			pendingImages.every((image, index) => image === thread.draftImages[index]);
 		this.options.setDraft(
 			thread.key,
-			unchanged ? { text, images: [...pendingImages], imageLinks: [...pendingImageLinks] } : this.#draft(composer, text),
+			unchanged
+				? { text, images: [...pendingImages], imageLinks: [...pendingImageLinks] }
+				: this.#draft(composer, text),
 		);
 		if (persist) this.options.persistDraft(thread.key);
 	}
@@ -836,6 +841,12 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		}
 		const empty =
 			!this.#composer.text().trim() && this.#composer.pendingImages.length === 0 && !this.#composer.completing();
+		if (
+			!this.#composer.completing() &&
+			handleTranscriptKey(key, keybindings, this.options.ansiWorkspace?.transcript(this.surface))
+		) {
+			return true;
+		}
 		if (keybindings.matches(key, "app.message.dequeue")) {
 			const session = thread?.conversation.session;
 			const queue = session && sessionCommandQueue(session);

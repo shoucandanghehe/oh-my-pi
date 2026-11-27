@@ -52,6 +52,7 @@ import {
 	type BtwQueueEdit,
 } from "../../ui/overlays/panels/btw-conversation-pane";
 import type { OverlayHandle, TranscriptBlock } from "../../ui/shell";
+import { isUserPrompt } from "../../ui/transcript/messages/user-message";
 import { actionKey } from "../../ui/keys/hints";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import "../../ui/styles/apps/screen/look";
@@ -936,6 +937,7 @@ export class BtwController {
 					nativeSupports,
 					writeRaw,
 					editInTerminal: nativeSupports ? undefined : this.workspace?.editInTerminal,
+					ansiWorkspace: nativeSupports ? undefined : this.ctx.shell.host?.ansiWorkspace,
 					keybindings: this.ctx.keybindings,
 					revision: this.#durableRevision,
 					threads: () => manager.children,
@@ -983,6 +985,7 @@ export class BtwController {
 					surface: pane.surface,
 					ansiRail: pane.ansiRail,
 					onKey: pane.onKey,
+					isPrompt: isUserPrompt,
 					intercept: pane.intercept,
 					onPasteRequest: pane.onPasteRequest,
 					dispose: () => {
