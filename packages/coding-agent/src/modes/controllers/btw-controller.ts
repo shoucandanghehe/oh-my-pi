@@ -2013,9 +2013,10 @@ export class BtwController {
 					cwd: workspace.owner.sessionManager.getCwd(),
 					rows,
 					columns,
-					nativeSupports,
 					writeRaw,
 					editInTerminal: nativeSupports ? undefined : this.workspace?.editInTerminal,
+					...(nativeSupports ? { nativeSupports } : { mainSession: workspace.owner }),
+					ansiWorkspace: nativeSupports ? undefined : this.ctx.shell.host?.ansiWorkspace,
 					keybindings: this.ctx.keybindings,
 					revision: this.#durableRevision,
 					threads: () => manager.children,
@@ -2061,8 +2062,10 @@ export class BtwController {
 				this.#pane = pane;
 				return {
 					surface: pane.surface,
+					titleDetail: pane.titleDetail,
 					ansiRail: pane.ansiRail,
 					onKey: pane.onKey,
+					isPrompt: isUserPrompt,
 					intercept: pane.intercept,
 					onPasteRequest: pane.onPasteRequest,
 					dispose: () => {

@@ -16,7 +16,7 @@ import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-ut
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { cfgCompactionMethodOrder } from "../session/context-settings";
-import { cfgSteeringTarget } from "./settings";
+import { cfgSteeringTarget, cfgTuiMaxFps } from "./settings";
 
 /**
  * What the question tells the user, beyond the setting's name and values. Each is a sentence or two
@@ -89,6 +89,12 @@ function changed<T>(
 
 /** Every change, oldest first for each setting. */
 export const DEFAULT_CHANGES: readonly DefaultChange[] = [
+	changed(cfgTuiMaxFps, 30, {
+		about: "How often the terminal can repaint.",
+		before: "Both fullscreen and inline views redraw at most 30 times a second.",
+		now: "Fullscreen redraws as needed. Inline keeps its 30 fps limit.",
+		why: "Scrolling and dragging can feel smoother in fullscreen.",
+	}),
 	changed(cfgSteeringTarget, "aside", {
 		about: "What happens to a message you send while omp is working.",
 		before: "omp answers on the side with an extra request and keeps working. Only instructions reach the task.",

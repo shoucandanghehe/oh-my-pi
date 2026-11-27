@@ -40,7 +40,7 @@ async function mount(threads: readonly BtwThread[]) {
 	tern.pump();
 	const connection = (await connecting)!;
 	const revision = signal(0);
-	let selected = threads[0];
+	let selected: BtwThread | undefined = threads[0];
 	const raw: string[] = [];
 	const submitted: { key: string | undefined; draft: BtwPaneDraft; mode: string }[] = [];
 	const cancelled: string[] = [];
