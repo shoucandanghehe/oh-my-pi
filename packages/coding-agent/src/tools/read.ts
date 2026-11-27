@@ -2104,8 +2104,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}
 
 	/**
-	 * Build content for an image: answer an explicit question, return metadata
-	 * to text-only models, or inline pixels for image-capable models.
+	 * Build content for an image: inline pixels for image-capable models, or
+	 * return metadata or an answer from the configured vision route.
 	 */
 	async #loadImageContent(options: {
 		readPath: string;
@@ -2122,6 +2122,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			options;
 		const activeModel = this.session.getActiveModel?.();
 		const canSee = activeModel && sendsImageInputOnWire(activeModel, activeModel.toolResultInput);
+		const questionRouting = cfgImagesQuestionRouting.get(this.session.settings);
 		if (!question && canSee === false) {
 			const outputMime = imageMetadata?.mimeType ?? mimeType;
 			const imageQuestionPath = questionPath ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
@@ -2140,7 +2141,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						: "- Alpha: unknown",
 			];
 			// Under `images.questionRouting: active` a text-only active model cannot answer `?q=` either.
-			if (cfgImagesQuestionRouting.get(this.session.settings) !== "active") {
+			if (questionRouting !== "active") {
 				metadataLines.push(
 					"",
 					`To analyze the image, read \`${imageQuestionPath}?q=<question>\` — the question is answered by a vision model and returned as text.`,
@@ -2154,14 +2155,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			throw new ToolError(`Image file too large: ${sizeStr} exceeds ${maxStr} limit.`);
 		}
 		try {
-			const resolved = question ? resolveImageQuestionModel(this.session) : undefined;
+			const resolved =
+				question &&
+				(questionRouting === "active" || !canSee || this.session.settings.getModelRole("vision")?.trim())
+					? resolveImageQuestionModel(this.session)
+					: undefined;
 			const imageLoadOptions = {
 				path: readPath,
 				cwd: this.session.cwd,
 				autoResize: !cfgImagesNoAutoResize.get(this.session.settings),
 				maxBytes: MAX_IMAGE_SIZE,
 				resolvedPath: absolutePath,
-				excludeWebP: webpExclusionForModel(resolved?.model ?? this.session.getActiveModel?.()),
+				excludeWebP: webpExclusionForModel(resolved?.model ?? activeModel),
 			};
 			const imageInput =
 				imageKind === "svg"
