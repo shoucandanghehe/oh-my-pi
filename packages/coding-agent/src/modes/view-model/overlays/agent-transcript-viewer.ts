@@ -16,13 +16,11 @@ export type AgentTranscriptEntry =
 
 /** Local filesystem and session parsing capabilities supplied by the host. */
 export interface AgentTranscriptSource {
-	/**
-	 * Sync primitives drive the first paint and the incremental tail. When the
-	 * host also supplies `promises.readFile` (e.g. passes `node:fs` itself), full
-	 * reloads after rotation/rewrite read the file off the UI thread.
-	 */
-	fs: Pick<typeof fs, "openSync" | "closeSync" | "readSync" | "readFileSync" | "statSync"> & {
-		promises?: Pick<typeof fs.promises, "readFile">;
-	};
+	fs: Pick<typeof fs, "openSync" | "closeSync" | "readSync" | "readFileSync" | "statSync">;
 	parseEntries(text: string): AgentTranscriptEntry[];
+	visitEntries(
+		filePath: string,
+		visit: (entry: AgentTranscriptEntry) => void,
+		options: VisitEntriesFromFileStreamOptions,
+	): Promise<unknown>;
 }
