@@ -771,6 +771,13 @@ function isClosedFence(token: Token): boolean {
 /** Rows of the settled heads of streaming documents, by prefix (see `renderMarkdownFrame`). */
 const settledHeads = new LRUCache<string, readonly string[]>({ max: 64 });
 
+/** Lexemes do not depend on reflow width or paint options. Only completed documents go here. */
+const completedLexed = new LRUCache<string, TokensList>({
+	max: 64,
+	maxSize: 1024 * 1024,
+	sizeCalculation: (_tokens, source) => source.length,
+});
+
 /**
  * A cache key for blocks rendered under `options` at `width` with the
  * document's reference definitions `links`; undefined when options hold
@@ -950,7 +957,12 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 	const inner = Math.max(1, width - 2 * (options.paddingX ?? 0));
 	const paddingY = options.paddingY ?? 0;
 	if (!stream) {
-		const tokens = lexMarkdown(repairOrphanClosingFence(normalized));
+		const text = repairOrphanClosingFence(normalized);
+		let tokens = completedLexed.get(text);
+		if (!tokens) {
+			tokens = lexMarkdown(text);
+			completedLexed.set(text, tokens);
+		}
 		const key = blockKey(width, options, linksKey(tokens));
 		const rows = renderPart(tokens, inner, width, options, key, false);
 		return { rows: paddingY > 0 ? padVertically(rows, width, paddingY, []) : rows, stable: 0 };
