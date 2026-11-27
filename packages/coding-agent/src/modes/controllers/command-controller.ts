@@ -349,7 +349,7 @@ export class CommandController {
 			});
 			return;
 		}
-		const { columns, rows } = untrack(size);
+		const { columns, rows } = untrack(this.ctx.shell.mainSize);
 		const inline = this.ctx.commandReportRows() ?? rows;
 		const height = renderBlock(node, columns, {
 			env: staticEnvironment(currentTheme()),
@@ -974,7 +974,7 @@ export class CommandController {
 		}
 
 		const now = Date.now();
-		const columns = this.ctx.shell.size().columns;
+		const columns = this.ctx.shell.mainSize().columns;
 		let info = `${currentTheme().fg("dim", "Running:")} ${tree.running.length}\n`;
 		if (tree.running.length === 0 && tree.recent.length === 0) {
 			info += `\n${currentTheme().fg("dim", "No async jobs yet.")}`;

@@ -7,9 +7,11 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task";
 import type { TodoPhase, TodoStatus } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { cfgTasksTodoClearDelay } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { createSurface, jsx } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
+import { cfgTuiScreen } from "../src/modes/settings";
 import { StatusHud, TodoHud } from "../src/ui/dock";
 import { getCurrentThemeName, setTheme } from "../src/ui/theme/service";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -94,6 +96,39 @@ describe("InteractiveMode todo HUD", () => {
 		extraModes.push(mode);
 		await mode.reloadTodos();
 	}
+
+	it("scrolls a tall fullscreen Todo under the pointer without moving the composer or sibling", async () => {
+		cfgTuiScreen.override(session.settings, "fullscreen");
+		await mode.init({ suppressWelcomeIntro: true });
+		const { term } = harness;
+		const workspace = mode.shell.host!.ansiWorkspace!;
+		expect(
+			workspace.open(
+				"side",
+				() => ({ surface: createSurface(() => ({ main: jsx("text", { text: "sibling pane" }) })) }),
+				{ focus: false },
+			),
+		).toBe(true);
+		mode.setTodos(
+			Array.from({ length: 60 }, (_, i) => ({ content: `scroll task ${i}`, status: "pending" as const })),
+		);
+		mode.setTodoExpanded(true);
+		term.type("keep Todo draft");
+		await term.waitFor(rows => rows.some(row => row.includes("scroll task 59")));
+		const before = term.screen();
+		const firstTask = (rows: string[]) => Number(rows.join("\n").match(/scroll task (\d+)/)?.[1]);
+		const siblingRow = (rows: string[]) => rows.findIndex(row => row.includes("sibling pane"));
+		const todoRow = before.findIndex(row => row.includes("scroll task"));
+		const composerRow = before.findIndex(row => row.includes("keep Todo draft"));
+		expect(siblingRow(before)).toBeGreaterThanOrEqual(0);
+		expect(composerRow).toBeGreaterThanOrEqual(0);
+
+		term.mouse({ x: 8, y: todoRow, button: "wheel-up" });
+		await term.waitFor(rows => firstTask(rows) < firstTask(before));
+		const after = term.screen();
+		expect(after[composerRow]).toBe(before[composerRow]!);
+		expect(siblingRow(after)).toBe(siblingRow(before));
+	});
 
 	it.each([
 		[0, false],
