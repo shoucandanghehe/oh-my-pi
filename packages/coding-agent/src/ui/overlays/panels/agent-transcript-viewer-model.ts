@@ -37,7 +37,10 @@ import {
 } from "../../../session/transcript/transcript-entry";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
 import { fileChangeToolCall, type ToolCall, type ToolCallOptions } from "../../transcript/tool-block";
-import { splitAssistantMessageToolTimeline } from "../../../session/transcript/transcript-render-helpers";
+import {
+	parentIrcForDisplay,
+	splitAssistantMessageToolTimeline,
+} from "../../../session/transcript/transcript-render-helpers";
 import { type LinkTargetHost, refreshAssistantMessageLinkTargets } from "../../../session/transcript/link-targets";
 import { SideToolCalls } from "../../transcript/side-tool-calls";
 import type { LineValue } from "./common";
@@ -694,11 +697,12 @@ export class AgentTranscriptViewerModel {
 						this.#turnStartedAt = message.userInitiated ? message.timestamp : undefined;
 					}
 					if (message.role !== "user") break;
-					if (message.parentIrc) {
+					const parentIrc = parentIrcForDisplay(message);
+					if (parentIrc) {
 						added.push({
 							kind: "parentIrc",
 							id: entry.id,
-							parentIrc: message.parentIrc,
+							parentIrc,
 							timestamp: message.timestamp,
 						});
 						break;

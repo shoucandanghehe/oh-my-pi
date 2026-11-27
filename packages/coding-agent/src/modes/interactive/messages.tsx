@@ -34,6 +34,7 @@ import {
 	type CustomMessage,
 } from "../../session/transcript/messages";
 import { imageContent, userMessageDisplayText } from "../../session/transcript/transcript-entry";
+import { parentIrcForDisplay } from "../../session/transcript/transcript-render-helpers";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
 import { CollabPrompt } from "../../ui/transcript/figures/collab";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
@@ -318,8 +319,8 @@ function promptFace(
 	env: MessageFaceEnv,
 	options: MessageFaceOptions | undefined,
 ): MessageFace | undefined {
-	if (message.parentIrc) {
-		const parentIrc = message.parentIrc;
+	const parentIrc = parentIrcForDisplay(message);
+	if (parentIrc) {
 		return {
 			face: () => <ParentIrcMessage parentIrc={parentIrc} timestamp={message.timestamp} expanded={env.expanded} />,
 		};
