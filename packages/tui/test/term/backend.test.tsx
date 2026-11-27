@@ -207,7 +207,7 @@ describe("TermBackend animation", () => {
 			theme: () => PLAIN_THEME,
 			screen: () => "fullscreen",
 			separator: () => 0,
-			tickInterval: 80,
+			spinnerInterval: 80,
 		});
 		try {
 			backend.start();

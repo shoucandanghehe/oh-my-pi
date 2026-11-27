@@ -488,7 +488,10 @@ export class TermBackend {
 						const input = split.peek() ? this.#workspace.pane(id)?.input : this.#inlineInput;
 						return this.#running && this.#pointerFocused && surface.layer() === input?.layer;
 					},
-					requestRender: () => this.requestRender(),
+					requestRender: () => {
+						this.#workspace.invalidate(id);
+						this.requestRender();
+					},
 					settleFrame: () => {
 						if (this.#frameRequested) this.renderNow();
 					},
@@ -529,6 +532,7 @@ export class TermBackend {
 			}),
 			this.#driver.onCapabilities(capabilities => {
 				this.#hyperlinks.set(capabilities.hyperlinks);
+				this.#workspace.invalidate();
 				this.#textSizing.set(capabilities.textSizing);
 				this.requestRender();
 			}),
@@ -647,7 +651,11 @@ export class TermBackend {
 		this.#lastFrame = performance.now();
 		let plan = this.#composeWatched();
 		// An image budget change after painting means the rows it painted are stale.
-		for (let pass = 0; pass < 3 && this.#driver.images?.settle(); pass++) plan = this.#composeWatched();
+		for (let pass = 0; pass < 3 && this.#driver.images?.settle(); pass++) {
+			this.#workspace.invalidate();
+			plan = this.#composeWatched();
+		}
+		if (this.workspace) this.#workspace.updateTailMotion(this.#options.scrollbar?.() ?? true, this.#split.peek());
 		const written = this.#driver.present(plan);
 		// A frame whose history the driver did not write was not drawn inline either: the screen is as it was.
 		if (!plan.history || written === plan.history.id) this.#pin = this.#nextPin;
@@ -699,9 +707,10 @@ export class TermBackend {
 
 	#scheduleTick(smooth: boolean): void {
 		if (!this.#running || this.#options.clock) return;
-		const delay = smooth
+		const interval = smooth
 			? SMOOTH_TICK_MS
 			: Math.min(untrack(this.#env.spinnerInterval) || DEFAULT_SPINNER_INTERVAL_MS, DEFAULT_SPINNER_INTERVAL_MS);
+		const delay = Math.max(interval, this.workspace ? read(this.#options.frameInterval ?? 0) : 0);
 		if (this.#tick !== undefined) {
 			if (this.#tickDelay <= delay) return;
 			clearTimeout(this.#tick);
@@ -859,7 +868,7 @@ export class TermBackend {
 			return this.#workspace.paint(
 				(pane, width, height) => this.#composeSurface(pane.mount.surface, width, height, pane),
 				this.#options.theme(),
-				this.#reduceMotion(),
+				this.#env.reduceMotion(),
 			);
 		}
 		const width = Math.max(1, this.#driver.columns);
@@ -1435,6 +1444,7 @@ export class TermBackend {
 					break;
 				}
 				case "mouse":
+					if (pane) this.#workspace.invalidate(id);
 					this.#onMouse(event.mouse, surface, id, pane);
 					break;
 				default:
