@@ -488,15 +488,21 @@ describe("guest ask room ownership", () => {
 });
 
 describe("guest ask dialog mapping", () => {
-	it("offers Next before anything is checked and submits the empty answer", async () => {
+	it("offers Next and Chat but no Other for fixed-choice multi-selects, and submits the empty answer", async () => {
 		const publish = spyOn(registry, "publishCollabHost");
 		const { controller, guest } = await openAsk();
 		const result = controller.showAskDialog([
-			{ id: "q1", question: "Pick several?", options: [{ label: "Option A" }, { label: "Option B" }], multi: true },
+			{
+				id: "q1",
+				question: "Pick several?",
+				options: [{ label: "Option A" }, { label: "Option B" }],
+				allowCustomInput: false,
+				multi: true,
+			},
 		]);
 		const select = await nextSelect(guest);
 		expect(publish.mock.calls[0]![0].snapshot().inputKind).toBe("ask");
-		expect(select.labels).toContain("Next →");
+		expect(select.labels).toEqual(["Option A", "Option B", "Next →", "Chat about this"]);
 		expect(select).not.toHaveProperty("ask");
 		guest.send({ t: "ui-response", reqId: select.reqId, value: "Next →" });
 		const settled = await result;
@@ -510,10 +516,11 @@ describe("guest ask dialog mapping", () => {
 			{
 				id: "q1",
 				question: "Pick\r\rone?",
+				allowCustomInput: false,
 				options: [{ label: "Retry\rnow", description: "Try\r\ragain." }, { label: "Abort" }],
 			},
 		]);
-		expect((await answerSelect(guest, "Retry now")).labels.slice(0, 2)).toEqual(["Retry now", "Abort"]);
+		expect((await answerSelect(guest, "Retry now")).labels).toEqual(["Retry now", "Abort", "Chat about this"]);
 		expect(await result).toMatchObject({
 			kind: "submit",
 			results: [{ options: ["Retry\rnow", "Abort"], selectedOptions: ["Retry\rnow"] }],
