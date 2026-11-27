@@ -1313,12 +1313,15 @@ describe("ExtensionRunner", () => {
 					ctx.ui.notify("Waiting for confirmation");
 					await new Promise(resolve => setTimeout(resolve, 8));
 					await ctx.ui.confirm("High-risk command", "Allow this command?");
+					await ctx.ui.localAskDialog([{ id: "host", question: "Allow?", options: [{ label: "Yes" }] }]);
 					await ctx.ui.custom(() => ({}));
 					ctx.ui.notify("Custom settled");
 					await Promise.withResolvers().promise;
 				});`),
 			});
 			const dialog = Promise.withResolvers<boolean>();
+			const localStarted = Promise.withResolvers<AbortSignal | undefined>();
+			const localAnswer = Promise.withResolvers<undefined>();
 			const customDialog = Promise.withResolvers<void>();
 			const [handlerStarted, confirmationStarted, customStarted, customCompleted] = [0, 1, 2, 3].map(() =>
 				Promise.withResolvers<void>(),
@@ -1346,6 +1349,10 @@ describe("ExtensionRunner", () => {
 					dialogSignal?.addEventListener("abort", () => dialog.resolve(false), { once: true });
 					return await dialog.promise;
 				},
+				localAskDialog: (_questions, options) => {
+					localStarted.resolve(options?.signal);
+					return localAnswer.promise;
+				},
 				custom,
 			});
 			init(runner, { ui });
@@ -1369,14 +1376,19 @@ describe("ExtensionRunner", () => {
 			expect(dialogSignal?.aborted).toBe(false);
 
 			dialog.resolve(true);
+			const localSignal = await localStarted.promise;
+			expect(localSignal).toBeDefined();
+			advance(208);
+			expect(localSignal?.aborted).toBe(false);
+			localAnswer.resolve(undefined);
 			await customStarted.promise;
 			expect(customSignal?.aborted).toBe(false);
-			advance(208);
+			advance(308);
 			expect(customSignal?.aborted).toBe(false);
 
 			customDialog.resolve();
 			await customCompleted.promise;
-			advance(225);
+			advance(325);
 			await Promise.resolve();
 			await Promise.resolve();
 			vi.advanceTimersByTime(0);
