@@ -149,6 +149,7 @@ export function createInputContext<C extends object = object, S extends object =
 		composer: editor,
 		...input.context,
 		shell: {
+			native: () => false,
 			focused: () => focused,
 			input: (event: InputEvent) => input.dispatch(ctx, event),
 			overlays: { open: () => overlayVisible },
