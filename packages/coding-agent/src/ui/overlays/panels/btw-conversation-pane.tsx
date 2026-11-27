@@ -39,6 +39,7 @@ import {
 	sessionCommandQueue,
 	type YieldCompaction,
 } from "../../../session/session-command-queue";
+import { BUILTIN_SLASH_COMMANDS } from "../../../slash-commands/builtin-registry";
 import { isClipboardTerminalLocal, readClipboardContent, readImageFromClipboard } from "../../../utils/clipboard";
 import { Composer, type ComposerSlots } from "../../composer/composer";
 import { queuedLine } from "../../dock/queue";
@@ -113,8 +114,6 @@ const COMMANDS = [
 	{ name: "stop", description: "Cancel this thread’s reply" },
 	{ name: "continue", description: "Continue paused conversations" },
 	{ name: "retry", description: "Retry this thread’s last reply" },
-	{ name: "queue", description: "Queue a follow-up", argumentHint: "<message>", allowArgs: true },
-	{ name: "compact", description: "Compact this BTW thread", argumentHint: "[mode] [focus]", allowArgs: true },
 	{ name: "tree", description: "Navigate this BTW thread’s history" },
 	{
 		name: "handoff",
@@ -160,7 +159,10 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		this.surface = createSurface(() => {
 			composer = new Composer({
 				placeholder: "Ask BTW…",
-				autocomplete: new CombinedAutocompleteProvider(COMMANDS, options.cwd),
+				autocomplete: new CombinedAutocompleteProvider(
+					[...COMMANDS, ...BUILTIN_SLASH_COMMANDS.filter(cmd => cmd.name === "queue" || cmd.name === "compact")],
+					options.cwd,
+				),
 			});
 			if (options.nativeSupports) composer.setSlots(this.#nativeStatus());
 			else {
