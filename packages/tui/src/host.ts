@@ -22,7 +22,7 @@
 import { createTerminalDriver, type ProcessTerminalDriver, type TerminalDriverOptions } from "./driver";
 import { LoopWatchdog } from "./diag/loop-watchdog";
 import type { KeyEvent } from "./events";
-import { DEFAULT_HELLO_FEATURES, encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
+import { DEFAULT_HELLO_FEATURES, encodeHelloQuery, HELLO_TIMEOUT_MS, NativeSurfaces, TspConnection } from "./native";
 import { isTernPane, replaysPromptMarks } from "./driver/caps/identity";
 import type { UiNode } from "./node";
 import type { Surface } from "./surface";
@@ -39,10 +39,10 @@ import type { Theme } from "./theme/contract";
 import { prepareHighlighting } from "./text/highlight";
 import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
-import { CURSOR_HIDE } from "./driver/output/ansi";
+import { CURSOR_HIDE, CURSOR_SHOW } from "./driver/output/ansi";
 import { logger } from "@oh-my-pi/pi-utils";
 import { markExpectedCleanupError } from "@oh-my-pi/pi-utils/postmortem";
-import { type Accessor, type Reactive, signal } from "./reactive";
+import { type Accessor, createRoot, effect, type Reactive, signal } from "./reactive";
 
 /** Configuration of {@link startHost}. */
 export interface HostOptions extends Pick<
@@ -358,7 +358,8 @@ type Renderer = Pick<
  * would print the TSP messages). When the terminal answers DA1 without it
  * later, answers a version this build does not speak, or stays silent for
  * {@link HELLO_CONFIRM_MS}, the surface closes and the host falls back to the
- * terminal renderer ({@link Host.onChange}).
+ * terminal renderer ({@link Host.onChange}). A supported late reply restores
+ * native rendering.
  */
 export async function startHost(options: HostOptions): Promise<Host> {
 	// Grammar regexes compile lazily on first use: compile the common ones on the worker pool now,
@@ -370,7 +371,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	let stopped = false;
 	let haltRenderer: (() => void) | undefined;
 	let cancelConfirmation: (() => void) | undefined;
-	let mouseTracking: MouseTracking | undefined;
+	const requestedMouse = signal<MouseTracking | undefined>(undefined);
 	const driver = createTerminalDriver(
 		{
 			isLoopStalled: () => watchdog.isStalled(),
@@ -393,14 +394,22 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			haltRenderer?.();
 		},
 	);
-	// Both read the reply to the driver's `hello` probe, so they exist before it starts.
 	const optimistic = native && isTernPane(env);
-	const assumed = optimistic ? TspConnection.assume(driver) : undefined;
-	// A terminal that answers the hello batch's DA1 first speaks no TSP: rows start without waiting out the deadline.
-	const connecting =
-		native && !optimistic
-			? TspConnection.connect(driver, { queried: true, settled: listener => driver.onHelloSettled(listener) })
-			: Promise.resolve(null);
+	// Keep one reader from before the probe is sent through the non-optimistic startup deadline.
+	const probe = native ? TspConnection.assume(driver) : undefined;
+	const startupHello = probe && !optimistic ? Promise.withResolvers<void>() : undefined;
+	const offHello = startupHello && probe?.onHello(() => startupHello.resolve());
+	const offSettled = startupHello && driver.onHelloSettled(() => startupHello.resolve());
+	const cancelTimeout = startupHello && probe?.clock.setTimeout(() => startupHello.resolve(), HELLO_TIMEOUT_MS);
+	const stopWaiting = (): void => {
+		offHello?.();
+		offSettled?.();
+		cancelTimeout?.();
+	};
+	cancelConfirmation = () => {
+		startupHello?.resolve();
+		probe?.close();
+	};
 	// Keys typed while the driver probes and the renderer is chosen would reach no listener: hold them for it.
 	const early: InputEvent[] = [];
 	const offEarly = driver.onInput(event => {
@@ -412,17 +421,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	} catch (error) {
 		offEarly();
 		watchdog.stop();
-		assumed?.close();
+		stopWaiting();
+		probe?.close();
 		throw error;
 	}
 	if (options.title) driver.setTitle(options.title);
-	let connection = await connecting;
-	if (assumed) {
-		// The `hello` never went out (a multiplexer swallows APC), or the terminal already declined it
-		// (DA1 came first, or the reply named a version this build does not speak).
-		if (driver.tspExpected && assumed.confirmation !== "unsupported") connection = assumed;
-		else assumed.close();
-	}
+	if (startupHello && driver.tspProbed) await startupHello.promise;
+	stopWaiting();
+	cancelConfirmation = undefined;
+	// The `hello` never went out, or the terminal already declined it.
+	const candidate = driver.tspProbed && probe?.confirmation !== "unsupported" ? probe : undefined;
+	if (!candidate) probe?.close();
 	// The repository's `tui` debug tool names a socket here. Imported lazily: hosts without it load none of the server.
 	const debugPath = Bun.env.OMP_TUI_DEBUG;
 	const debug = debugPath ? new (await import("./debug/server")).DebugServer(debugPath) : undefined;
@@ -431,7 +440,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	// Do not reopen a surface after that release (or report a second fatal error).
 	if (stopped) {
 		offEarly();
-		connection?.close();
+		candidate?.close();
 		throw markExpectedCleanupError(new Error("terminal stopped during startup"));
 	}
 
@@ -464,10 +473,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			backend.release();
 		};
 		debug?.start({ surface: options.surface, driver, native: true, theme: options.theme, stop: host.stop });
+		const close = (): void => {
+			backend.stop(false);
+			driver.writeRaw(CURSOR_SHOW);
+		};
 		const halt = (): void => {
 			cancelHold?.();
 			try {
-				backend.stop(false);
+				close();
 			} finally {
 				connection.close();
 				nativeConnection = undefined;
@@ -511,7 +524,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			requestFrame: () => {},
 			presentNow: () => backend.flush(),
 			async suspend(run) {
-				backend.stop(false);
+				close();
 				await driver.stop();
 				try {
 					return await run();
@@ -564,7 +577,21 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			environment: backend.environment,
 			stop: host.stop,
 		});
+		const watchMouse = (): (() => void) =>
+			createRoot(dispose => {
+				effect(() => {
+					const fullscreen = options.screen?.() === "fullscreen";
+					let tracking = requestedMouse() ?? (fullscreen ? "drag" : "off");
+					if (fullscreen && tracking === "drag" && backend.workspace?.pointerMotion()) tracking = "any";
+					driver.setMouse(tracking, fullscreen);
+				});
+				return dispose;
+			});
+		let stopMouse = watchMouse();
+		let released = false;
 		haltRenderer = () => {
+			released = true;
+			stopMouse();
 			debug?.stop();
 			backend.dispose();
 		};
@@ -589,7 +616,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			requestFrame: () => backend.requestRender(),
 			presentNow: () => backend.presentPending(),
 			setMouse(tracking) {
-				driver.setMouse(tracking, options.screen?.() === "fullscreen");
 				if (tracking === "off") backend.clearHover();
 			},
 			scroll: by => backend.scroll(by),
@@ -598,6 +624,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			extendSelection: motion => backend.extendSelection(motion),
 			async suspend(run) {
 				backend.renderNow();
+				stopMouse();
 				backend.stop();
 				await driver.stop();
 				try {
@@ -605,16 +632,18 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				} finally {
 					if (!stopped) {
 						await driver.start();
-						// Fullscreen-only sessions have no normal-screen content to replay.
-						const fullscreen = options.screen?.() === "fullscreen";
-						if (fullscreen) driver.setMouse(mouseTracking ?? "off", true);
-						if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
-						backend.start();
+						if (!released) {
+							// A supported hello during restart may have already handed these rows to Tern.
+							stopMouse = watchMouse();
+							if (options.screen?.() !== "fullscreen" || backend.wroteHistory) driver.resetDisplay();
+							backend.start();
+						}
 					}
 				}
 			},
 			stop() {
 				// Only the original surface is flushed to normal-screen history.
+				stopMouse();
 				try {
 					backend.flush();
 				} finally {
@@ -665,7 +694,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			return () => changeListeners.delete(listener);
 		},
 		setMouse(tracking) {
-			mouseTracking = tracking;
+			requestedMouse.set(tracking);
 			renderer.setMouse(tracking);
 		},
 		scroll: by => renderer.scroll(by),
@@ -685,8 +714,27 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			}
 		},
 	};
+	const connection =
+		candidate && (driver.tspExpected || candidate.confirmation === "confirmed") ? candidate : undefined;
 	if (!connection && options.clear) driver.resetDisplay();
 	renderer = connection ? nativeRenderer(connection) : termRenderer();
+	// A DA1 or startup deadline can win the race with Tern's reply. Keep listening to the
+	// original probe; do not open another native surface until a supported hello confirms it.
+	const listenLate = (late: TspConnection): void => {
+		cancelConfirmation = () => late.close();
+		const off = late.onHello(confirmed => {
+			off();
+			cancelConfirmation = undefined;
+			if (!confirmed || stopped) return late.close();
+			// Do not flush the transcript into normal-screen history at a renderer handoff.
+			haltRenderer?.();
+			driver.finishFrames();
+			renderer = nativeRenderer(late);
+			renderer.setMouse(requestedMouse.peek() ?? "off");
+			changed();
+		});
+	};
+	if (candidate && !connection) listenLate(candidate);
 	offEarly();
 	for (const event of early) if (!options.intercept?.(event)) renderer.dispatch(event);
 	if (connection?.confirmation === "assumed") {
@@ -697,6 +745,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			logger.warn("TSP: terminal did not confirm the surface; falling back to rows", { reason });
 			renderer.stop();
 			renderer = termRenderer();
+			if (unconfirmed.confirmation !== "unsupported") listenLate(TspConnection.assume(driver));
 			changed();
 		};
 		const offHello = unconfirmed.onHello(confirmed => {
