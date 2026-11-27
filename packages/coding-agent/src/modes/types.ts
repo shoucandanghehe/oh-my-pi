@@ -39,7 +39,12 @@ import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import type { DroppedPrompt, PausedExitParticipant, PromptFollowUp } from "../session/agent-session-types";
+import type {
+	DroppedPrompt,
+	PausedExitParticipant,
+	PromptFollowUp,
+	RestoredQueuedMessage,
+} from "../session/agent-session-types";
 import type { CompactMode } from "../session/compact-modes";
 import type { ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -1087,7 +1092,7 @@ export interface InteractiveModeContext {
 	handleCtrlZ(): void;
 	/** Re-query terminal appearance for an explicit display reset, then immediately replay the display. */
 	resetDisplayAfterAppearanceRefresh(): void;
-	handleDequeue(): void;
+	restoreEditedQueueMessage(message: RestoredQueuedMessage | undefined): void;
 	handleImagePaste(): Promise<boolean>;
 	/** Attach a pasted image path to the main editor or an image-accepting prompt; other prompts refuse. */
 	handleImagePathPaste(path: string): Promise<void>;

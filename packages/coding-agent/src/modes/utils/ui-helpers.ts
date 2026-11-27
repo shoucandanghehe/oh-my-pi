@@ -6,12 +6,12 @@ import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
-import type { QueueSnapshot } from "../../session/agent-session-types";
+import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
@@ -43,7 +43,7 @@ import {
 } from "../../session/transcript/transcript-render-helpers";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
-import type { QueuedMessageGroup } from "../../ui/dock/queue";
+import type { QueuedMessageEdit, QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
@@ -255,6 +255,8 @@ export class UiHelpers {
 	readonly #notices = new WeakSet<TranscriptBlock>();
 	/** Session and model the last active-model notice named; cleared while no declaring provider serves. */
 	#activeModelNoticeKey: string | undefined;
+	readonly #heldEditIds = new WeakMap<object, number>();
+	#heldEditSeq = 0;
 
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -1114,27 +1116,60 @@ export class UiHelpers {
 
 	/** Feed the queued-message band: the session's steering and follow-ups, plus the compaction queue. */
 	updatePendingMessagesDisplay(): void {
-		const queued: QueueSnapshot = this.ctx.viewSession.getQueuedMessages();
-		const steering = queued.richText?.steering ?? queued.steering.map(text => legacyTextToRichText(text));
-		const followUp = queued.richText?.followUp ?? queued.followUp.map(text => legacyTextToRichText(text));
-		let steeringMessages: RichText[] | undefined;
-		let followUpMessages: RichText[] | undefined;
+		const session = this.ctx.viewSession;
+		const queued = session.getQueuedMessages();
+		const ids = queued.steering.length || queued.followUp.length ? session.getQueuedMessageEditIds() : undefined;
+		const edit = (id: string, take: () => RestoredQueuedMessage | undefined): QueuedMessageEdit => ({
+			id: `${session.instanceKey}/${id}`,
+			restore: () => {
+				if (this.ctx.viewSession === session) this.ctx.restoreEditedQueueMessage(take());
+			},
+		});
+		const group = (kind: QueuedMessageGroup["kind"], queue: "steering" | "followUp") => ({
+			kind,
+			messages: [...(queued.richText?.[queue] ?? queued[queue].map(text => legacyTextToRichText(text)))],
+			edits: queued[queue].map((text, index) => {
+				const id = ids?.[queue][index];
+				return id === undefined ? undefined : edit(id, () => session.takeQueuedMessageAt(queue, index, text, id));
+			}),
+		});
+		const steering = group("steering", "steering");
+		const followUp = group("follow-up", "followUp");
 		if (!this.ctx.focusedAgentId) {
-			if (this.ctx.yieldCompaction) followUpMessages = [...followUp, this.ctx.yieldCompaction.text];
+			const heldId = (entry: object) => {
+				let id = this.#heldEditIds.get(entry);
+				if (id === undefined) {
+					id = ++this.#heldEditSeq;
+					this.#heldEditIds.set(entry, id);
+				}
+				return `held:${id}`;
+			};
+			const request = this.ctx.yieldCompaction;
+			if (request) {
+				followUp.messages.push(["Compaction queued · ", request.richText ?? request.text]);
+				followUp.edits.push({
+					id: `${session.instanceKey}/${heldId(request)}`,
+					restore: () => {
+						if (this.ctx.viewSession !== session || this.ctx.yieldCompaction !== request) return;
+						this.ctx.restoreCompactionQueueToEditor("Restored queued compaction and held input to editor");
+					},
+				});
+			}
 			for (const entry of this.ctx.compactionQueuedMessages) {
-				const richText = entry.richText ?? entry.text;
-				if (entry.mode === "steer") (steeringMessages ??= [...steering]).push(richText);
-				else (followUpMessages ??= [...followUp]).push(richText);
+				const target = entry.mode === "steer" ? steering : followUp;
+				target.messages.push(entry.richText ?? entry.text);
+				target.edits.push(
+					edit(heldId(entry), () => {
+						const index = this.ctx.compactionQueuedMessages.indexOf(entry);
+						if (index < 0) return undefined;
+						return this.ctx.compactionQueuedMessages.splice(index, 1)[0];
+					}),
+				);
 			}
 		}
 		const queue = this.ctx.hud.queue;
 		queue.dequeueKey.set(this.ctx.keybindings.keysFor("app.message.dequeue")[0] ?? "alt+up");
-		queue.onEdit = () => this.ctx.handleDequeue();
-		const groups: QueuedMessageGroup[] = [
-			{ kind: "steering", messages: steeringMessages ?? steering },
-			{ kind: "follow-up", messages: followUpMessages ?? followUp },
-		];
-		queue.groups.set(groups.filter(group => group.messages.length > 0));
+		queue.groups.set([steering, followUp].filter(group => group.messages.length > 0));
 	}
 
 	queueCompactionMessage(

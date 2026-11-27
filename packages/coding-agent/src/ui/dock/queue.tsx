@@ -3,12 +3,9 @@
  * Messages queued while the agent works (`pendingMessages` slot): steering
  * messages (Enter) and those waiting for the turn to yield (Ctrl+Q).
  *
- * - Natively (role `omp.queue`): a stack of pills, one per message: a `send`
- *   icon for a steering message or a `clock` icon for one waiting for the
- *   yield (role `omp.queue.icon.<kind>`), the text on one line, the total
- *   (`2 queued`) in the first pill when several wait, and an Edit control
- *   (`omp.queue.edit`) whose click sends `queue.edit` — answered like the
- *   dequeue key (the messages go back into the editor).
+ * - Natively (role `omp.queue`): one pill per entry with a queue icon and
+ *   a single-line label. Pending rows can restore that exact entry; views
+ *   without per-entry edits keep their dequeue action.
  * - In a text terminal (`src/ui/styles/dock/queue.ts`): a blank row, then per
  *   group a muted `Steering · 1` heading over dim numbered rows, then the dim
  *   hint `└ ⌥↑ to edit`; every row cut to one line.
@@ -25,6 +22,15 @@ export interface QueuedMessageGroup {
 	/** Which queue the messages wait in; picks the heading and the native icon. */
 	readonly kind: "steering" | "follow-up";
 	readonly messages: readonly RichText[];
+	/** Custom heading for queues held by compaction. */
+	readonly label?: string;
+	/** Per-chip actions when supplied; undefined slots cannot be edited. */
+	readonly edits?: readonly (QueuedMessageEdit | undefined)[];
+}
+
+export interface QueuedMessageEdit {
+	readonly id: string;
+	restore(): void;
 }
 
 /** The heading of each kind of group. */
@@ -39,7 +45,7 @@ export class QueueModel {
 	readonly groups = signal<readonly QueuedMessageGroup[]>([]);
 	/** The `app.message.dequeue` key. */
 	readonly dequeueKey = signal("alt+up");
-	/** The Edit control (natively): the dequeue key's handler. */
+	/** Default native Edit action for views without per-chip actions. */
 	onEdit: (() => void) | undefined;
 }
 
@@ -56,13 +62,14 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 		let first = true;
 		const pills: JSXNode[] = [];
 		for (const group of groups) {
-			const label = QUEUE_LABEL[group.kind];
+			const label = group.label ?? QUEUE_LABEL[group.kind];
 			group.messages.forEach((message, index) => {
+				const edit = group.edits?.[index];
 				const spans = richTextToSpans(message, lines);
 				const lead = first && count > 1;
 				first = false;
 				pills.push(
-					<row key={`${label}/${index}`} role="omp.queue.item" align="center" gap="sm" title={label}>
+					<row key={`${label}/${edit?.id ?? index}`} role="omp.queue.item" align="center" gap="sm" title={label}>
 						<icon
 							key="icon"
 							name={group.kind === "steering" ? "send" : "clock"}
@@ -85,30 +92,30 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 								role="omp.queue.count"
 							/>
 						)}
-						<row
-							key="edit"
-							role="omp.queue.edit"
-							gap="xs"
-							align="center"
-							title={title}
-							actions={{ click: "queue.edit" }}
-						>
-							<kbd keys={kbdKeys(key)} />
-							<text text="Edit" />
-						</row>
+						{(edit || !group.edits) && (
+							<row
+								key="edit"
+								role="omp.queue.edit"
+								gap="xs"
+								align="center"
+								title={title}
+								actions={{ click: "queue.edit" }}
+								onAction={act => {
+									if (act !== "queue.edit") return;
+									if (edit) edit.restore();
+									else model.onEdit?.();
+								}}
+							>
+								<kbd keys={kbdKeys(key)} />
+								<text text="Edit" />
+							</row>
+						)}
 					</row>,
 				);
 			});
 		}
 		return (
-			<col
-				role="omp.queue"
-				gap="xs"
-				term={{ groups, key }}
-				onAction={act => {
-					if (act === "queue.edit") model.onEdit?.();
-				}}
-			>
+			<col role="omp.queue" gap="xs" term={{ groups, key }}>
 				{pills}
 			</col>
 		);

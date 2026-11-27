@@ -1322,7 +1322,7 @@ export class BtwController {
 		switch (edit.kind) {
 			case "held": {
 				const index = queue.messages.indexOf(edit.message);
-				if (index < 0 || (index === 0 && queue.isFlushing)) return;
+				if (index < 0 || queue.drainingMessage === edit.message) return;
 				queue.messages.splice(index, 1);
 				this.#restoreThreadDraft(workspace, key, edit.message);
 				break;
@@ -1334,7 +1334,7 @@ export class BtwController {
 				break;
 			case "steering":
 			case "followUp": {
-				const message = session.takeQueuedMessage(edit.text, edit.kind);
+				const message = session.takeQueuedMessageAt(edit.kind, edit.index, edit.text, edit.id);
 				if (message) this.#restoreThreadDraft(workspace, key, message);
 				break;
 			}

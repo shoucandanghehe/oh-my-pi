@@ -67,7 +67,7 @@ export interface BtwPaneDraft {
 }
 
 export type BtwQueueEdit =
-	| { kind: "steering" | "followUp"; text: string }
+	| { kind: "steering" | "followUp"; text: string; index: number; id: string }
 	| { kind: "held"; message: CompactionQueuedMessage }
 	| { kind: "compact"; request: YieldCompaction };
 
@@ -137,6 +137,8 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 	readonly #expanded = signal(false);
 	readonly #approval = signal<SummaryApproval | undefined>(undefined);
 	readonly #menu = signal<{ key: string; active: string } | undefined>(undefined);
+	readonly #heldQueueIds = new WeakMap<object, number>();
+	#heldQueueSeq = 0;
 	readonly #lifetime = new AbortController();
 	#approvalTail = Promise.resolve();
 	#mode: "steer" | "followUp" = "steer";
@@ -643,38 +645,63 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		const session = thread?.conversation.session;
 		const queue = session && sessionCommandQueue(session);
 		const pending = session?.getQueuedMessages();
-		const queued: { label: string; text: string; action?: BtwQueueEdit }[] = [];
-		if (pending) {
-			for (const [index, text] of pending.steering.entries())
-				queued.push({
-					label: "Steering",
-					text,
-					action: index < pending.liveSteered ? undefined : { kind: "steering", text },
-				});
-			for (const text of pending.followUp)
-				queued.push({ label: "After yield", text, action: { kind: "followUp", text } });
+		const queued: { id?: string; label: string; text: string; action?: BtwQueueEdit }[] = [];
+		if (pending && session) {
+			const ids = session.getQueuedMessageEditIds();
+			for (const kind of ["steering", "followUp"] as const) {
+				const label = kind === "steering" ? "Steering" : "After yield";
+				for (const [index, text] of pending[kind].entries()) {
+					const id = ids[kind][index];
+					queued.push({
+						id: id && `${session.instanceKey}/${id}`,
+						label,
+						text,
+						action: id ? { kind, text, index, id } : undefined,
+					});
+				}
+			}
 		}
+		const heldId = (entry: object) => {
+			let id = this.#heldQueueIds.get(entry);
+			if (id === undefined) {
+				id = ++this.#heldQueueSeq;
+				this.#heldQueueIds.set(entry, id);
+			}
+			return `${session?.instanceKey}/held:${id}`;
+		};
 		if (queue?.request) {
 			const request = queue.request;
-			queued.push({ label: "Compaction queued", text: request.text, action: { kind: "compact", request } });
+			queued.push({
+				id: heldId(request),
+				label: "Compaction queued",
+				text: request.text,
+				action: { kind: "compact", request },
+			});
 		}
-		for (const message of queue?.messages ?? [])
-			queued.push({ label: "After compaction", text: message.text, action: { kind: "held", message } });
+		for (const message of queue?.messages ?? []) {
+			if (message === queue?.drainingMessage) continue;
+			queued.push({
+				id: heldId(message),
+				label: "After compaction",
+				text: message.text,
+				action: { kind: "held", message },
+			});
+		}
 		return (
 			<col key="btw-actions" gap="xs" onAction={act => this.#action(act)} role="omp.btw.workspace">
 				{thread && queued.length > 0 && (
 					<col
 						role="omp.btw.queue"
 						onAction={act => {
-							const item = queued[Number(act)];
+							const item = queued.find(({ id }) => id === act);
 							if (item?.action && !this.#approval.peek() && !this.#overlays.open())
 								this.options.editQueued(thread.key, item.action);
 						}}
 					>
-						{queued.map(({ label, text, action }, index) => (
-							<row key={String(index)} gap="sm">
+						{queued.map(({ id, label, text, action }, index) => (
+							<row key={id ?? String(index)} gap="sm">
 								<text grow={1} truncate="end" text={`${label} · ${queuedLine(text)}`} />
-								{action && <PaneButton id={String(index)} label="Edit" />}
+								{action && id && <PaneButton id={id} label="Edit" />}
 							</row>
 						))}
 					</col>
