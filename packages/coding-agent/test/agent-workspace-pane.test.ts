@@ -1037,7 +1037,7 @@ test.each([
 ] as const)("ANSI %s preserves the automatic panes the user operated", async (action, keep) => {
 	const clock = new ManualClock();
 	const surface = createSurface(() => ({}));
-	const memory = memoryTerminal({ columns: 200, rows: 25 });
+	const memory = memoryTerminal({ columns: 200, rows: 25, env: { TERM_PROGRAM: "vscode" } });
 	const theme = loadThemeSync("dark", { depth: "truecolor" });
 	const host = await startHost({
 		surface,
@@ -1046,6 +1046,7 @@ test.each([
 		native: false,
 		screen: () => "fullscreen",
 	});
+	host.setMouse("drag");
 	const workspace = host.ansiWorkspace!;
 	const ids = action === "resize" ? (["first", "second"] as const) : (["first", "second", "third"] as const);
 	const running = new Set<string>(ids);
@@ -1083,12 +1084,12 @@ test.each([
 				memory.feed(`\x1b[<0;${x};${y}M\x1b[<32;${toX};${toY}M\x1b[<0;${toX};${toY}m`);
 			const header = rows[0]!;
 			if (action === "resize") {
-				const sash = header.lastIndexOf("│") + 1;
+				const sash = header.lastIndexOf("┃") + 1;
 				const row = Math.floor(rows.length / 2);
 				drag(sash, row, sash - 3, row);
 			} else {
 				const source = header.indexOf("first") + 1;
-				const target = Math.floor(header.indexOf("│") / 2);
+				const target = Math.floor(header.indexOf("┃") / 2);
 				drag(source, 1, target, rows.length);
 			}
 		});
