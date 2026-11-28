@@ -1,4 +1,4 @@
-const VISION_MARKER_REGEX = /\[(Image|Video) #([1-9]\d*)((?:,[^\]\n]*)?)\](?: attachment:\/\/(\2))?/g;
+import { legacyVisionRanges } from "../../../atoms/legacy";
 
 /** Marker for the Nth attached image or video preview: `[Image #N, WxH]`, or `[Image #N]` without dims. */
 export function formatVisionMarker(
@@ -20,16 +20,33 @@ export interface VisionMarkerRange {
 
 /** Each image/video marker in `text` that names one of the first `count` attachments. */
 export function visionMarkerRanges(text: string, count: number): VisionMarkerRange[] {
+	if (count === 0) return [];
 	const ranges: VisionMarkerRange[] = [];
-	if (count === 0) return ranges;
-	const scanner = new RegExp(VISION_MARKER_REGEX.source, "g");
-	for (let match = scanner.exec(text); match !== null; match = scanner.exec(text)) {
-		const n = Number(match[2]);
-		if (n > count) continue;
-		const kind = match[1] === "Video" ? "video" : "image";
-		ranges.push({ from: match.index, to: match.index + match[0].length, kind, n });
+	let end = 0;
+	for (const { from, to, atom } of legacyVisionRanges(text)) {
+		// XML paths may themselves contain bracket markers; they aren't more attachments.
+		if (from < end) continue;
+		end = to;
+		if (atom.n <= count) ranges.push({ from, to, kind: atom.type, n: atom.n });
 	}
 	return ranges;
+}
+
+/** Rewrite the reference while preserving its spelling, dimensions and source path. */
+function remapMarkers(text: string, ranges: readonly VisionMarkerRange[], numberFor: (old: number) => number): string {
+	let result = "";
+	let start = 0;
+	for (const { from, to, n } of ranges) {
+		const next = numberFor(n);
+		if (n === next) continue;
+		const marker = text.slice(from, to);
+		result += text.slice(start, from);
+		result += marker.startsWith("<")
+			? marker.replace(/id="\d+/, `id="${next}`)
+			: marker.replace(/ #\d+/, ` #${next}`).replace(/ attachment:\/\/\d+$/, ` attachment://${next}`);
+		start = to;
+	}
+	return result + text.slice(start);
 }
 
 /**
@@ -38,14 +55,7 @@ export function visionMarkerRanges(text: string, count: number): VisionMarkerRan
  */
 export function shiftImageMarkers(text: string, offset: number, imageCount?: number): string {
 	if (offset === 0 || imageCount === 0) return text;
-	return text.replace(
-		VISION_MARKER_REGEX,
-		(match, kind: string, idx: string, tail: string, attachmentIdx: string | undefined) => {
-			if (imageCount !== undefined && Number(idx) > imageCount) return match;
-			const marker = `[${kind} #${Number(idx) + offset}${tail}]`;
-			return attachmentIdx === undefined ? marker : `${marker} attachment://${Number(attachmentIdx) + offset}`;
-		},
-	);
+	return remapMarkers(text, visionMarkerRanges(text, imageCount ?? Infinity), n => n + offset);
 }
 
 /**
@@ -60,25 +70,11 @@ export function compactImageMarkers(
 	options?: { byAppearance?: boolean },
 ): { text: string; keep: number[] } | null {
 	if (imageCount === 0) return null;
-	const referenced = new Set<number>();
-	const scanner = new RegExp(VISION_MARKER_REGEX.source, "g");
-	for (;;) {
-		const match = scanner.exec(text);
-		if (match === null) break;
-		const n = Number(match[2]);
-		if (n <= imageCount) referenced.add(n);
-	}
+	const ranges = visionMarkerRanges(text, imageCount);
+	const referenced = new Set(ranges.map(range => range.n));
 	const keep = options?.byAppearance ? [...referenced] : [...referenced].sort((a, b) => a - b);
 	if (keep.length === imageCount && keep.every((n, i) => n === i + 1)) return null;
-	const remap = new Map<number, number>(keep.map((n, i) => [n, i + 1]));
-	const rewritten = text.replace(
-		VISION_MARKER_REGEX,
-		(match, kind: string, idx: string, tail: string, attachmentIdx: string | undefined) => {
-			const mapped = remap.get(Number(idx));
-			if (mapped === undefined) return match;
-			const marker = `[${kind} #${mapped}${tail}]`;
-			return attachmentIdx === undefined ? marker : `${marker} attachment://${mapped}`;
-		},
-	);
+	const remap = new Map(keep.map((n, i) => [n, i + 1]));
+	const rewritten = remapMarkers(text, ranges, n => remap.get(n)!);
 	return { text: rewritten, keep: keep.map(n => n - 1) };
 }

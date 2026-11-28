@@ -110,8 +110,9 @@ import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compa
 import type { AgentHubRegistry } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID, type RegistryEvent } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
-import { AgentPaneDraft, type AgentWorkspaceSurface, mountAgentWorkspacePane } from "./agent-workspace-pane";
+import { type AgentWorkspaceSurface, mountAgentWorkspacePane } from "./agent-workspace-pane";
 import type { AgentTreeSpend } from "./view-model/overlays/agent-hub-projection";
+import { AgentPaneDraft } from "./view-model/prompt/agent-pane-draft";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
