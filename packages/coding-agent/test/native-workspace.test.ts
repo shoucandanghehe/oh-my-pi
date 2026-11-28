@@ -48,7 +48,6 @@ test("closing during a split closes the late native block without mounting or fo
 			closed.resolve(block);
 		},
 		async move() {},
-		async balance() {},
 	};
 	const workspace = new NativeWorkspace(client, 1);
 	const opening = workspace.open(
@@ -120,7 +119,6 @@ function realRelayWorkspace(features: readonly string[] = []) {
 		},
 		async close() {},
 		async move() {},
-		async balance() {},
 	};
 	const workspace = new NativeWorkspace(client, 1);
 	return {
@@ -293,7 +291,6 @@ async function observeHeadlessWorkspace(tern: string): Promise<void> {
 			async close(block) {
 				if ((await focusId()) === block) await ctl("close");
 			},
-			async balance() {},
 		};
 		workspace = new NativeWorkspace(client, main);
 		const closed = Promise.withResolvers<void>();
