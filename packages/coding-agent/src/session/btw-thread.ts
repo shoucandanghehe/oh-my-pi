@@ -33,7 +33,7 @@ export type BtwThreadEvent =
 			title: string;
 			titleExplicit?: boolean;
 			createdAt: number;
-			anchorLeafId: string;
+			anchorLeafId: string | null;
 			model: BtwThreadModelRef;
 	  })
 	| (BtwThreadEventBase & { op: "title"; title: string })
@@ -49,11 +49,11 @@ export interface RestoredBtwThread {
 	/** User-supplied headings must survive restoration without automatic renaming. */
 	titleExplicit?: boolean;
 	createdAt: number;
-	anchorLeafId: string;
+	anchorLeafId: string | null;
 	model: BtwThreadModelRef;
 	sideSessionId: string;
 	trailingMessages?: readonly AgentMessage[];
-	baseMessages: readonly AgentMessage[];
+	baseMessages?: readonly AgentMessage[];
 	turns: readonly EphemeralConversationTurn[];
 	/** A request was started even if it left no completed turns. */
 	started?: boolean;

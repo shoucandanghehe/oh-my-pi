@@ -1259,10 +1259,10 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 	};
 	for (const item of items) {
 		if (item.item === "agent") {
-			start = Math.min(start, item.start);
+			if (item.start !== undefined) start = Math.min(start, item.start);
 			const progress = input.sessions.find(session => session.id === item.ref)?.progress;
-			const took = item.duration ?? now - item.start;
-			const meta = [took > 0 ? formatDuration(took) : "", progress?.cost ? formatCost(progress.cost) : ""];
+			const took = item.duration ?? (item.start === undefined ? undefined : now - item.start);
+			const meta = [took && took > 0 ? formatDuration(took) : "", progress?.cost ? formatCost(progress.cost) : ""];
 			agentLane(fleet, item.ref, item.name, item.status, meta.filter(Boolean).join(" · "));
 		} else {
 			for (const entry of item.entries) agentLane(finished, entry.id, entry.name, entry.status, entry.meta);

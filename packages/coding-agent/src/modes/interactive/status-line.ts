@@ -31,6 +31,7 @@ import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { SleepModeState } from "../../session/agent-session-types";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
+import { resolveActiveRepoContextSync } from "../../utils/active-repo-context";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import {
 	BRAND_FADE_MS,
@@ -41,7 +42,7 @@ import {
 } from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
-import { cfgGitEnabled } from "../settings";
+import { cfgGitChildRepoDiscovery, cfgGitEnabled } from "../settings";
 import { readStatusLineSettings, statusLineHost } from "../status-line-host";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
 import {
@@ -863,7 +864,7 @@ export class SessionStatusLine implements StatusLineModel {
 		if (!wantsGit && !wantsPath) return {};
 		if (this.#workspacePane ? !cfgGitEnabled.get(this.#session.settings) : !statusLineHost.gitEnabled()) return {};
 		const snapshot = this.#vcs();
-		const cwd = getProjectDir();
+		const cwd = this.#workspacePane ? this.#session.sessionManager.getCwd() : getProjectDir();
 		const wantsPr = segments.includes("pr");
 		// A preset switch can newly show `pr`: the cached snapshot was read without it.
 		// Read again now — the rate-limited stale path would leave the segment empty for seconds.
@@ -913,7 +914,11 @@ export class SessionStatusLine implements StatusLineModel {
 		const generation = this.#vcsGeneration;
 		let next: VcsSnapshot | undefined;
 		try {
-			const active = statusLineHost.resolveActiveRepo(cwd);
+			const active = this.#workspacePane
+				? cfgGitChildRepoDiscovery.get(this.#session.settings)
+					? resolveActiveRepoContextSync(cwd)
+					: null
+				: statusLineHost.resolveActiveRepo(cwd);
 			const gitCwd = active?.repoRoot ?? cwd;
 			const repository = vcs.repoForDisplay(gitCwd) ?? vcs.repo(gitCwd);
 			if (!repository) {

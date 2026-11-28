@@ -17,6 +17,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import { BtwManager } from "@oh-my-pi/pi-coding-agent/session/btw-manager";
 import { BtwSessionStore } from "@oh-my-pi/pi-coding-agent/session/btw-session-store";
 import type { BtwTurnOptions } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1025,7 +1026,7 @@ it("renders the ANSI BTW status in its composer and pins the topic rail with Alt
 	);
 	try {
 		expect(await controller.start("")).toBe(true);
-		await term.waitFor(rows => rows.some(row => row.includes("Ask a side question without interrupting Main.")));
+		await term.waitFor(rows => rows[1]?.includes("Start this conversation with a question.") === true);
 		term.type("/new");
 		term.press("enter");
 		await term.waitFor(rows => rows[1]?.includes("Start this conversation with a question.") === true, 2000);
@@ -1060,6 +1061,7 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 	const releaseTool = Promise.withResolvers<void>();
 	const sideInputArrived = Promise.withResolvers<void>();
 	const releaseSideInput = Promise.withResolvers<void>();
+	const sideSessionStarted = vi.fn();
 	const lookup: AgentTool = {
 		name: "web_search",
 		label: "Search",
@@ -1096,7 +1098,7 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 	const main = new AgentSession({
 		agent: new Agent({ initialState: { model, systemPrompt: ["Main instructions"], tools: [lookup] } }),
 		sessionManager,
-		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "title.generator": "tiny" }),
 		modelRegistry: registry,
 		sideStreamFn: mock.stream,
 		toolRegistry: new Map([[lookup.name, lookup]]),
@@ -1107,6 +1109,9 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 				resolvedPath: "side-input",
 				error: null,
 				factory: api => {
+					api.on("session_start", () => {
+						sideSessionStarted();
+					});
 					api.on("input", event => {
 						if (event.text === "consume side input") return { handled: true };
 						if (event.text === "hold side input") {
@@ -1120,7 +1125,7 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 			},
 		],
 	});
-	vi.spyOn(main, "generateTitle").mockResolvedValue(null);
+	const generateTitle = vi.spyOn(AgentSession.prototype, "generateTitle").mockResolvedValue(null);
 	const compact = vi.spyOn(AgentSession.prototype, "compact").mockImplementation(async function (this: AgentSession) {
 		compactionStarted.resolve(this);
 		await releaseCompaction.promise;
@@ -1192,7 +1197,10 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 	let controller = new BtwController(ctx, adapter);
 	try {
 		expect(await controller.start("")).toBe(true);
-		expect(draw()).toContain("Ask a side question without interrupting Main");
+		await yieldToIo();
+		expect(sideSessionStarted).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(0);
+		expect(generateTitle).not.toHaveBeenCalled();
 		controller.closeView();
 		expect(mounted).toBeUndefined();
 
@@ -1200,6 +1208,7 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(inlineText(ctx.shell)).toContain("to open thread");
 		expect(await controller.handleOpenThread()).toBe(true);
 		await drawn("reply for quick question");
+		expect(sideSessionStarted).toHaveBeenCalledTimes(1);
 		expect(mock.calls).toHaveLength(1);
 		expect(inlineText(ctx.shell)).toBe("");
 
@@ -1269,6 +1278,7 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(mock.calls).toHaveLength(5);
 		await child.waitForIdle();
 		expect(await controller.start("")).toBe(true);
+		expect(press("tab")).toBe(true);
 		await drawn("reply for held after compact", true);
 		await drawn(newer);
 		expect(draw()).toContain("Widget updated while closed");
@@ -1338,12 +1348,12 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 
 		const resumed: AgentSession[] = [];
 		const hasPaused = vi.spyOn(AgentSession.prototype, "hasPausedAgents").mockReturnValue(true);
-		const resume = vi
-			.spyOn(AgentSession.prototype, "continuePausedAgents")
-			.mockImplementation(async function (this: AgentSession) {
-				resumed.push(this);
-				return { continued: 1, skipped: [], complete: true };
-			});
+		const resume = vi.spyOn(AgentSession.prototype, "continuePausedAgents").mockImplementation(async function (
+			this: AgentSession,
+		) {
+			resumed.push(this);
+			return { continued: 1, skipped: [], complete: true };
+		});
 		const paneResume = Promise.withResolvers<void>();
 		const status = vi.spyOn(ctx, "showStatus").mockImplementationOnce(() => paneResume.resolve());
 		try {
@@ -1374,6 +1384,9 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(mounted).toBeUndefined();
 		controller = new BtwController(ctx, adapter);
 		expect(await controller.start("")).toBe(true);
+		expect(press("alt+shift+d")).toBe(true);
+		await drawn("reply for second question");
+		expect(press("shift+tab")).toBe(true);
 		await drawn(draft);
 		vi.useFakeTimers();
 		try {
@@ -1426,6 +1439,7 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		controller.closeView();
 		nativeSupports = () => false;
 		expect(await controller.start("")).toBe(true);
+		expect(press("tab")).toBe(true);
 		const fallback = dockNode(node => node.props().title === "Thread actions");
 		expect(fallback).toBeDefined();
 		expect(click(fallback!, "more")).toBe(true);
@@ -1435,6 +1449,7 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 
 		nativeSupports = kind => kind === "menu";
 		expect(await controller.start("")).toBe(true);
+		expect(press("tab")).toBe(true);
 		const menu = dockNode(node => node.kind === "menu");
 		expect(menu).toBeDefined();
 		expect((menu!.props() as TspMenuProps).items).toContainEqual({
@@ -1457,8 +1472,13 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(press("down")).toBe(true);
 		expect((menu!.props() as TspMenuProps).active).toBe("copy");
 		expect(press("up")).toBe(true);
+		const removeThread = vi.spyOn(BtwManager.prototype, "remove");
 		expect(press("enter")).toBe(true);
-		await drawn("reply for second question");
+		const removal = removeThread.mock.results[0];
+		removeThread.mockRestore();
+		if (removal?.type !== "return") throw new Error("expected Enter to start deleting the BTW thread");
+		expect(await removal.value).toBe(true);
+		expect(draw()).toContain("reply for second question");
 		expect(draw()).not.toContain("First topic");
 
 		const clickNew = () =>
@@ -1472,7 +1492,7 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(click(close, "close")).toBe(true);
 		expect(mounted).toBeUndefined();
 		expect(await controller.start("")).toBe(true);
-		await drawn("reply for second question");
+		expect(draw()).not.toContain("reply for second question");
 		expect(clickNew()).toBe(true);
 		send("hold side input");
 		await sideInputArrived.promise;
@@ -1511,6 +1531,7 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		releaseCompaction.resolve();
 		releaseSideInput.resolve();
 		compact.mockRestore();
+		generateTitle.mockRestore();
 		await controller.dispose();
 		await main.dispose();
 		auth.close();

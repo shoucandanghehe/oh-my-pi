@@ -17226,7 +17226,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!sessionManager.getBranch().some(entry => entry.type === "model_change")) {
 					sessionManager.appendModelChange(`${model.provider}/${model.id}`);
 				}
-				const providerSessionId = projectBtwConversation(sessionManager).sideSessionId;
+				const savedContext = projectBtwConversation(sessionManager);
+				const providerSessionId =
+					savedContext.baseMessages === undefined ? sideSessionId : savedContext.sideSessionId;
 				const context = sessionManager.buildSessionContext({ preserveInterruptedMessages: true });
 				const savedModels = getRestorableSessionModels(context.models, sessionManager.getLastModelChangeRole());
 				const sideModel =
@@ -17357,6 +17359,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							toolRegistry: new Map(binding.tools.map(tool => [tool.name, tool])),
 							builtInToolNames: binding.tools.map(tool => tool.name),
 							memoryEnabled: false,
+							autoTitle: options?.autoTitle,
+							titleSystemPrompt: this.#titleSystemPrompt,
 							agentKind: "sub",
 							providerSessionId,
 							providerPromptCacheKeySource: "fork",
