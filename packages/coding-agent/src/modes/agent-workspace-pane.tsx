@@ -32,7 +32,6 @@ import {
 	sessionCommandQueue,
 } from "../session/session-command-queue";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
-import { restoreDetachedDraft } from "../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import { Composer } from "../ui/composer/composer";
 import { QueueModel, QueuedMessages, type QueuedMessageEdit } from "../ui/dock/queue";
@@ -73,7 +72,8 @@ import {
 import { statusLineSettings } from "./status-line-host";
 import type { NativeWorkspaceSurface } from "./native-workspace/workspace";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
-import { compactImageMarkers, shiftImageMarkers } from "./view-model/prompt/composer-attachments";
+import type { AgentPaneDraft, AgentWorkspaceDraft } from "./view-model/prompt/agent-pane-draft";
+import { compactImageMarkers } from "./view-model/prompt/composer-attachments";
 import { extractImagePastePathsFromText } from "./view-model/prompt/custom-editor";
 import { NativePaneScroll } from "./view-model/prompt/native-pane-scroll";
 import { PanePaste, pastePaneImagePaths } from "./view-model/prompt/pane-paste";
@@ -99,59 +99,12 @@ const MISSING_SESSION_STATUS = "Status unavailable · no live session";
 /** An entry remains in the barrier until admission; it can still be restored by interrupt. */
 const drainingHeld = new WeakSet<CompactionQueuedMessage>();
 
-interface Draft {
-	text: string;
-	images?: ImageContent[];
-	links?: (string | undefined)[];
-	cursor?: number;
-}
-
 interface AgentPanePasteTarget {
 	readonly session: AgentViewSession | undefined;
 	isCurrent(): boolean;
 	pasteText(text: string): void;
 	attach(image: ImageContent, sourcePath?: string): Promise<void>;
 	showError(error: unknown): void;
-}
-
-/** A draft outlives its renderer; asynchronous failures still go back to this agent's draft. */
-export class AgentPaneDraft {
-	#saved: Draft = { text: "" };
-	#composer: Composer | undefined;
-
-	attach(composer: Composer): void {
-		this.#composer = composer;
-		const { text, images, links, cursor } = this.#saved;
-		composer.setDraft(text, images);
-		if (links) composer.pendingImageLinks.splice(0, links.length, ...links);
-		composer.relinkImages();
-		if (cursor !== undefined) composer.setCursor(cursor);
-	}
-
-	detach(composer: Composer): void {
-		if (this.#composer !== composer) return;
-		this.#saved = {
-			text: composer.expandedText(),
-			images: [...composer.pendingImages],
-			links: [...composer.pendingImageLinks],
-			cursor: composer.cursor(),
-		};
-		this.#composer = undefined;
-	}
-
-	restore(draft: Draft): void {
-		if (this.#composer) {
-			restoreDetachedDraft(this.#composer, draft.text, draft.images, draft.links);
-			return;
-		}
-		const old = this.#saved;
-		const prefix = shiftImageMarkers(draft.text, old.images?.length ?? 0);
-		this.#saved = {
-			text: [prefix, old.text].filter(text => text.trim()).join("\n\n"),
-			images: [...(old.images ?? []), ...(draft.images ?? [])],
-			links: [...(old.links ?? []), ...(draft.links ?? draft.images?.map(() => undefined) ?? [])],
-		};
-	}
 }
 
 interface AgentPaneOptions {
@@ -282,7 +235,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		const held = sessionCommandQueue(session);
 		const request = held.request;
 		const pending = held.messages.filter(message => !drainingHeld.has(message));
-		const edit = (id: string, take: () => Draft | undefined): QueuedMessageEdit => ({
+		const edit = (id: string, take: () => AgentWorkspaceDraft | undefined): QueuedMessageEdit => ({
 			id: `${session.instanceKey}/${id}`,
 			restore() {
 				if (disposed || current() !== session) return;
@@ -307,7 +260,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 					};
 				});
 			});
-		const heldEdit = (entry: object, take: () => Draft | undefined) => {
+		const heldEdit = (entry: object, take: () => AgentWorkspaceDraft | undefined) => {
 			if (!local) return undefined;
 			let id = heldEditIds.get(entry);
 			if (id === undefined) {
@@ -361,7 +314,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		// withdraws steering the model already took or follow-ups it claimed.
 		let message = queued.steering.length > queued.liveSteered ? session.popLastQueuedMessage() : undefined;
 		const last = held.messages.at(-1);
-		let restored: Draft | undefined;
+		let restored: AgentWorkspaceDraft | undefined;
 		if (!message && last && !drainingHeld.has(last)) {
 			held.messages.pop();
 			restored = {
@@ -476,7 +429,11 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		});
 	}
 
-	async function send(input: Draft, mode: "steer" | "followUp", submittedGeneration: number): Promise<void> {
+	async function send(
+		input: AgentWorkspaceDraft,
+		mode: "steer" | "followUp",
+		submittedGeneration: number,
+	): Promise<void> {
 		let { text } = input;
 		const { images } = input;
 		let command = parseSlashCommand(text);
@@ -644,7 +601,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		const capturedLinks = composer.pendingImageLinks.splice(0);
 		const compact = compactImageMarkers(text.trim(), capturedImages.length);
 		const keep = compact?.keep ?? capturedImages.map((_, index) => index);
-		const input: Draft = {
+		const input: AgentWorkspaceDraft = {
 			text: compact?.text.trim() ?? text.trim(),
 			images: keep.length ? keep.map(index => capturedImages[index]!) : undefined,
 			links: keep.length ? keep.map(index => capturedLinks[index]) : undefined,

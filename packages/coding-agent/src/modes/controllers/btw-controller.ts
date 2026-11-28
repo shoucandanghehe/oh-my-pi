@@ -1,7 +1,7 @@
 import { serializeConversation } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { jsx, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
+import { jsx, type KeyEvent, type PasteEvent, signal } from "@oh-my-pi/pi-tui";
 import { decodeStreamedToolArgs, streamingStringKeysForTool } from "@oh-my-pi/pi-tui/chat/tool-args-reveal";
 import { replaceTabs } from "../../utils/text-width";
 import { type TspMenuEntry, toolIntentLabel } from "@oh-my-pi/pi-wire";
@@ -39,20 +39,18 @@ import { copyToClipboard } from "../../utils/clipboard";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-model";
 import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
-import { BtwNote } from "../../ui/overlays/panels/btw-note";
 import {
 	BtwConversationPane,
 	type BtwPaneDraft,
 	type BtwQueueEdit,
 } from "../../ui/overlays/panels/btw-conversation-pane";
-import type { OverlayHandle, TranscriptBlock } from "../../ui/shell";
+import type { OverlayHandle } from "../../ui/shell";
 import { isUserPrompt } from "../../ui/transcript/messages/user-message";
 import { actionKey } from "../../ui/keys/hints";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import "../../ui/styles/apps/screen/look";
 import { toolCallSummary } from "../view-model/overlays/agent-activity";
 import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
-import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt, PausedExitParticipant } from "../../session/agent-session-types";
@@ -63,6 +61,7 @@ import { materializeImageChipLinks } from "../utils/ui-helpers";
 import { shiftImageMarkers } from "../view-model/prompt/composer-attachments";
 import { mergeQueueEntries, parseQueueShorthand, splitQueuedMessages } from "../view-model/prompt/queue-input";
 import type { InteractiveModeContext } from "../types";
+import { type BtwNoteCommand, BtwTranscriptNotes } from "./btw-transcript-notes";
 
 export interface BtwWorkspaceAdapter {
 	available?(): boolean;
@@ -161,15 +160,6 @@ function assistantMessageWithReplyText(assistantMessage: AssistantMessage, reply
 	return { ...assistantMessage, content, providerPayload: undefined };
 }
 
-/** A topic's transcript note (Tern): its signals outlive the block, which a rebuild may drop. */
-interface BtwNoteView {
-	readonly record: Signal<BtwHistoryRecord>;
-	readonly folded: Signal<boolean>;
-	/** Bumped when the host's answers (menu, inject states) changed. */
-	readonly revision: Signal<number>;
-	block: TranscriptBlock | undefined;
-}
-
 /** The answer as the panel shows and copies it; empty until there is visible text. */
 function visibleAnswer(panel: BtwPanelState): string {
 	return replaceTabs(panel.answer.peek()).trim();
@@ -202,15 +192,7 @@ export class BtwController {
 	#storeScope: string | undefined;
 	#historyPanel: BtwHistoryModel | undefined;
 	#historyOverlay: OverlayHandle | undefined;
-	/** Tern's transcript notes of the store's topics on the shown branch, by topic id. */
-	readonly #notes = new Map<string, BtwNoteView>();
-	/** The topic whose note the composer talks to (Tern): drafts become its follow-ups (reactive: the composer follows). */
-	readonly #focus = signal<string | undefined>(undefined);
-	readonly #noteHost: BtwNoteHost = {
-		menu: (record, folded) => this.#noteMenu(record, folded),
-		injectState: (record, turnIndex) => this.#noteInjectState(record, turnIndex),
-		run: (record, action) => this.#runNoteAction(record, action),
-	};
+	readonly #notes: BtwTranscriptNotes;
 	readonly #writes = new Set<Promise<boolean>>();
 	readonly #failedWrites = new Map<BtwRequest, Error>();
 	/**
@@ -245,7 +227,13 @@ export class BtwController {
 	constructor(
 		private readonly ctx: BtwHost,
 		private readonly workspace?: BtwWorkspaceAdapter,
-	) {}
+	) {
+		this.#notes = new BtwTranscriptNotes(ctx, {
+			menu: (record, folded) => this.#noteMenu(record, folded),
+			injectState: (record, turnIndex) => this.#noteInjectState(record, turnIndex),
+			run: (record, action) => this.#runNoteAction(record, action),
+		});
+	}
 
 	getPausedExitParticipants(): readonly PausedExitParticipant[] {
 		return this.workspace ? [this.#pausedExit] : [];
@@ -263,17 +251,17 @@ export class BtwController {
 
 	/** Whether /btw owns Escape: the inline panel, or a note the composer talks to. */
 	hasActiveRequest(): boolean {
-		return this.#quick !== undefined || this.#visible || this.#focus() !== undefined;
+		return this.#quick !== undefined || this.#visible || this.#notes.focusedId() !== undefined;
 	}
 
 	/** Whether the composer talks to a note: its drafts go to {@link submitFollowUp}. */
 	isFocused(): boolean {
-		return this.#focus() !== undefined;
+		return this.#notes.focusedId() !== undefined;
 	}
 
 	/** Sends a composer draft to the focused note's topic; false when no follow-up started. */
 	submitFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
-		const id = this.#focus.peek();
+		const id = this.#notes.focusedId.peek();
 		return id === undefined ? Promise.resolve(false) : this.startFollowUp(id, question, undefined, images);
 	}
 
@@ -409,8 +397,8 @@ export class BtwController {
 			this.#dismissQuick(true);
 			return true;
 		}
-		if (this.#focus.peek() !== undefined) {
-			this.#setFocus(undefined);
+		if (this.#notes.focusedId.peek() !== undefined) {
+			this.#notes.clearFocus();
 			return true;
 		}
 		if (!this.#visible) return false;
@@ -509,7 +497,7 @@ export class BtwController {
 			const request = this.#activeRequest;
 			if (request && getBtwTurnKey(request.record) === key) request.panel.setInjected(sent);
 			this.#refreshHistory();
-			this.#refreshNote(record.id);
+			this.#notes.refresh(record.id);
 			if (sent) return;
 			if (reason) {
 				this.ctx.showError(sanitizeErrorLine(`Cannot inject /btw prompt: ${reason}`));
@@ -600,7 +588,7 @@ export class BtwController {
 		request.abortController.abort();
 		this.ctx.terminalActivity.release(request);
 		request.panel.markAborted();
-		this.#updateNote(request.record);
+		this.#notes.update(request.record);
 		this.#persist(request);
 		this.#refreshHistory();
 		return true;
@@ -620,7 +608,6 @@ export class BtwController {
 			await this.#disposeDurable();
 			this.#closeHistory();
 			this.#hideInline();
-			this.#setFocus(undefined);
 			this.#notes.clear();
 			this.#activeRequest?.panel.close();
 			this.#activeRequest = undefined;
@@ -715,7 +702,6 @@ export class BtwController {
 				this.#activeRequest.panel.close();
 				this.#activeRequest = undefined;
 			}
-			this.#setFocus(undefined);
 			this.#notes.clear();
 			this.#clearCompletedState();
 			this.#store = undefined;
@@ -917,7 +903,7 @@ export class BtwController {
 			const workspace = await this.#durableWorkspace();
 			if (generation !== this.#generation || !this.#owns(workspace)) return false;
 			this.#closeHistory();
-			this.#setFocus(undefined);
+			this.#notes.clearFocus();
 			if (!input && !images?.length) return await this.#openDurable(workspace, this.#quick?.key);
 			const { manager } = workspace;
 			const previous = manager.activeKey;
@@ -1770,7 +1756,7 @@ export class BtwController {
 				return false;
 			}
 			this.#refreshHistory();
-			if (native) this.#showNote(request.record, { append: !previous });
+			if (native) this.#notes.show(request.record, !previous);
 			this.ctx.terminalActivity.set(request, "working");
 			void this.#runRequest(request);
 			return true;
@@ -1967,7 +1953,7 @@ export class BtwController {
 					if (this.#isActiveRequest(request)) {
 						if (this.#visible) request.panel.appendText(delta);
 						this.#refreshHistory();
-						this.#updateNote(request.record);
+						this.#notes.update(request.record);
 					}
 				},
 				signal: request.abortController.signal,
@@ -2003,9 +1989,9 @@ export class BtwController {
 				request.panel.markComplete();
 				// Tern: an answer folded away or left only in history says it is ready.
 				if (this.ctx.shell.native() && !this.#historyOverlay) {
-					const note = this.#notes.get(request.record.id);
-					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it");
-					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready");
+					const folded = this.#notes.isFolded(request.record.id);
+					if (folded === undefined) this.ctx.showStatus("/btw answer ready · /btw to read it");
+					else if (folded) this.ctx.showStatus("/btw answer ready");
 				}
 				const copyText = isCopyable(request.panel) ? visibleAnswer(request.panel) : undefined;
 				if (copyText !== undefined) {
@@ -2038,69 +2024,13 @@ export class BtwController {
 		this.#persist(request);
 		if (this.#isActiveRequest(request)) {
 			this.#refreshHistory();
-			this.#updateNote(request.record);
+			this.#notes.update(request.record);
 		}
 	}
 
 	#hideInline(): void {
 		this.#visible = false;
 		this.ctx.shell.dock.slot("btw").clear();
-	}
-
-	/** Makes the composer talk to topic `id`'s note (undefined: back to the chat); the note rings while it does. */
-	#setFocus(id: string | undefined): void {
-		// The composer's role, chip and placeholder and the notes' rings follow the signal.
-		this.#focus.set(id);
-	}
-
-	#updateNote(record: BtwHistoryRecord): void {
-		this.#notes.get(record.id)?.record.set(record);
-	}
-
-	/** The host's answers for the note (menu, inject states) changed. */
-	#refreshNote(id: string): void {
-		const note = this.#notes.get(id);
-		if (note) note.revision.set(note.revision.peek() + 1);
-	}
-
-	/** Tern: the topic's note, updated in place, or (`append`) a new one at the transcript's end. */
-	#showNote(record: BtwHistoryRecord, options: { append: boolean }): void {
-		const note = this.#notes.get(record.id);
-		if (note) {
-			note.record.set(record);
-			note.folded.set(false);
-			return;
-		}
-		if (!options.append) return;
-		this.#mountNote(this.#createNote(record, { folded: false }));
-	}
-
-	#createNote(record: BtwHistoryRecord, options: { folded: boolean }): BtwNoteView {
-		const note: BtwNoteView = {
-			record: signal(record),
-			folded: signal(options.folded),
-			revision: signal(0),
-			block: undefined,
-		};
-		this.#notes.set(record.id, note);
-		return note;
-	}
-
-	/** Mounts `note` live (it changes as its topic does) before `before`, else at the transcript's end. */
-	#mountNote(note: BtwNoteView, before?: TranscriptBlock): void {
-		const id = note.record.peek().id;
-		// The note swaps its face (folded line, open column) inside the block's own stable node.
-		note.block = this.ctx.present(
-			() =>
-				BtwNote({
-					record: note.record,
-					folded: note.folded,
-					active: () => this.#focus() === id,
-					revision: note.revision,
-					host: this.#noteHost,
-				}),
-			{ live: true, ...(before ? { before } : {}) },
-		);
 	}
 
 	/** A note's right-click entries: what can be done with its topic now; a press re-checks. */
@@ -2130,24 +2060,8 @@ export class BtwController {
 		return request?.record.id === record.id && request.injectEnabled ? "pending" : undefined;
 	}
 
-	#runNoteAction(record: BtwHistoryRecord, action: BtwNoteAction): void {
-		const note = this.#notes.get(record.id);
+	#runNoteAction(record: BtwHistoryRecord, action: BtwNoteCommand): void {
 		switch (action) {
-			case "btw-focus":
-				this.#setFocus(this.#focus.peek() === record.id ? undefined : record.id);
-				return;
-			case "btw-blur":
-				// A press outside the note; Tern sends one per press, so only the note still focused lets go.
-				if (this.#focus.peek() === record.id) this.#setFocus(undefined);
-				return;
-			case "btw-expand":
-				note?.folded.set(false);
-				this.#setFocus(record.id);
-				return;
-			case "btw-fold":
-				note?.folded.set(true);
-				if (this.#focus.peek() === record.id) this.#setFocus(undefined);
-				return;
 			case "btw-copy": {
 				const answer = getBtwCopyText(record);
 				if (answer !== undefined) void this.#copyAnswer(answer);
@@ -2177,7 +2091,7 @@ export class BtwController {
 	async placeNotes(): Promise<void> {
 		if (!this.ctx.shell.native()) return;
 		if (this.#store && this.#storeMatchesView()) {
-			this.#placeNotes(this.#store);
+			this.#notes.place(this.#historyRecords(this.#store), this.#sessionManager.getBranch());
 			return;
 		}
 		const active = this.#activeRequest;
@@ -2186,45 +2100,12 @@ export class BtwController {
 		const sessionId = this.#sessionManager.getSessionId();
 		try {
 			const store = await this.#loadHistory();
-			if (store === this.#store && sessionId === this.#sessionManager.getSessionId()) this.#placeNotes(store);
+			if (store === this.#store && sessionId === this.#sessionManager.getSessionId()) {
+				this.#notes.place(this.#historyRecords(store), this.#sessionManager.getBranch());
+			}
 		} catch (error) {
 			logger.warn("BTW notes not restored", { error: toError(error).message });
 		}
-	}
-
-	#placeNotes(store: BtwHistoryStore): void {
-		const blocks = untrack(this.ctx.shell.transcript.blocks);
-		const shown = new Map<TranscriptBlock, number>();
-		blocks.forEach((block, index) => shown.set(block, index));
-		const onBranch = new Set<string>();
-		// Message blocks in transcript order with when their message was created.
-		const anchors: { at: number; block: TranscriptBlock }[] = [];
-		for (const entry of this.#sessionManager.getBranch()) {
-			onBranch.add(entry.id);
-			if (entry.type !== "message") continue;
-			const block = this.ctx.transcriptBlocks.get(entry.message);
-			if (block && shown.has(block)) anchors.push({ at: entry.message.timestamp, block });
-		}
-		const notes = new Map<string, BtwNoteView>();
-		const inserts: { before: TranscriptBlock | undefined; at: number; note: BtwNoteView }[] = [];
-		for (const record of this.#historyRecords(store)) {
-			if (record.leafId !== null && !onBranch.has(record.leafId)) continue;
-			const existing = this.#notes.get(record.id);
-			const note = existing ?? this.#createNote(record, { folded: true });
-			if (existing) note.record.set(record);
-			notes.set(record.id, note);
-			// Still in the transcript (a rebuild that kept it): it stays where it is.
-			if (note.block && shown.has(note.block)) continue;
-			const before = anchors.find(anchor => anchor.at > record.createdAt)?.block;
-			inserts.push({ before, at: record.createdAt, note });
-		}
-		// Oldest first: notes before one anchor keep their order, each landing right before it.
-		inserts.sort((a, b) => a.at - b.at);
-		for (const { before, note } of inserts) this.#mountNote(note, before);
-		this.#notes.clear();
-		for (const [id, note] of notes) this.#notes.set(id, note);
-		const focus = this.#focus.peek();
-		if (focus !== undefined && !notes.has(focus)) this.#setFocus(undefined);
 	}
 
 	#clearCompletedState(): void {
