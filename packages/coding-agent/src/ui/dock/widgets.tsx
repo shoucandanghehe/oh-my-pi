@@ -189,23 +189,25 @@ export function PaneExtensionWidgets(props: {
 	const presentation = useExtensionPresentation(props.runner);
 	const widgets = structural(() => presentation().widgets.filter(widget => widget.placement === props.placement));
 	return (
-		<For each={widgets}>
-			{({ key, content }) => {
-				if (typeof content !== "function") return <Widget content={content} />;
-				const revision = signal(0);
-				const host: ExtensionUiHost = {
-					requestRender: () => revision.set(revision.peek() + 1),
-					size: props.size,
-					async suspend() {
-						throw new Error("Pane widgets cannot suspend the terminal");
-					},
-				};
-				return renderExtension(() => content(host, extensionTheme(currentTheme())), {
-					revision,
-					onError: error => logger.warn("Pane extension widget failed to render", { key, error }),
-				});
-			}}
-		</For>
+		<col>
+			<For each={widgets}>
+				{({ key, content }) => {
+					if (typeof content !== "function") return <Widget content={content} />;
+					const revision = signal(0);
+					const host: ExtensionUiHost = {
+						requestRender: () => revision.set(revision.peek() + 1),
+						size: props.size,
+						async suspend() {
+							throw new Error("Pane widgets cannot suspend the terminal");
+						},
+					};
+					return renderExtension(() => content(host, extensionTheme(currentTheme())), {
+						revision,
+						onError: error => logger.warn("Pane extension widget failed to render", { key, error }),
+					});
+				}}
+			</For>
+		</col>
 	);
 }
 

@@ -413,6 +413,8 @@ export interface ComposerStatusOptions {
 	readonly clickable: boolean;
 	/** The generation rate readout. */
 	readonly rate?: Accessor<number | undefined>;
+	/** Pane-specific controls next to the model and effort, separate from status facts. */
+	readonly controls?: JSXNode;
 	/** Natively, the attachment chips offer annotation. */
 	readonly annotate?: () => boolean;
 	/** The speech-to-text control. */
@@ -491,6 +493,7 @@ export function bindComposerStatus(
 				<rate key="rate" role="omp.composer.rate" value={value} unit="tok/s" title="Generation rate" />
 			);
 		},
+		controls: options.controls,
 		extras: facts.extras,
 		usage: facts.usage,
 		dictation: () => {

@@ -171,6 +171,10 @@
 
 ### Fixed
 
+- BTW captures Main's context when you send the first prompt, so a draft can see Main messages sent while it was open.
+- Opening BTW starts a blank draft without running the agent; closing the pane discards untouched drafts and keeps drafts with content.
+- BTW in Tern uses Main's composer formatting, widget layout, working indicator, and automatic titles. The thread switcher and new-thread button tuck away when the pane loses focus.
+- Confirm sending a BTW summary to Main inline at the composer, with the conversation still visible.
 - Background job results delivered while the agent is idle are freed once delivered, not kept in memory until the whole turn they started ends ([#20886](https://github.com/can1357/oh-my-pi/pull/20886) by [@sjawhar](https://github.com/sjawhar))
 - Kept the prompt at the bottom when `/compact` shortens a long session or a cancelled submission restores the draft and rebuilds the same transcript ([#20912](https://github.com/can1357/oh-my-pi/pull/20912) by [@thebtf](https://github.com/thebtf))
 - In fullscreen mode, the terminal can select and copy text in `/session` info, the background jobs sheet, and command reports (`/context`, `/changelog`, `/tools`, …), which there always open as a full-screen page instead of above the editor.

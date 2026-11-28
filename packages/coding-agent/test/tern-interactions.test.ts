@@ -387,6 +387,7 @@ async function startBtwFixture(dir: TempDir) {
 				"TERM_PROGRAM=tern",
 				process.execPath,
 				path.join(import.meta.dir, "helpers/tern-btw-fixture.ts"),
+				dir.join("control.sock"),
 			])} 2>${quotePosixArgv([log.name!])}`,
 		);
 		await ui.ctl("key", "Enter");
@@ -468,6 +469,63 @@ test.skipIf(skipWithoutTern)(
 			"new thread selected in the tray",
 		);
 		expect((await ui.ctl("tree", CARD)).nodes).toHaveLength(3);
+	},
+	35_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW hides the thread switcher and plus while another pane has focus",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-collapsed-");
+		await using ui = await startBtwFixture(dir);
+		const notes = await ui.visible(CARD, node => node.text?.includes("Notes thread") === true, "Notes card");
+		await ui.click(notes);
+		await ui.visible(MESSAGE, node => node.text === "Notes thread saved answer.", "selected notes transcript");
+		await ui.click(await ui.visible(`${COMPOSER} .sf-editor`, node => node.rect[3] > 0, "expanded BTW draft"));
+		const add = () => ui.visible(NEW_THREAD, node => node.text?.trim() === "+", "expanded BTW plus");
+		await add();
+		await ui.ctl("split", "right");
+		const hidden = async (selector: string) =>
+			!(await ui.ctl("tree", selector)).nodes?.some(node => node.rect[2] > 0 && node.rect[3] > 0);
+		const deadline = performance.now() + 5_000;
+		while (!(await hidden(CARD)) && performance.now() < deadline) await Bun.sleep(25);
+		expect(await hidden(CARD)).toBe(true);
+		expect(await hidden(NEW_THREAD)).toBe(true);
+		const answer = await ui.visible(
+			MESSAGE,
+			node => node.text === "Notes thread saved answer.",
+			"inactive BTW transcript",
+		);
+		await ui.click(answer);
+		await add();
+		await ui.visible(CARD, node => node.text?.includes("Notes thread") === true, "restored thread switcher");
+	},
+	25_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW keeps the conversation visible while reading and confirming a long inline summary",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-approval-");
+		await using ui = await startBtwFixture(dir);
+		await ui.enterText("approve summary");
+		await ui.ctl("key", "Enter");
+		const approval = '.sf-dock [data-role="omp.overlay.hook-select"]';
+		const findLine = (line: number) =>
+			ui.visible(`${approval} .sf-text`, node => node.text === `Summary line ${line}.`, `summary line ${line}`);
+		const first = await findLine(1);
+		const lastBefore = await findLine(24);
+		const send = () => ui.visible(`${approval} *`, node => node.text === "Send" && node.rect[3] > 0, "Send choice");
+		const initialSend = await send();
+		expect(lastBefore.rect[1]).toBeGreaterThanOrEqual(initialSend.rect[1]);
+		await ui.visible(MESSAGE, node => node.text === "Geometry thread saved answer.", "conversation during approval");
+		for (let page = 0; page < 4; page++) await ui.ctl("key", "PageDown");
+		const last = await findLine(24);
+		expect(last.rect[1]).toBeGreaterThanOrEqual(first.rect[1]);
+		expect(bottom(last)).toBeLessThanOrEqual((await send()).rect[1]);
+		await ui.click(await send());
+		expect(await fixtureOutput(Bun.file(dir.join("approval-choice")), "inline approval result")).toBe("sent");
+		await ui.visible(COMPOSER, node => node.rect[3] > 0, "composer restored after approval");
 	},
 	35_000,
 );

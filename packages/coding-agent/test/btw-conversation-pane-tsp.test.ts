@@ -91,6 +91,7 @@ async function mount(cwd: string, initialThreads: readonly BtwThread[], tray = f
 	}
 	const pane = new BtwConversationPane({
 		cwd,
+		settings: initialThreads[0]?.conversation.session?.settings ?? Settings.isolated(),
 		writeRaw: data => tern.writeRaw(data),
 		rows: () => tern.rows,
 		columns: () => tern.columns,
@@ -764,11 +765,12 @@ test("the Tern BTW composer prompts for a side question and keeps its model, eff
 	const frame = composer(ui.doc.tree(ui.doc.root));
 	const editor = [...visibleNodes(frame)].find(node => node.k === "editor");
 	expect(visibleText(withRole(frame, "omp.composer.model", "composer model"))).toContain("BTW fixture model");
-	expect(visibleText(withRole(frame, "omp.composer.effort", "composer effort"))).toContain("high");
-	expect(visibleText(withRole(frame, "omp.composer.context", "composer context"))).toContain("25%");
-	expect(visibleText(withRole(frame, "omp.composer.usage", "composer cost")).join(" ")).toMatch(
-		/\$0\.12[5-9]?|\$0\.13/,
-	);
+	expect(withRole(frame, "omp.composer.model.effort", "compact model effort").p).toMatchObject({ level: "high" });
+	const context = withRole(frame, "omp.composer.context", "composer context");
+	expect(visibleText(context)).toContain("25%");
+	expect(context.p).toMatchObject({ total: "1.2K" });
+	const cost = withRole(frame, "omp.composer.usage", "composer cost");
+	expect(cost.p).toMatchObject({ spend: { paid: 0.125, subscription: 0 } });
 	expect(textValue(editor?.p?.placeholder)).toBe("Ask a side question…");
 });
 
@@ -792,6 +794,8 @@ test("while replying, Stop replaces Send in the BTW composer and cancels the sel
 	replying.phase = "running";
 	ui.update();
 	const active = currentComposer();
+	const working = withRole(ui.doc.tree("dock"), "omp.working", "shared working row");
+	expect(visibleText(working)).toContain("Working…");
 	const stop = withRole(active, "omp.composer.stop", "replying Stop control in place of Send");
 	expect(visibleText(stop)).toContain("Stop");
 	expect([...visibleNodes(active)].some(node => node.p?.role === "omp.composer.send")).toBe(false);
@@ -815,11 +819,12 @@ test("BTW keeps its queue above the tray, and denying summary approval restores 
 	const approved = ui.approve(live.thread.title, "Exact draft summary for Main");
 	await Promise.resolve();
 	ui.refresh();
-	const card = withRole(root(), "omp.btw.summary-approval", "summary approval card");
-	expect(visibleText(card)).toContain("Send to Main from BTW · live?");
-	expect(visibleText(root())).toContain("Exact draft summary for Main");
-	withLabel(card, "Send");
-	ui.actNode(withLabel(card, "Deny").id);
+	expect(visibleText(ui.doc.tree("main"))).toContain("One answer with accounted usage.");
+	const card = withRole(ui.doc.tree("dock"), "omp.overlay.hook-select", "inline summary approval card");
+	expect(visibleText(card)).toContain("Exact draft summary for Main");
+	const choices = findNode(card, node => node.k === "list" && visibleText(node).includes("Deny"), "approval choices");
+	ui.tern.event({ ev: "activate", sf: ui.doc.root, id: choices.id, item: "1" });
+	ui.refresh();
 	expect(await approved).toBe(false);
 	expect(ui.draft()).toBe("keep this draft");
 	ui.actNode(withLabel(queue(), "Edit").id);

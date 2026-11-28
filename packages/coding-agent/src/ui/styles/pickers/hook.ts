@@ -29,6 +29,7 @@ export type HookLookTerm = PickerTerm & {
 	/** The heading (first title line, with the countdown's seconds). */
 	readonly title: string;
 	readonly details: readonly string[];
+	readonly detailPage?: { readonly rows: number; readonly offset: number };
 	readonly slider?: {
 		readonly caption?: string;
 		readonly segments: readonly { readonly label: string; readonly detail?: string }[];
@@ -200,7 +201,14 @@ function listRows(theme: Theme, term: HookLookTerm, width: number): { text: stri
 export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm): string[] {
 	const inner = Math.max(1, width - 4);
 	const body: string[] = [""];
-	for (const line of term.details) body.push(...wrap(theme.style("accent", line), inner));
+	const { detailPage } = term;
+	const details = detailPage ? term.details.flatMap(line => (line ? wrap(line, inner) : [""])) : [];
+	if (detailPage) {
+		const offset = Math.min(detailPage.offset, Math.max(0, details.length - detailPage.rows));
+		body.push(...details.slice(offset, offset + detailPage.rows).map(line => theme.style("accent", line)));
+	} else {
+		for (const line of term.details) body.push(...wrap(theme.style("accent", line), inner));
+	}
 	body.push("");
 	if (term.slider) body.push(...sliderRows(theme, term.slider, inner), "");
 	const rows = listRows(theme, term, inner);
@@ -223,7 +231,7 @@ export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm):
 	body.push("");
 	const help =
 		term.help ??
-		`${selectNavGlyphs()} navigate  ${bindingGlyph("tui.select.confirm", "enter")} select  ${bindingGlyph("tui.select.cancel", "escape")} cancel`;
+		`${selectNavGlyphs()} navigate  ${bindingGlyph("tui.select.confirm", "enter")} select  ${bindingGlyph("tui.select.cancel", "escape")} cancel${detailPage && details.length > detailPage.rows ? `  ${bindingGlyph("tui.select.pageUp", "pageUp")}/${bindingGlyph("tui.select.pageDown", "pageDown")} details` : ""}`;
 	body.push(...wrap(theme.style("dim", help), inner), "");
 	return [boxTop(theme, width, term.title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
 }

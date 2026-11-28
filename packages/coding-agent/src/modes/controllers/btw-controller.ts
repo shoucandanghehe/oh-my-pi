@@ -73,6 +73,8 @@ export interface BtwWorkspaceAdapter {
 			columns: () => number,
 			nativeSupports?: (kind: string) => boolean,
 			writeRaw?: (data: string) => void,
+			setTitle?: (title: string) => void,
+			isPaneFocused?: () => Promise<boolean>,
 		) => NativeWorkspaceSurface,
 	): Promise<boolean>;
 	close(): void;
@@ -803,7 +805,7 @@ export class BtwController {
 							});
 						},
 					}),
-					generateTitle: input => owner.generateTitle(input),
+					getAnchorLeafId: () => sessionManager.getLeafId(),
 					nextKey: () => `btw-${Snowflake.next()}`,
 					now: Date.now,
 					onChange: () => {
@@ -991,22 +993,27 @@ export class BtwController {
 			await workspace.paneClosed;
 			if (!this.#owns(workspace)) return false;
 			if (key && !manager.select(key)) return false;
-			const opened = await this.workspace.open((close, rows, columns, nativeSupports, writeRaw) => {
+			const opened = await this.workspace.open((close, rows, columns, supports, write, setTitle, focused) => {
+				if (key === undefined) this.#createThread(workspace, "", { reuseBlank: true });
 				const pane = new BtwConversationPane({
 					cwd: workspace.owner.sessionManager.getCwd(),
 					rows,
 					columns,
-					...(nativeSupports ? { nativeSupports } : { mainSession: workspace.owner }),
-					ansiWorkspace: nativeSupports ? undefined : this.ctx.shell?.host?.ansiWorkspace,
-					writeRaw,
-					editInTerminal: nativeSupports ? undefined : this.workspace?.editInTerminal,
+					setTitle,
+					isPaneFocused: focused,
+					nativeSupports: supports,
+					mainSession: workspace.owner,
+					settings: workspace.owner.settings,
+					ansiWorkspace: supports ? undefined : this.ctx.shell?.host?.ansiWorkspace,
+					writeRaw: write,
+					editInTerminal: supports ? undefined : this.workspace?.editInTerminal,
 					keybindings: this.ctx.keybindings,
 					revision: this.#durableRevision,
 					threads: () => manager.children,
 					selected: () => (manager.activeKey === undefined ? undefined : manager.thread(manager.activeKey)),
 					loadPresentation: key => {
 						const thread = manager.thread(key);
-						if (!thread || thread.conversation.extensionRunner) return;
+						if (!thread?.started || thread.conversation.session) return;
 						void manager.session(key).then(
 							() => {
 								if (this.#owns(workspace)) this.#refreshDurable();
@@ -1090,12 +1097,12 @@ export class BtwController {
 		if (options?.reuseBlank) {
 			const { manager } = workspace;
 			const active = manager.activeKey === undefined ? undefined : manager.thread(manager.activeKey);
-			if (active?.phase === "ready" && active.request === undefined && active.turns.length === 0) return active.key;
+			if (active?.phase === "ready" && !active.started && !active.request) return active.key;
 		}
 		const model = workspace.owner.model;
 		const leafId = workspace.owner.sessionManager.getLeafId();
-		if (!model || !leafId) {
-			this.ctx.showError(!model ? "No active model available for BTW." : "Cannot start BTW before Main has a leaf");
+		if (!model) {
+			this.ctx.showError("No active model available for BTW.");
 			return undefined;
 		}
 		return workspace.manager.createChild(input, leafId, { provider: model.provider, id: model.id }, options?.title);
@@ -1456,7 +1463,12 @@ export class BtwController {
 	}
 
 	#retryThread(workspace: DurableWorkspace, key: string): void {
-		if (!this.#owns(workspace) || this.#branchInFlight || this.#transitionCount > 0 || !workspace.manager.thread(key))
+		if (
+			!this.#owns(workspace) ||
+			this.#branchInFlight ||
+			this.#transitionCount > 0 ||
+			!workspace.manager.thread(key)?.started
+		)
 			return;
 		void workspace.manager
 			.session(key)
@@ -1566,10 +1578,12 @@ export class BtwController {
 		)
 			return false;
 		const thread = workspace.manager.thread(key);
+		const anchor = thread?.anchorLeafId;
 		return (
 			thread !== undefined &&
+			anchor != null &&
 			this.#completedMessages(thread) !== undefined &&
-			workspace.owner.sessionManager.getEntry(thread.anchorLeafId) !== undefined
+			workspace.owner.sessionManager.getEntry(anchor) !== undefined
 		);
 	}
 
@@ -1594,7 +1608,7 @@ export class BtwController {
 		try {
 			await this.flush();
 			const promoted = await this.ctx.handleBtwPromotion?.(
-				{ anchorLeafId: thread.anchorLeafId, sessionId: workspace.sessionId, turns: [...thread.turns], messages },
+				{ anchorLeafId: thread.anchorLeafId!, sessionId: workspace.sessionId, turns: [...thread.turns], messages },
 				{
 					prepare: async () => {
 						if (!manager.preparePromotion(key)) throw new Error("BTW thread is no longer promotable");
