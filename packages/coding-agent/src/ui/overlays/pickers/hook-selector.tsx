@@ -24,11 +24,13 @@ import {
 	onCleanup,
 	read,
 	type Reactive,
+	type ScrollRequest,
 	signal,
 	type UiEvent,
 } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
 import type { HookSelectorSlider } from "../../../modes/view-model/overlays/hook-selector";
 import { fuzzyFilter } from "../../../utils/fuzzy";
@@ -75,6 +77,8 @@ export interface HookSelectorProps {
 	readonly markableCount?: number;
 	/** A dock card instead of a picker sheet. */
 	readonly inline?: boolean;
+	/** Keep long inline details scrollable without pushing the choices out of the dock. */
+	readonly detailViewport?: { readonly columns: () => number; readonly rows: number };
 	/** Milliseconds until the highlighted option is selected (restarted by every key). */
 	readonly timeout?: number;
 	onTimeout?(): void;
@@ -108,7 +112,11 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 	const options = props.options.map(normalize);
 	const initialTitle = read(props.title);
 	const heading = initialTitle.split(/\r?\n/, 1)[0] ?? "";
-	const details = initialTitle.split(/\r?\n/).slice(1);
+	const detailViewport = props.inline ? props.detailViewport : undefined;
+	const titleDetails = initialTitle.split(/\r?\n/).slice(1);
+	const details = detailViewport ? titleDetails.map(line => replaceTabs(stripEscapes(line))) : titleDetails;
+	const detailOffset = signal(0);
+	const detailScroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const plainTitle = plainInlineMarkdown(heading);
 	const disabled = new Set(
 		(props.disabledIndices ?? []).filter(index => Number.isInteger(index) && index >= 0 && index < options.length),
@@ -223,7 +231,8 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 				return true;
 			}
 		}
-		switch (selectKeyId(key)) {
+		const command = selectKeyId(key);
+		switch (command) {
 			case "up":
 				cursor.set(menuMove(visible().length, cursor(), -1, isDisabled));
 				return true;
@@ -233,6 +242,19 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			case "enter":
 				pick();
 				return true;
+			case "pageUp":
+			case "pageDown": {
+				if (!detailViewport || details.length === 0) break;
+				const down = command === "pageDown";
+				const width = Math.max(1, detailViewport.columns() - 4);
+				const count = details.reduce((sum, line) => sum + Math.max(1, wrap(line, width).length), 0);
+				const page = Math.max(1, detailViewport.rows - 1);
+				detailOffset.update(offset =>
+					Math.max(0, Math.min(offset + (down ? page : -page), count - detailViewport.rows)),
+				);
+				detailScroll.update(previous => ({ by: down ? "page-down" : "page-up", n: previous.n + 1 }));
+				return true;
+			}
 			case "left":
 				if (slider) moveSlider(-1);
 				else props.onLeft?.();
@@ -275,6 +297,9 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			look: "omp.hook",
 			title: heading$(),
 			details,
+			...(detailViewport && details.length > 0
+				? { detailPage: { rows: detailViewport.rows, offset: detailOffset() } }
+				: {}),
 			slider: slider ? { caption: slider.caption, segments: slider.segments, index: sliderIndex() } : undefined,
 			outline: props.outline ?? false,
 			options: lookOptions,
@@ -349,9 +374,18 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 					<elapsed age={-(props.timeout ?? 0)} format="short" />
 				</row>
 			)}
-			{details.length > 0 && (
-				<text key="detail" spans={[{ t: stripEscapes(details.join("\n")), s: "accent" }]} wrap="word" />
-			)}
+			{details.length > 0 &&
+				(detailViewport ? (
+					<list key="detail-scroll" max={{ lines: detailViewport.rows }}>
+						<col key="detail" scroll={detailScroll}>
+							{details.map((line, index) => (
+								<text key={String(index)} spans={[{ t: line || " ", s: "accent" }]} wrap="word" />
+							))}
+						</col>
+					</list>
+				) : (
+					<text key="detail" spans={[{ t: stripEscapes(details.join("\n")), s: "accent" }]} wrap="word" />
+				))}
 			{slider?.caption && <text key="slider-caption" spans={[{ t: stripEscapes(slider.caption), s: "dim" }]} />}
 			{slider && (
 				<tabs
@@ -401,6 +435,12 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			) : (
 				<row key="hints" role="omp.overlay.hints" gap="md" wrap={true}>
 					{hint([actionKbd("tui.select.up", "up"), actionKbd("tui.select.down", "down")], "navigate")}
+					{detailViewport &&
+						details.length > 0 &&
+						hint(
+							[actionKbd("tui.select.pageUp", "pageUp"), actionKbd("tui.select.pageDown", "pageDown")],
+							"details",
+						)}
 					{hint([confirmKbd()], "select")}
 					{hint([cancelKbd()], "cancel")}
 				</row>

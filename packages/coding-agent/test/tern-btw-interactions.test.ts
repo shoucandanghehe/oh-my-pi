@@ -7,6 +7,7 @@ import { skipWithoutTern, startHeadlessTern, type TernElement } from "./helpers/
 
 const TRAY = ".sf-dock .sf-tray";
 const CARD = `${TRAY} .sf-tray-card`;
+const TRAY_PEEK = '[data-role="omp.tray.peek"]';
 const COMPOSER = ".sf-dock [data-role^='omp.editor']";
 const NEW_THREAD = `${COMPOSER} [data-role='omp.composer.bar'] button`;
 const LEGACY_ACTIONS = ".sf-dock button, .sf-dock [data-role='omp.btn']";
@@ -38,7 +39,7 @@ async function fixtureOutput(file: Bun.BunFile, description: string): Promise<st
 	throw new Error(`Missing fixture output: ${description}`);
 }
 
-async function startBtwFixture(dir: TempDir) {
+async function startBtwFixture(dir: TempDir, phase: "ready" | "running" = "ready") {
 	const ui = await startHeadlessTern(dir);
 	const log = Bun.file(dir.join("fixture.log"));
 	try {
@@ -54,6 +55,8 @@ async function startBtwFixture(dir: TempDir) {
 				"TERM_PROGRAM=tern",
 				process.execPath,
 				path.join(import.meta.dir, "helpers/tern-btw-fixture.ts"),
+				dir.join("control.sock"),
+				phase,
 			])} 2>${quotePosixArgv([log.name!])}`,
 		);
 		await ui.ctl("key", "Enter");
@@ -77,8 +80,8 @@ test.skipIf(skipWithoutTern)(
 		expect(bottom(tray)).toBeLessThanOrEqual(composer.rect[1]);
 		const cards = (await ui.ctl("tree", CARD)).nodes ?? [];
 		expect(cards).toHaveLength(2);
-		expect(cards[0]!.text).toContain("Geometry thread");
-		expect(cards[1]!.text).toContain("Notes thread");
+		expect(cards[0]!.text).toContain("Notes thread");
+		expect(cards[1]!.text).toContain("Geometry thread");
 		expect(cards[0]!.rect[0]).toBeLessThan(cards[1]!.rect[0]);
 		expect(cards[0]!.rect[1]).toBeCloseTo(cards[1]!.rect[1]);
 		expect(cards.every(card => card.rect[3] > 0 && bottom(card) <= composer.rect[1])).toBe(true);
@@ -87,27 +90,102 @@ test.skipIf(skipWithoutTern)(
 );
 
 test.skipIf(skipWithoutTern)(
-	"real Tern BTW activates a different thread by clicking its card or pressing Enter after an arrow key",
+	"real Tern BTW aligns its working row with the composer and previews threads from the compact tray",
 	async () => {
-		await using dir = await TempDir.create("@omp-tern-btw-open-");
-		await using ui = await startBtwFixture(dir);
-		const notes = only((await ui.ctl("tree", `${CARD}:nth-child(2)`)).nodes, "Notes thread card");
-		expect(notes.text).toContain("Notes thread");
-		await ui.click(notes);
+		await using dir = await TempDir.create("@omp-tern-btw-dots-");
+		await using ui = await startBtwFixture(dir, "running");
+		// The initial dock slides in before the dots become stable pointer targets.
+		await ui.ctl("wait", "700");
+		const activity = '.sf-dock [data-role="omp.hud.activity"]';
+		const row = await ui.visible(activity, node => node.text?.includes("Working…") === true, "working row");
+		const dock = only((await ui.ctl("tree", ".sf-dock")).nodes, "BTW dock");
+		const composer = only((await ui.ctl("tree", COMPOSER)).nodes, "BTW composer");
+		expect(row.rect[0]).toBeGreaterThan(dock.rect[0]);
+		expect(row.rect[0]).toBeGreaterThanOrEqual(composer.rect[0]);
+		expect(row.rect[0] + row.rect[2]).toBeLessThanOrEqual(composer.rect[0] + composer.rect[2]);
+
+		const dot = `${activity} .sf-tray-pip:first-child`;
+		await ui.visible(dot, node => node.rect[2] > 0, "Notes thread dot in the working row");
+		await ui.ctl("hover", dot);
+		await ui.ctl("wait", "500");
+		const preview = await ui.visible(
+			".sf-tray-float .sf-tray-card",
+			node => node.text?.includes("Notes thread") === true,
+			"floating Notes thread card",
+		);
+		expect(preview.text).toContain("Second thread question.");
+		expect(preview.text).toContain("tray-fixture-model");
+		expect((await ui.ctl("tree", MESSAGE)).nodes?.map(node => node.text)).toContain("Geometry thread saved answer.");
+		await ui.click(preview);
 		await ui.visible(
 			MESSAGE,
 			node => node.text === "Notes thread saved answer.",
-			"Notes thread transcript after clicking its card",
+			"transcript opened from the preview",
 		);
-		await ui.ctl("key", "Left");
+	},
+	35_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW clicking a thread card expands details and Escape closes it without switching threads",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-peek-");
+		await using ui = await startBtwFixture(dir);
+		const notes = `${CARD}:first-child`;
+		// Tern and the BTW process exchange the close action over a real PTY.
+		const waitForClose = async () => {
+			const deadline = performance.now() + 5_000;
+			do {
+				if (((await ui.ctl("tree", TRAY_PEEK)).nodes?.length ?? 0) === 0) return;
+				await Bun.sleep(25);
+			} while (performance.now() < deadline);
+			throw new Error("The thread card stayed expanded");
+		};
+		await ui.visible(notes, node => node.text?.includes("Notes thread") === true, "Notes thread card");
+		await ui.ctl("click", notes);
+		const detail = await ui.visible(
+			TRAY_PEEK,
+			node => node.text?.includes("Notes thread saved answer.") === true,
+			"expanded Notes thread card with its answer",
+		);
+		expect(detail.text).not.toContain("Dismiss");
+		expect((await ui.ctl("tree", MESSAGE)).nodes?.map(node => node.text)).toContain("Geometry thread saved answer.");
+
+		await ui.ctl("key", "Escape");
+		await waitForClose();
+		await ui.ctl("click", notes);
+		const open = await ui.visible(`${TRAY_PEEK} button`, node => node.text?.includes("Open") === true, "Open thread");
+		await ui.click(open);
+		await ui.visible(MESSAGE, node => node.text === "Notes thread saved answer.", "transcript opened from details");
+		await waitForClose();
+	},
+	35_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW activates the keyboard-selected thread on Enter",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-open-");
+		await using ui = await startBtwFixture(dir);
+		const notes = only((await ui.ctl("tree", `${CARD}:first-child`)).nodes, "Notes thread card");
+		expect(notes.text).toContain("Notes thread");
+		await ui.click(notes);
+		await ui.visible(TRAY_PEEK, node => node.text?.includes("Notes thread") === true, "Notes thread details");
+		await ui.ctl("key", "Enter");
+		await ui.visible(
+			MESSAGE,
+			node => node.text === "Notes thread saved answer.",
+			"Notes thread transcript after Enter",
+		);
+		await ui.ctl("key", "Right");
 		await ui.visible(
 			`${CARD}[aria-selected='true']`,
 			node => node.text?.includes("Geometry thread") === true,
-			"keyboard cursor on the first card without activating it",
+			"keyboard cursor on the older card without activating it",
 		);
 		expect((await ui.ctl("tree", MESSAGE)).nodes?.map(node => node.text)).toContain("Notes thread saved answer.");
 		await ui.ctl("key", "Enter");
-		await ui.visible(MESSAGE, node => node.text === "Geometry thread saved answer.", "first transcript after Enter");
+		await ui.visible(MESSAGE, node => node.text === "Geometry thread saved answer.", "older transcript after Enter");
 	},
 	35_000,
 );
@@ -130,11 +208,66 @@ test.skipIf(skipWithoutTern)(
 		expect(bottom(add)).toBeGreaterThan(model.rect[1]);
 		await ui.click(add);
 		await ui.visible(
-			CARD,
+			`${CARD}:first-child`,
 			node => node.text?.includes("Created thread 1") === true && node.text.includes("Current"),
-			"new thread selected in the tray",
+			"new thread selected in the first tray card",
 		);
 		expect((await ui.ctl("tree", CARD)).nodes).toHaveLength(3);
+	},
+	35_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW hides the thread switcher and plus while another pane has focus",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-collapsed-");
+		await using ui = await startBtwFixture(dir);
+		await ui.click(await ui.visible(`${COMPOSER} .sf-editor`, node => node.rect[3] > 0, "expanded BTW draft"));
+		await ui.visible(`${COMPOSER} .sf-editor.focused`, node => node.rect[3] > 0, "focused BTW editor");
+		const add = () => ui.visible(NEW_THREAD, node => node.text?.trim() === "+", "expanded BTW plus");
+		await add();
+		await ui.ctl("split", "right");
+		const hidden = async (selector: string) =>
+			!(await ui.ctl("tree", selector)).nodes?.some(node => node.rect[2] > 0 && node.rect[3] > 0);
+		const deadline = performance.now() + 5_000;
+		while (!(await hidden(CARD)) && performance.now() < deadline) await Bun.sleep(25);
+		expect(await hidden(CARD)).toBe(true);
+		expect(await hidden(NEW_THREAD)).toBe(true);
+		const answer = await ui.visible(
+			MESSAGE,
+			node => node.text === "Geometry thread saved answer.",
+			"inactive BTW transcript",
+		);
+		await ui.click(answer);
+		await add();
+		await ui.visible(CARD, node => node.text?.includes("Geometry thread") === true, "restored thread switcher");
+	},
+	25_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW keeps the conversation visible while reading and confirming a long inline summary",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-approval-");
+		await using ui = await startBtwFixture(dir);
+		await ui.enterText("approve summary");
+		await ui.ctl("key", "Enter");
+		const approval = '.sf-dock [data-role="omp.overlay.hook-select"]';
+		const findLine = (line: number) =>
+			ui.visible(`${approval} .sf-text`, node => node.text === `Summary line ${line}.`, `summary line ${line}`);
+		const first = await findLine(1);
+		const lastBefore = await findLine(24);
+		const send = () => ui.visible(`${approval} *`, node => node.text === "Send" && node.rect[3] > 0, "Send choice");
+		const initialSend = await send();
+		expect(lastBefore.rect[1]).toBeGreaterThanOrEqual(initialSend.rect[1]);
+		await ui.visible(MESSAGE, node => node.text === "Geometry thread saved answer.", "conversation during approval");
+		for (let page = 0; page < 4; page++) await ui.ctl("key", "PageDown");
+		const last = await findLine(24);
+		expect(last.rect[1]).toBeGreaterThanOrEqual(first.rect[1]);
+		expect(bottom(last)).toBeLessThanOrEqual((await send()).rect[1]);
+		await ui.click(await send());
+		expect(await fixtureOutput(Bun.file(dir.join("approval-choice")), "inline approval result")).toBe("sent");
+		await ui.visible(COMPOSER, node => node.rect[3] > 0, "composer restored after approval");
 	},
 	35_000,
 );
@@ -144,7 +277,7 @@ test.skipIf(skipWithoutTern)(
 	async () => {
 		await using dir = await TempDir.create("@omp-tern-btw-menu-");
 		await using ui = await startBtwFixture(dir);
-		const notes = only((await ui.ctl("tree", `${CARD}:nth-child(2)`)).nodes, "right-clickable Notes thread card");
+		const notes = only((await ui.ctl("tree", `${CARD}:first-child`)).nodes, "right-clickable Notes thread card");
 		await ui.click(notes, "right");
 		const copy = await ui.visible(
 			"[role='menuitem']",
@@ -196,17 +329,17 @@ test.skipIf(skipWithoutTern)(
 	"real Tern BTW MAIN is inert and Escape cancels a reply without creating a thread",
 	async () => {
 		await using dir = await TempDir.create("@omp-tern-btw-escape-");
-		await using ui = await startBtwFixture(dir);
-		const main = only((await ui.ctl("tree", `${TRAY} .sf-tray-main`)).nodes, "inert MAIN label on the BTW tray");
-		expect(main.text?.toUpperCase()).toBe("MAIN");
-		expect(main.title ?? "").not.toMatch(/back to main/i);
-		await ui.click(main);
+		await using ui = await startBtwFixture(dir, "running");
 		const field = only((await ui.ctl("tree", `${COMPOSER} .sf-editor`)).nodes, "BTW editor before Escape");
 		await ui.click(field);
 		await ui.visible(`${COMPOSER} .sf-editor.focused`, node => node.rect[3] > 0, "focused BTW editor");
 		await ui.ctl("key", "Escape");
 		const cancelled = Bun.file(dir.join("cancelled-thread"));
 		expect(await fixtureOutput(cancelled, "selected thread cancelled by Escape")).toBe("geometry");
+		await ui.visible(`${TRAY} .sf-tray-main`, node => node.text?.toUpperCase() === "MAIN", "idle MAIN label");
+		const main = only((await ui.ctl("tree", `${TRAY} .sf-tray-main`)).nodes, "inert MAIN label on the BTW tray");
+		expect(main.title ?? "").not.toMatch(/back to main/i);
+		await ui.click(main);
 		const cards = (await ui.ctl("tree", CARD)).nodes ?? [];
 		expect(cards).toHaveLength(2);
 		expect(cards.some(node => node.text?.includes("Created thread"))).toBe(false);

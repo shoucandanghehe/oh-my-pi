@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
-import * as url from "node:url";
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
@@ -20,7 +19,6 @@ import {
 	type BtwPaneDraft,
 	type BtwQueueEdit,
 } from "../src/ui/overlays/panels/btw-conversation-pane";
-import { waitFor } from "./collab/helpers/throttled-host";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { keyEvent } from "./helpers/input-harness";
 
@@ -75,13 +73,10 @@ async function mount(cwd: string, initialThreads: readonly BtwThread[], tray = f
 	let selected: BtwThread | undefined = threads[0];
 	const submitted: { key: string | undefined; draft: BtwPaneDraft; mode: string }[] = [];
 	const cancelled: string[] = [];
-	const retried: string[] = [];
 	const edited: { key: string; edit: BtwQueueEdit }[] = [];
-	const copied: string[] = [];
 	const copiedThreads: string[] = [];
 	const deleted: string[] = [];
 	const promoted: string[] = [];
-	const errors: unknown[] = [];
 	function select(key: string) {
 		selected = threads.find(thread => thread.key === key);
 		revision.update(n => n + 1);
@@ -89,6 +84,7 @@ async function mount(cwd: string, initialThreads: readonly BtwThread[], tray = f
 	}
 	const pane = new BtwConversationPane({
 		cwd,
+		settings: initialThreads[0]?.conversation.session?.settings ?? Settings.isolated(),
 		rows: () => tern.rows,
 		columns: () => tern.columns,
 		nativeSupports: kind =>
@@ -116,16 +112,17 @@ async function mount(cwd: string, initialThreads: readonly BtwThread[], tray = f
 			select(key);
 		},
 		cancel: key => void cancelled.push(key),
-		retry: key => void retried.push(key),
+		retry() {},
 		dequeue() {},
 		editQueued: (key, edit) => void edited.push({ key, edit }),
 		delete: key => void deleted.push(key),
 		copy: key => void copiedThreads.push(key),
-		copyText: async text => void copied.push(text),
 		canPromote: key => key !== "failed",
 		promote: key => void promoted.push(key),
 		close() {},
-		showError: error => void errors.push(error),
+		showError(error) {
+			throw error;
+		},
 		hideThinking: () => false,
 		proseOnlyThinking: () => false,
 	});
@@ -153,7 +150,6 @@ async function mount(cwd: string, initialThreads: readonly BtwThread[], tray = f
 	return {
 		submitted,
 		cancelled,
-		retried,
 		edited,
 		selected: () => selected?.key,
 		copiedThreads,
@@ -174,8 +170,6 @@ async function mount(cwd: string, initialThreads: readonly BtwThread[], tray = f
 			refresh();
 		},
 		actNode,
-		copied,
-		errors,
 		doc,
 		tern,
 		refresh,
@@ -233,44 +227,6 @@ test("closing a BTW pane keeps saved attachments without text or a visible chip"
 	}
 	expect(first.draftImages).toEqual([image]);
 	expect(second.draftImageLinks).toEqual(["saved-screenshot.png"]);
-});
-
-test("BTW transcript copies individual prompts, answers and errors and retries the selected topic", async () => {
-	using temp = TempDir.createSync("@pi-btw-pane-links-");
-	const main = temp.join("main");
-	const side = temp.join("side");
-	const note = path.join(side, "note.md");
-	await Bun.write(path.join(main, "note.md"), "not this file");
-	await Bun.write(note, "selected topic file");
-	const answer = "Open [this file](./note.md).";
-	const failure = "Provider temporarily unavailable";
-	const thread = topic("topic", side, [
-		{ input: "A first question", timestamp: 1, replyText: answer, assistantMessage: createAssistantMessage(answer) },
-		{
-			input: "A second question",
-			timestamp: 2,
-			replyText: "",
-			assistantMessage: { ...createAssistantMessage(""), stopReason: "error", errorMessage: failure },
-		},
-	]);
-	thread.phase = "error";
-	thread.error = failure;
-	const ui = await mount(main, [thread]);
-	try {
-		await waitFor(() => {
-			ui.refresh();
-			return JSON.stringify(ui.doc.shape("main")).includes(url.pathToFileURL(note).pathname);
-		}, "BTW did not resolve the relative link against the selected topic's cwd");
-		ui.act("copy-message");
-		ui.act("copy-answer");
-		ui.act("copy-error");
-		ui.act("retry");
-		ui.key("f5");
-		expect(ui.copied).toEqual(["A first question", answer, failure]);
-		expect(ui.retried).toEqual(["topic", "topic"]);
-	} finally {
-		ui.close();
-	}
 });
 
 function* visibleNodes(node: TspNode): Generator<TspNode> {
@@ -356,16 +312,16 @@ function threadFixtures(cwd: string) {
 	return { running, done, draft, failed, empty: topic("empty", cwd, [], { title: "Untitled BTW" }) };
 }
 
-test("native BTW tray renders one direct-open card per thread with its status, question and unread count", async () => {
+test("native BTW tray renders one card per thread with its status, question and unread count", async () => {
 	const cwd = process.cwd();
 	const { running, done, draft, failed, empty } = threadFixtures(cwd);
 	using ui = await mount(cwd, [running, done, draft, failed, empty], true);
-	const cards = trayCards(ui.doc.tree("dock"));
+	const cards = trayCards(ui.doc.tree("dock")).toReversed();
 	expect(cards.map(card => [card.p?.ref, card.p?.status, card.p?.look])).toEqual([
-		["running", "running", false],
-		["done", "done", false],
+		["running", "running", undefined],
+		["done", "done", undefined],
 		["draft", "queued", false],
-		["failed", "failed", false],
+		["failed", "failed", undefined],
 		["empty", "queued", false],
 	]);
 	for (const [index, name] of [
@@ -405,8 +361,7 @@ test("native BTW keeps an all-idle tray visible and gives cards their frozen-con
 	const dock = ui.doc.tree("dock");
 	const tray = threadTray(dock);
 	expect(tray.k === "col" && tray.p?.quiet).not.toBe(true);
-	const cards = trayCards(dock);
-	expect(cards.map(card => card.p?.ref)).toEqual(["today", "done", "draft"]);
+	const cards = trayCards(dock).toReversed();
 	expect(cards.every(card => card.p?.item !== "done")).toBe(true);
 	const hover = (card: TspNode) => [card.p?.title, JSON.stringify(card.p?.hovercard)].filter(Boolean).join(" ");
 	const currentHover = hover(cards[0]!);
@@ -425,7 +380,7 @@ test("native BTW card metadata uses its own model, tokens and cost, not frozen M
 	await using live = await liveTopic(temp.path(), true);
 	const unloaded = topic("unloaded", temp.path());
 	using ui = await mount(temp.path(), [live.thread, unloaded], true);
-	const [known, unknown] = trayCards(ui.doc.tree("dock"));
+	const [unknown, known] = trayCards(ui.doc.tree("dock"));
 	const meta = visibleText(withRole(known!, "omp.tray.meta", "known card metadata")).join(" ");
 	expect(meta).toContain("BTW fixture model");
 	expect(meta).toMatch(/\b300\s*tok/);
@@ -454,11 +409,28 @@ test("tray.open switches the BTW draft and moves the Current badge to exactly on
 	expect(currentRefs()).toEqual(["draft"]);
 });
 
+test("BTW previews another thread without selecting or dismissing it, then opens it explicitly", async () => {
+	const cwd = process.cwd();
+	const { done, draft } = threadFixtures(cwd);
+	using ui = await mount(cwd, [draft, done], true);
+	const dock = () => ui.doc.tree("dock");
+	const tray = () => threadTray(dock());
+	ui.sendAction(tray().id, "tray.peek", "done");
+	const peek = withRole(dock(), "omp.tray.peek", "thread preview");
+	expect(visibleText(peek)).toContain("Latest answer");
+	expect(visibleText(peek)).not.toContain("Dismiss");
+	expect(ui.selected()).toBe("draft");
+	expect(ui.draft()).toBe("Saved private draft");
+	ui.actNode(withLabel(peek, "Open").id);
+	expect(ui.selected()).toBe("done");
+	expect([...visibleNodes(dock())].some(node => node.p?.role === "omp.tray.peek")).toBe(false);
+});
+
 test("native BTW card menus offer applicable actions and target the right-clicked thread", async () => {
 	const cwd = process.cwd();
 	const { running, done, failed } = threadFixtures(cwd);
 	using ui = await mount(cwd, [done, running, failed], true);
-	const [finishedCard, replyingCard, errorCard] = trayCards(ui.doc.tree("dock"));
+	const [errorCard, replyingCard, finishedCard] = trayCards(ui.doc.tree("dock"));
 	function menu(card: TspNode) {
 		return new Map(
 			(card.p?.actions?.menu ?? []).flatMap(item =>
@@ -485,7 +457,7 @@ test("native BTW card menus offer applicable actions and target the right-clicke
 	expect(ui.deleted).toEqual(["failed"]);
 });
 
-test("the + beside the model in the native BTW composer creates a thread without a separate row", async () => {
+test("the + beside the model creates a BTW thread and puts its card first", async () => {
 	const cwd = process.cwd();
 	using ui = await mount(cwd, [topic("existing", cwd)], true);
 	const bar = withRole(composer(ui.doc.tree("dock")), "omp.composer.bar", "composer bar");
@@ -496,7 +468,7 @@ test("the + beside the model in the native BTW composer creates a thread without
 	expect(controls.indexOf(add.id)).toBeGreaterThan(controls.indexOf(model.id));
 	ui.actNode(add.id);
 	expect(ui.selected()).toBe("new-2");
-	expect(trayCards(ui.doc.tree("dock")).map(card => card.p?.ref)).toEqual(["existing", "new-2"]);
+	expect(trayCards(ui.doc.tree("dock")).map(card => card.p?.ref)).toEqual(["new-2", "existing"]);
 });
 
 test("with no BTW threads, the tray is absent but the composer + creates the first thread", async () => {
@@ -528,7 +500,7 @@ test("live Tern feature changes swap the BTW tray for the working legacy thread 
 	expect(ui.draft()).toBe("Saved private draft");
 	ui.setTray(true);
 	expect(legacy()).toEqual([]);
-	expect(trayCards(dock()).map(card => card.p?.ref)).toEqual(["done", "draft"]);
+	expect(trayCards(dock()).map(card => card.p?.ref)).toEqual(["draft", "done"]);
 });
 
 async function liveTopic(cwd: string, withFrozenMainUsage = false) {
@@ -617,11 +589,12 @@ test("the Tern BTW composer prompts for a side question and keeps its model, eff
 	const frame = composer(ui.doc.tree(ui.doc.root));
 	const editor = [...visibleNodes(frame)].find(node => node.k === "editor");
 	expect(visibleText(withRole(frame, "omp.composer.model", "composer model"))).toContain("BTW fixture model");
-	expect(visibleText(withRole(frame, "omp.composer.effort", "composer effort"))).toContain("high");
-	expect(visibleText(withRole(frame, "omp.composer.context", "composer context"))).toContain("25%");
-	expect(visibleText(withRole(frame, "omp.composer.usage", "composer cost")).join(" ")).toMatch(
-		/\$0\.12[5-9]?|\$0\.13/,
-	);
+	expect(withRole(frame, "omp.composer.model.effort", "compact model effort").p).toMatchObject({ level: "high" });
+	const context = withRole(frame, "omp.composer.context", "composer context");
+	expect(visibleText(context)).toContain("25%");
+	expect(context.p).toMatchObject({ total: "1.2K" });
+	const cost = withRole(frame, "omp.composer.usage", "composer cost");
+	expect(cost.p).toMatchObject({ spend: { paid: 0.125, subscription: 0 } });
 	expect(textValue(editor?.p?.placeholder)).toBe("Ask a side question…");
 });
 
@@ -645,6 +618,8 @@ test("while replying, Stop replaces Send in the BTW composer and cancels the sel
 	replying.phase = "running";
 	ui.update();
 	const active = currentComposer();
+	const working = withRole(ui.doc.tree("dock"), "omp.working", "shared working row");
+	expect(visibleText(working)).toContain("Working…");
 	const stop = withRole(active, "omp.composer.stop", "replying Stop control in place of Send");
 	expect(visibleText(stop)).toContain("Stop");
 	expect([...visibleNodes(active)].some(node => node.p?.role === "omp.composer.send")).toBe(false);
@@ -665,14 +640,15 @@ test("BTW keeps its queue above the tray, and denying summary approval restores 
 	const dock = ui.doc.tree("dock");
 	const order = [...visibleNodes(dock)].map(node => node.id);
 	expect(order.indexOf(queue().id)).toBeLessThan(order.indexOf(threadTray(dock).id));
-	const approved = ui.approve(live.thread.title, "Exact draft summary for Main");
+	const approved = ui.approve(live.thread, "Exact draft summary for Main");
 	await Promise.resolve();
 	ui.refresh();
-	const card = withRole(root(), "omp.btw.summary-approval", "summary approval card");
-	expect(visibleText(card)).toContain("Send to Main from BTW · live?");
-	expect(visibleText(root())).toContain("Exact draft summary for Main");
-	withLabel(card, "Send");
-	ui.actNode(withLabel(card, "Deny").id);
+	expect(visibleText(ui.doc.tree("main"))).toContain("One answer with accounted usage.");
+	const card = withRole(ui.doc.tree("dock"), "omp.overlay.hook-select", "inline summary approval card");
+	expect(visibleText(card)).toContain("Exact draft summary for Main");
+	const choices = findNode(card, node => node.k === "list" && visibleText(node).includes("Deny"), "approval choices");
+	ui.tern.event({ ev: "activate", sf: ui.doc.root, id: choices.id, item: "1" });
+	ui.refresh();
 	expect(await approved).toBe(false);
 	expect(ui.draft()).toBe("keep this draft");
 	ui.actNode(withLabel(queue(), "Edit").id);

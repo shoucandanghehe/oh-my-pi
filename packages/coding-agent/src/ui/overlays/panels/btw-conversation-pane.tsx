@@ -18,11 +18,12 @@ import {
 	type Surface,
 	untrack,
 } from "@oh-my-pi/pi-tui";
-import { formatNumber } from "@oh-my-pi/pi-utils";
+import { formatNumber, logger } from "@oh-my-pi/pi-utils";
 import type { TspTrayStatus } from "@oh-my-pi/pi-wire";
-import { richTextToSpans } from "../../../atoms";
+import { legacyTextToRichText, richTextToPlainCopy, richTextToSpans } from "../../../atoms";
 import { CombinedAutocompleteProvider } from "../../../autocomplete/autocomplete";
 import type { KeybindingsManager } from "../../../config/keybindings/keybindings";
+import type { Settings } from "../../../config/settings";
 import {
 	appFollowUpKeys,
 	appToolsExpandKeys,
@@ -35,10 +36,14 @@ import type { SpaceHoldHandler } from "../../../config/keybindings/space-hold";
 import { firstOfKind } from "../../../modes/controllers/selector-views";
 import { SessionStatusLine } from "../../../modes/interactive/status-line";
 import { statusLineSettings } from "../../../modes/status-line-host";
+import { bindComposerStatus } from "../../../modes/interactive/frame";
+import { DEFAULT_WORKING_MESSAGE } from "../../../modes/interactive/working";
+import { cfgComposerShape, cfgDisplayShimmer } from "../../../modes/settings";
+import { readStatusLineSettings } from "../../../modes/status-line-host";
 import type { NativeWorkspaceSurface } from "../../../modes/native-workspace/workspace";
 import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import { materializeImageChipLinks } from "../../../modes/utils/ui-helpers";
-import { compactImageMarkers, formatVisionMarker } from "../../../modes/view-model/prompt/composer-attachments";
+import { compactImageMarkers } from "../../../modes/view-model/prompt/composer-attachments";
 import { extractImagePastePathsFromText } from "../../../modes/view-model/prompt/custom-editor";
 import { PanePaste, pastePaneImagePaths } from "../../../modes/view-model/prompt/pane-paste";
 import { NativePaneScroll } from "../../../modes/view-model/prompt/native-pane-scroll";
@@ -51,6 +56,7 @@ import {
 	sessionCommandQueue,
 	type YieldCompaction,
 } from "../../../session/session-command-queue";
+import { imageContent, userMessageDisplayText } from "../../../session/transcript/transcript-entry";
 import { BUILTIN_SLASH_COMMANDS } from "../../../slash-commands/builtin-registry";
 import {
 	copyToClipboard,
@@ -63,12 +69,16 @@ import { getEditorCommand, openInEditor } from "../../../utils/external-editor";
 import { htmlToPaste } from "../../../utils/html-paste";
 import { ensureSupportedImageInput } from "../../../utils/image-input";
 import { tagImageAttachmentSource } from "../../../utils/image-source";
-import { Composer, type ComposerSlots } from "../../composer/composer";
+import { previewLine, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
+import { Composer } from "../../composer/composer";
+import { StatusHud, StatusHudModel } from "../../dock/status";
 import { Tray, TrayModel, type TrayAgentItem } from "../../dock/tray";
 import { PaneExtensionWidgets } from "../../dock/widgets";
 import { handleTranscriptKey } from "../../keys/transcript";
 import { Overlays } from "../../shell/overlays";
 import { createStatusLine } from "../../status/status-line";
+import type { WorkingSpec } from "../../dock/working";
+import type { StatusFacts } from "../../status/facts";
 import { UserMessage } from "../../transcript/messages/user-message";
 import { SideToolCalls } from "../../transcript/side-tool-calls";
 import {
@@ -77,6 +87,7 @@ import {
 	type SideTranscriptDisplay,
 	sideTranscriptDisplay,
 } from "../../transcript/side-transcript";
+import { HookSelector } from "../pickers/hook-selector";
 import { ActionButton } from "./common";
 import { BtwTopicRail } from "./btw-topic-rail";
 import { TreeSelector } from "../pickers/tree-selector";
@@ -101,6 +112,12 @@ type BtwPaneOptions = {
 	readonly rows: () => number;
 	readonly columns: () => number;
 	readonly writeRaw?: (data: string) => void;
+	readonly setTitle?: (title: string) => void;
+	readonly isPaneFocused?: () => Promise<boolean>;
+	readonly settings: Settings;
+	readonly mainSession?: AgentSession;
+	/** Presence distinguishes a Tern workspace surface from an ANSI pane. */
+	readonly nativeSupports?: (kind: string) => boolean;
 	readonly editInTerminal?: (run: () => Promise<string | null>) => Promise<string | null>;
 	readonly copyText?: (text: string) => Promise<void>;
 	readonly ansiWorkspace?: Pick<AnsiWorkspace, "active" | "transcript">;
@@ -127,12 +144,10 @@ type BtwPaneOptions = {
 	dictation?(target: Composer): SpaceHoldHandler;
 	hideThinking(): boolean;
 	proseOnlyThinking(): boolean;
-} & (
-	| { readonly nativeSupports: (kind: string) => boolean }
-	| { readonly nativeSupports?: undefined; readonly mainSession: AgentSession }
-);
+};
 
 interface SummaryApproval {
+	readonly thread: BtwThread;
 	readonly title: string;
 	readonly summary: string;
 	finish(approved: boolean): void;
@@ -191,6 +206,8 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 	readonly #selected;
 	readonly #threads;
 	readonly #expanded = signal(false);
+	readonly #paneFocused = signal(true);
+	#focusGeneration = 0;
 	readonly #approval = signal<SummaryApproval | undefined>(undefined);
 	readonly #menu = signal<{ key: string; active: string } | undefined>(undefined);
 	readonly #heldQueueIds = new WeakMap<object, number>();
@@ -241,20 +258,56 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 				if (key !== undefined) untrack(() => options.loadPresentation(key));
 			});
 			const tray = options.nativeSupports && new TrayModel();
+			const status = new StatusHudModel();
+			status.onInterrupt = () => {
+				const work = this.#working();
+				if (work && work.thread === this.#thread()) this.#action("stop", work.thread);
+			};
+			effect(() => {
+				const work = this.#working();
+				status.row.set(work && { kind: "working", spec: work.spec });
+				tray?.main.set(work ? "working" : "idle");
+			});
+			const activity = <StatusHud model={status} />;
 			if (tray) {
 				tray.quiet.set(false);
-				tray.onAction = this.#onTrayAction;
+				tray.onAction = (action, key) => this.#onTrayAction(tray, action, key);
 				effect(() => {
 					if (!this.#supportsTray()) return;
 					options.revision();
 					const selected = this.#selected();
-					tray.items.set(this.#threads().map(thread => this.#trayCard(thread, thread.key === selected)));
+					tray.items.set(
+						this.#threads()
+							.toReversed()
+							.map(thread => this.#trayCard(thread, thread.key === selected)),
+					);
 				});
 				effect(() => {
 					if (this.#supportsTray()) this.#menu.set(undefined);
 				});
+				effect(() => status.traySeat.set(this.#supportsTray() && this.#paneFocused() && tray.items().length > 0));
+				effect(() => {
+					const ref = tray.peek();
+					if (ref === undefined) {
+						tray.peekDetail.set(undefined);
+						return;
+					}
+					const card = tray.items().find(item => item.ref === ref);
+					const thread = this.#threads().find(item => item.key === ref);
+					if (!status.traySeat() || !card?.look || !thread) {
+						tray.peekAt(undefined);
+						return;
+					}
+					const input = card.status === "running" ? thread.request?.input : undefined;
+					const text = input || thread.error || thread.turns.at(-1)?.replyText || "";
+					tray.peekDetail.set({ task: previewLine(sanitizeDisplayLine(text), TRUNCATE_LENGTHS.LONG), tail: [] });
+				});
 			}
-			const nativeTray = tray && <Tray model={tray} />;
+			const nativeTray = tray && <Tray model={tray} hub={false} />;
+			if (options.setTitle) {
+				const title = computed(() => sanitizeDisplayLine(this.#thread()?.title ?? "BTW"));
+				effect(() => options.setTitle?.(title()));
+			}
 			if (options.nativeSupports) {
 				effect(() => {
 					const thread = this.#thread();
@@ -303,8 +356,6 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			);
 			return {
 				main: () => {
-					const approval = this.#approval();
-					if (approval) return <md key="btw-summary" text={approval.summary} />;
 					const transcript = (
 						<ThreadTranscript
 							key={this.#displayed()?.key}
@@ -327,23 +378,36 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 				mainScrollScope: options.nativeSupports
 					? undefined
 					: () => {
-							if (this.#approval()) return undefined;
 							const key = this.#displayed()?.key;
 							if (key !== undefined) return { key, preview: this.ansiRail?.preview() === key };
 						},
-				dock: () => {
-					const approval = this.#approval();
-					return approval
-						? this.#confirmation(approval)
-						: [
-								this.#chrome,
-								ansiStatus,
-								above,
-								() => this.#supportsTray() && nativeTray,
-								this.#composer.node,
-								below,
-							];
-				},
+				dock: [
+					this.#chrome,
+					above,
+					ansiStatus,
+					() => (status.occupied() || status.traySeat()) && activity,
+					() => status.traySeat() && nativeTray,
+					() => {
+						const approval = this.#approval();
+						if (approval) {
+							return (
+								<HookSelector
+									inline
+									title={`Send to Main from BTW · ${sanitizeDisplayLine(approval.title)}?\n${approval.summary}`}
+									options={["Send", "Deny"]}
+									detailViewport={{
+										columns: options.columns,
+										rows: Math.max(1, Math.min(8, Math.floor(options.rows() / 3))),
+									}}
+									onSelect={label => approval.finish(label === "Send")}
+									onCancel={() => approval.finish(false)}
+								/>
+							);
+						}
+						return this.#composer.node;
+					},
+					below,
+				],
 				layer: () => this.#overlays.nodes(),
 			};
 		});
@@ -372,6 +436,8 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 	};
 
 	readonly #displayed = (): BtwThread | undefined => {
+		const approval = this.#approval();
+		if (approval) return approval.thread;
 		const preview = this.ansiRail?.preview();
 		return (
 			(preview === undefined ? undefined : this.#threads().find(thread => thread.key === preview)) ?? this.#thread()
@@ -413,7 +479,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		const running = thread.phase === "running" || conversation.session?.isCompacting === true;
 		const failed = thread.phase === "error";
 		const status: TspTrayStatus = running ? "running" : failed ? "failed" : last?.replyText ? "done" : "queued";
-		const state = running ? "Replying" : failed ? "Error" : last?.replyText ? "Ready" : hasDraft ? "Draft" : "Empty";
+		const state = running ? "Working" : failed ? "Error" : last?.replyText ? "Ready" : hasDraft ? "Draft" : "Empty";
 		const preview = (running ? request?.input : undefined) ?? last?.input ?? (hasDraft ? "Draft" : "");
 		const text = sanitizeDisplayLine(richTextToSpans(preview, { singleLine: true })[0]?.t ?? "");
 		const live = conversation.status;
@@ -441,7 +507,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			title: `${name} · ${state}${frozen ? `\nSees Main up to ${date}${clock}` : ""}`,
 			current,
 			menu: this.#threadActions(thread).map(action => ({ ...action, id: `btw.${action.id}` })),
-			look: false,
+			look: Boolean((running && request?.input) || thread.error || last?.replyText),
 			why: failed ? sanitizeDisplayLine(thread.error ?? "") : "",
 			acted: start ?? last?.timestamp ?? 0,
 			waiting: false,
@@ -453,6 +519,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			start,
 			duration: undefined,
 			openable: true,
+			dismissible: false,
 			tool: "",
 			text,
 			added: 0,
@@ -461,129 +528,126 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		};
 	}
 
-	readonly #onTrayAction = (action: string, key: string): void => {
-		if (!this.#supportsTray() || this.#approval.peek() || this.#overlays.open()) return;
+	#onTrayAction(tray: TrayModel, action: string, key: string): void {
+		if (action === "tray.peek" && !key) {
+			tray.peekAt(undefined);
+			return;
+		}
+		if (!this.#supportsTray() || !this.#paneFocused.peek() || this.#approval.peek() || this.#overlays.open()) return;
+		if (action === "tray.peek") {
+			tray.peekAt(key);
+			return;
+		}
 		const thread = this.#threads().find(candidate => candidate.key === key);
 		if (!thread) return;
 		if (action === "tray.open") {
+			tray.peekAt(undefined);
 			this.#select(key);
+		} else if (action === "tray.stop") {
+			if (thread.phase === "running" || thread.conversation.session?.isCompacting) this.#action("stop", thread);
 		} else if (action.startsWith("btw.")) {
 			const act = action.slice("btw.".length);
 			if (this.#threadActions(thread).some(item => item.id === act)) this.#action(act, thread);
 		}
-	};
+	}
 
-	readonly #facts = computed(() => {
+	readonly #nativeFacts = computed((): StatusFacts => {
 		const thread = this.#displayed();
-		if (!thread) return;
-		const session = thread.conversation.session;
-		const status = thread.conversation.status;
-		const liveModel = status?.model;
-		const branch = !liveModel ? thread.conversation.sessionManager.getBranch() : undefined;
-		const savedEffort = branch?.findLast(entry => entry.type === "thinking_level_change");
-		const usage = status?.stats.contextUsage;
-		const stats = status?.stats;
+		const { mainSession } = this.options;
+		const conversation = thread?.conversation;
+		const live = conversation?.status;
+		const session = conversation?.session;
+		const model =
+			live?.model ?? (thread ? mainSession?.findModel(thread.model.provider, thread.model.id) : mainSession?.model);
+		const savedEffort = !live
+			? conversation?.sessionManager.getBranch().findLast(entry => entry.type === "thinking_level_change")
+			: undefined;
+		const stats = live?.stats ?? conversation?.committedUsage;
+		const context = live?.stats.contextUsage;
+		const window = context?.contextWindow ?? model?.contextWindow ?? 0;
 		return {
-			model: threadDisplayModel(thread, liveModel?.name, branch),
-			effort: liveModel
-				? liveModel.thinking
-					? ((session?.isAutoThinking ? session.autoResolvedThinkingLevel() : undefined) ??
-						session?.configuredThinkingLevel() ??
-						"off")
-					: undefined
-				: (savedEffort?.configured ?? savedEffort?.thinkingLevel ?? undefined),
-			context: usage && usage.contextWindow > 0 ? `${Math.round(usage.percent)}% context` : undefined,
-			usage,
-			tokens: stats?.tokens.total ? `${formatNumber(stats.tokens.total)} tokens` : undefined,
-			cost: stats?.cost ? formatCost(stats.cost) : undefined,
-			requests: stats?.premiumRequests ? `${formatNumber(stats.premiumRequests)} premium requests` : undefined,
-			statuses: thread.conversation.extensionStatuses,
+			model: model
+				? {
+						id: model.id,
+						name: model.name,
+						provider: model.provider,
+						thinking: model.thinking !== undefined,
+						contextWindow: model.contextWindow ?? undefined,
+					}
+				: thread && {
+						...thread.model,
+						name: threadDisplayModel(thread, undefined),
+						thinking: Boolean(savedEffort),
+					},
+			thinkingLevel: session?.thinkingLevel ?? savedEffort?.thinkingLevel ?? mainSession?.thinkingLevel,
+			autoThinking: session?.isAutoThinking ?? mainSession?.isAutoThinking,
+			autoResolvedLevel: session?.autoResolvedThinkingLevel(),
+			sessionName: thread?.started ? thread.title : undefined,
+			sessionId: conversation?.sessionManager.getSessionId(),
+			usage: {
+				input: stats?.tokens.input ?? 0,
+				output: stats?.tokens.output ?? 0,
+				cacheRead: stats?.tokens.cacheRead ?? 0,
+				cacheWrite: stats?.tokens.cacheWrite ?? 0,
+				cost: stats?.cost ?? 0,
+				premiumRequests: stats?.premiumRequests ?? 0,
+			},
+			usingSubscription: model
+				? ((session ?? mainSession)?.modelRegistry.isUsingSubscription(model) ?? false)
+				: false,
+			context: { window, tokens: context?.tokens ?? 0, percent: context?.percent ?? (window ? 0 : null) },
+			autoCompact: false,
+			cwd: this.options.cwd,
+			now: Date.now(),
+			subagents: 0,
+			jobs: 0,
+			activeMs: 0,
+			hooks: [...(conversation?.extensionStatuses?.values() ?? [])],
 		};
 	});
 
-	#nativeStatus(): ComposerSlots {
+	readonly #working = computed<{ thread: BtwThread; spec: WorkingSpec } | undefined>(previous => {
+		const thread = this.#displayed();
+		if (!thread) return;
+		const session = thread.conversation.session;
+		const compacting = session?.isCompacting === true;
+		if (!compacting && thread.phase !== "running") return;
+		const label = compacting ? "Compacting context…" : DEFAULT_WORKING_MESSAGE;
+		const startedAt = thread.request?.timestamp ?? session?.runStartedAt;
+		if (
+			previous?.thread === thread &&
+			previous.spec.label === label &&
+			(startedAt === undefined || previous.spec.startedAt === startedAt)
+		)
+			return previous;
 		return {
-			model: () => {
-				const model = this.#facts()?.model;
-				return (
-					model && (
-						<row key="model" role="omp.composer.model" align="center" gap="xs">
-							<icon name="model" />
-							<text text={model} wrap="none" />
-						</row>
-					)
-				);
-			},
-			effort: () => {
-				const level = this.#facts()?.effort;
-				return (
-					level && (
-						<row key="effort" role="omp.composer.effort" align="center" gap="xs" title="Thinking effort">
-							<effort level={level} />
-							<text text={level} wrap="none" />
-						</row>
-					)
-				);
-			},
-			context: () => {
-				const facts = this.#facts();
-				const usage = facts?.usage;
-				return (
-					facts?.context &&
-					usage && (
-						<meter
-							key="context"
-							role="omp.composer.context"
-							style="bar"
-							value={Math.min(1, usage.percent / 100)}
-							label={`${Math.round(usage.percent)}%`}
-							total={String(usage.contextWindow)}
-							title={facts.context}
-						/>
-					)
-				);
-			},
-			extras: () => this.#nativeExtras(),
-			usage: () => {
-				const cost = this.#facts()?.cost;
-				return cost && <text key="usage" role="omp.composer.usage" text={cost} wrap="none" />;
+			thread,
+			spec: {
+				label,
+				startedAt: startedAt ?? Date.now(),
+				variant: compacting ? { kind: "compaction" } : undefined,
+				interruptKey: this.options.keybindings.keysFor("app.interrupt")[0],
+				shimmer: cfgDisplayShimmer.get(session?.settings ?? this.options.settings),
 			},
 		};
-	}
+	});
 
-	#nativeExtras(): JSXNode {
-		const facts = this.#facts();
-		const status = facts && (
-			<status key="btw-status" role="omp.composer.extras" transparent grow={1}>
-				<seg key="read-only" spans={[{ t: "Read-only", s: "muted" }]} />
-				{facts.tokens && <seg key="tokens" spans={[{ t: facts.tokens, s: "muted" }]} />}
-				{facts.requests && <seg key="requests" spans={[{ t: facts.requests, s: "muted" }]} />}
-				{facts.statuses &&
-					[...facts.statuses].map(([key, status]) => (
-						<seg key={`extension:${key}`} spans={[{ t: sanitizeDisplayLine(status), s: "muted" }]} />
-					))}
-			</status>
+	readonly #newThreadButton = (): JSXNode =>
+		this.#paneFocused() &&
+		this.#supportsTray() && (
+			<button
+				key="new-thread"
+				text="+"
+				title="New BTW thread"
+				aria="New BTW thread"
+				size="sm"
+				variant="quiet"
+				actions={{ click: "btw.new" }}
+				onAction={action => {
+					if (action === "btw.new") this.#action("new");
+				}}
+			/>
 		);
-		return this.#supportsTray() ? (
-			<row key="btw-extras" align="center" gap="xs" grow={1}>
-				<button
-					key="new-thread"
-					text="+"
-					title="New BTW thread"
-					aria="New BTW thread"
-					size="sm"
-					variant="quiet"
-					actions={{ click: "btw.new" }}
-					onAction={action => {
-						if (action === "btw.new") this.#action("new");
-					}}
-				/>
-				{status}
-			</row>
-		) : (
-			status
-		);
-	}
 
 	#draft(composer: Composer, text = composer.expandedText(), take = false): BtwPaneDraft {
 		const images = take ? composer.pendingImages.splice(0) : composer.pendingImages;
@@ -598,11 +662,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		const view = createRoot<BtwDraftView>(dispose => {
 			const pasteOrder = new PanePaste();
 			const composer = new Composer({
-				placeholder: !options.nativeSupports
-					? "Ask a side question…"
-					: thread
-						? "Reply in BTW…"
-						: "Ask a side question without interrupting Main…",
+				placeholder: "Ask a side question…",
 				hideFocusedPlaceholder: !options.nativeSupports,
 				autocomplete: this.#autocomplete,
 			});
@@ -624,7 +684,16 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		});
 		this.#draftViews.set(thread, view);
 		const { composer } = view;
-		if (options.nativeSupports) composer.setSlots(this.#nativeStatus());
+		if (options.nativeSupports) {
+			composer.setNativePlaceholder("Ask a side question…");
+			const shape = () => cfgComposerShape.get(options.settings);
+			composer.setShape(shape());
+			bindComposerStatus(
+				composer,
+				{ settings: () => readStatusLineSettings(options.settings), facts: this.#nativeFacts },
+				{ shape, clickable: false, controls: this.#newThreadButton },
+			);
+		}
 		composer.setSubmitDeferral(replay => this.#holdDraftInput(view, replay));
 		composer.onSubmit = text => {
 			if (this.#activeDraft.peek() === view) this.#submit(view, text);
@@ -819,12 +888,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 				const attachment = sourcePath ? tagImageAttachmentSource(normalized, sourcePath, "image") : normalized;
 				const link = sourcePath ?? (manager && (await materializeImageChipLinks([attachment], manager))[0]);
 				if (!isCurrent()) return;
-				const number = composer.pendingImages.length + 1;
-				composer.insertAtom(composer.chipLabel("image", number), formatVisionMarker("image", number), {
-					kind: "image",
-					image: attachment,
-					link,
-				});
+				composer.attachImage(attachment, { link });
 				this.#saveDraft(view);
 			},
 			pasteText: text => {
@@ -947,11 +1011,18 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			text => {
 				if (
 					text !== null &&
+					text !== original &&
 					!this.#disposed &&
 					generation === this.#draftGeneration &&
 					this.#composer.expandedText() === original
 				) {
-					this.#composer.setCollapsedText(text);
+					const composer = this.#composer;
+					composer.setRichText(
+						legacyTextToRichText(text, {
+							imageCount: composer.pendingImages.length,
+							imageLinks: composer.pendingImageLinks,
+						}),
+					);
 					this.saveDraft();
 				}
 			},
@@ -965,7 +1036,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		});
 	}
 
-	async approve(title: string, summary: string, signal?: AbortSignal): Promise<boolean> {
+	async approve(thread: BtwThread, summary: string, signal?: AbortSignal): Promise<boolean> {
 		const lifetime = this.#lifetime.signal;
 		const cancel = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
 		const previous = this.#approvalTail;
@@ -976,6 +1047,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			if (cancel.aborted) return false;
 			const answer = Promise.withResolvers<boolean>();
 			const finish = (approved: boolean) => {
+				if (this.#approval.peek()?.finish !== finish) return;
 				cancel.removeEventListener("abort", deny);
 				this.#approval.set(undefined);
 				if (!this.#disposed) this.surface.focus(this.#composer.field);
@@ -986,8 +1058,9 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			this.ansiRail?.clearHover();
 			this.#menu.set(undefined);
 			this.#overlays.closeAll();
-			this.surface.focus(null);
-			this.#approval.set({ title, summary, finish });
+			this.#approval.set({ thread, title: thread.title, summary, finish });
+			const selector = this.surface.dock().find(node => node.props().role === "omp.overlay.hook-select");
+			this.surface.focus(selector ?? null);
 			this.#cancelPaste();
 			return await answer.promise;
 		} finally {
@@ -999,14 +1072,12 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		if (key.kind === "release") return false;
 		const approval = this.#approval.peek();
 		if (approval) {
-			if (
-				key.kind === "press" &&
-				!key.afterPaste &&
-				(key.id === "enter" || matchesAppInterrupt(key, this.options.keybindings))
-			) {
-				approval.finish(key.id === "enter");
+			if (key.afterPaste) return true;
+			if (matchesAppInterrupt(key, this.options.keybindings)) {
+				if (key.kind === "press") approval.finish(false);
+				return true;
 			}
-			return true;
+			return key.kind !== "press" && listKeyId(key, this.options.keybindings) === "enter";
 		}
 		if (this.#overlays.open()) return false;
 		const { keybindings } = this.options;
@@ -1152,6 +1223,23 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			this.#holdDraftInput(this.#activeDraft.peek(), replay)
 		)
 			return true;
+		if (event.type === "focus") {
+			const generation = ++this.#focusGeneration;
+			if (event.focused || !this.options.isPaneFocused) {
+				this.#paneFocused.set(event.focused);
+			} else {
+				// Tern blurs terminal input for tray keyboard navigation, and sends the blur
+				// before publishing a pane switch. Read the pane focus after that frame.
+				void Bun.sleep(50)
+					.then(this.options.isPaneFocused)
+					.then(
+						focused => {
+							if (generation === this.#focusGeneration && !this.#disposed) this.#paneFocused.set(focused);
+						},
+						error => logger.debug("Could not resolve BTW pane focus", { error: String(error) }),
+					);
+			}
+		}
 		if (event.type === "key") return this.onKey(event.key);
 		return event.type === "paste" && (this.#approval.peek() !== undefined || this.#menu.peek() !== undefined);
 	};
@@ -1220,13 +1308,17 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 					>
 						{queued.map(({ id, label, text, action }, index) => (
 							<row key={id ?? String(index)} gap="sm">
-								<text grow={1} truncate="end" spans={richTextToSpans(`${label} · ${text}`, { singleLine: true })} />
+								<text
+									grow={1}
+									truncate="end"
+									spans={richTextToSpans(`${label} · ${text}`, { singleLine: true })}
+								/>
 								{action && id && <PaneButton id={id} label="Edit" />}
 							</row>
 						))}
 					</col>
 				)}
-				{this.options.nativeSupports && !this.#supportsTray() && (
+				{this.options.nativeSupports && this.#paneFocused() && !this.#supportsTray() && (
 					<row gap="sm" wrap>
 						<text
 							grow={1}
@@ -1369,25 +1461,6 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		}
 	}
 
-	#confirmation(approval: SummaryApproval): JSXNode {
-		return (
-			<col
-				key="btw-approval"
-				role="omp.btw.summary-approval"
-				gap="sm"
-				onAction={act => {
-					if (act === "approve" || act === "deny") approval.finish(act === "approve");
-				}}
-			>
-				<text text={`Send to Main from BTW · ${sanitizeDisplayLine(approval.title)}?`} />
-				<row gap="sm">
-					<PaneButton id="approve" label="Send" />
-					<PaneButton id="deny" label="Deny" />
-				</row>
-			</col>
-		);
-	}
-
 	pendingPasteThreads(): ReadonlySet<BtwThread> {
 		const threads = new Set<BtwThread>();
 		for (const { thread, pasteOrder } of this.#draftViews.values()) {
@@ -1441,13 +1514,9 @@ function ThreadTranscript(props: {
 		<For
 			each={source}
 			fallback={
-				<col role="omp.btw.transcript" gap="sm">
-					{props.options.nativeSupports ? (
-						<text text="Ask a side question without interrupting Main." tone="muted" />
-					) : (
-						<text spans={[{ t: " Ask a side question without interrupting Main.", s: "dim" }]} />
-					)}
-				</col>
+				!props.options.nativeSupports && (
+					<text spans={[{ t: " Ask a side question without interrupting Main.", s: "dim" }]} />
+				)
 			}
 		>
 			{current => (
@@ -1525,11 +1594,9 @@ function ThreadTranscriptBody(props: {
 		<>
 			{() =>
 				!messages().length &&
-				(props.options.nativeSupports ? (
-					<text text="Ask a side question without interrupting Main." tone="muted" />
-				) : (
+				!props.options.nativeSupports && (
 					<text spans={[{ t: " Start this conversation with a question.", s: "dim" }]} />
-				))
+				)
 			}
 			<For each={messages}>
 				{message => (
@@ -1554,8 +1621,6 @@ function ThreadTranscriptBody(props: {
 			{() => {
 				const thread = props.thread();
 				if (thread !== props.source.thread || thread.conversation !== conversation) return undefined;
-				if (thread.conversation.session?.isCompacting) return <spinner label="Compacting BTW" />;
-				if (thread.phase === "running") return <spinner label="Replying" />;
 				const final = last();
 				if (thread.error && !(final?.role === "assistant" && final.stopReason === "error")) {
 					const error = thread.error;
@@ -1595,19 +1660,19 @@ function ThreadMessage(props: {
 	const { message } = props;
 	if (message.role === "toolResult") return undefined;
 	if (message.role === "user") {
-		const parts =
-			typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content;
-		const images = parts.filter(part => part.type === "image");
-		const text = parts.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
+		const images = imageContent(message.content);
+		const richText =
+			message.richText ??
+			legacyTextToRichText(userMessageDisplayText(message.content, "\n"), { imageCount: images.length });
 		return (
 			<UserMessage
 				model={{
-					text,
+					richText,
 					images,
 					timestamp: message.timestamp,
 					actions: true,
 					allowAction: act => act === "copy-message",
-					onAction: act => props.onAction(act, text),
+					onAction: act => props.onAction(act, richTextToPlainCopy(richText)),
 				}}
 			/>
 		);

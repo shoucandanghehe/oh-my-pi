@@ -183,6 +183,7 @@ export interface ComposerSlots {
 	/** The thinking level's own chip (when the model chip does not carry it). */
 	readonly effort?: JSXNode;
 	readonly rate?: JSXNode;
+	readonly controls?: JSXNode;
 	/** The flexible status facts (a spacer keeps Send at the end without them). */
 	readonly extras?: JSXNode;
 	readonly usage?: JSXNode;
@@ -3181,6 +3182,7 @@ export class Composer {
 					{() => this.#slots().model}
 					{() => this.#slots().effort}
 					{() => this.#slots().rate}
+					{() => this.#slots().controls}
 					{() => this.#slots().extras ?? <row key="gap" grow={1} />}
 					{() => this.#slots().usage}
 					{() => this.#slots().dictation}

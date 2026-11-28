@@ -2,7 +2,9 @@
 import { signal } from "@oh-my-pi/pi-tui";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { encodeHelloQuery, NativeSurfaces, TspConnection } from "@oh-my-pi/pi-tui/native/index";
+import { $ } from "bun";
 import { KeybindingsManager } from "../../src/config/keybindings/keybindings";
+import { Settings } from "../../src/config/settings";
 import { BtwThread } from "../../src/session/btw-manager";
 import { EphemeralConversation, type EphemeralConversationTurn } from "../../src/session/ephemeral-conversation";
 import { SessionManager } from "../../src/session/session-manager";
@@ -35,14 +37,21 @@ function thread(key: string, title: string, prompt?: string) {
 	});
 }
 
+const control = Bun.argv[2]!;
+async function focusedPane(): Promise<number | undefined> {
+	const state = (await $`tern ctl --control ${control} state`.quiet()).json() as { focused?: { id: number } };
+	return state.focused?.id;
+}
+const block = await focusedPane();
 const driver = createTerminalDriver({ hello: encodeHelloQuery() });
 const connecting = TspConnection.connect(driver, { queried: true, timeout: 3000 });
 await driver.start();
+driver.setMouse("off", true);
 const connection = await connecting;
 if (!connection) throw new Error("The BTW fixture did not negotiate TSP with headless Tern");
 
 const first = thread("geometry", "Geometry thread", "First thread question.");
-first.phase = "running";
+if (Bun.argv[3] === "running") first.phase = "running";
 const threads = [first, thread("notes", "Notes thread", "Second thread question.")];
 const selected = signal(first);
 const revision = signal(0);
@@ -55,6 +64,9 @@ function select(key: string) {
 }
 const pane = new BtwConversationPane({
 	cwd: process.cwd(),
+	settings: Settings.isolated(),
+	setTitle: title => driver.setTitle(title),
+	isPaneFocused: async () => (await focusedPane()) === block,
 	rows: () => size().rows,
 	columns: () => size().columns,
 	nativeSupports: name =>
@@ -78,7 +90,14 @@ const pane = new BtwConversationPane({
 		threads.push(created);
 		select(created.key);
 	},
-	submit: () => false,
+	submit(_key, draft) {
+		if (draft.text !== "approve summary") return false;
+		const summary = Array.from({ length: 24 }, (_, index) => `Summary line ${index + 1}.`).join("\n");
+		void pane
+			.approve(selected(), summary)
+			.then(approved => Bun.write("approval-choice", approved ? "sent" : "denied"));
+		return true;
+	},
 	cancel(key) {
 		const current = threads.find(thread => thread.key === key)!;
 		current.phase = "ready";

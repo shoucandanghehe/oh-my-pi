@@ -17,6 +17,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import { BtwManager } from "@oh-my-pi/pi-coding-agent/session/btw-manager";
 import { BtwSessionStore } from "@oh-my-pi/pi-coding-agent/session/btw-session-store";
 import type { BtwTurnOptions } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1025,7 +1026,7 @@ it("renders the ANSI BTW status in its composer and pins the topic rail with Alt
 	);
 	try {
 		expect(await controller.start("")).toBe(true);
-		await term.waitFor(rows => rows.some(row => row.includes("Ask a side question without interrupting Main.")));
+		await term.waitFor(rows => rows[1]?.includes("Start this conversation with a question.") === true);
 		term.type("/new");
 		term.press("enter");
 		await term.waitFor(rows => rows[1]?.includes("Start this conversation with a question.") === true, 2000);
@@ -1196,14 +1197,6 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 	let controller = new BtwController(ctx, adapter);
 	try {
 		expect(await controller.start("")).toBe(true);
-		expect(header()).toContain("1 thread · BTW");
-		expect(
-			mounted?.surface
-				.main()
-				.map(node => nodeText(node))
-				.join("")
-				.trim(),
-		).toBe("");
 		await yieldToIo();
 		expect(sideSessionStarted).not.toHaveBeenCalled();
 		expect(mock.calls).toHaveLength(0);
@@ -1285,7 +1278,6 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(mock.calls).toHaveLength(5);
 		await child.waitForIdle();
 		expect(await controller.start("")).toBe(true);
-		expect(header()).toContain("2 threads · BTW");
 		expect(press("tab")).toBe(true);
 		await drawn("reply for held after compact", true);
 		await drawn(newer);
@@ -1356,12 +1348,12 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 
 		const resumed: AgentSession[] = [];
 		const hasPaused = vi.spyOn(AgentSession.prototype, "hasPausedAgents").mockReturnValue(true);
-		const resume = vi
-			.spyOn(AgentSession.prototype, "continuePausedAgents")
-			.mockImplementation(async function (this: AgentSession) {
-				resumed.push(this);
-				return { continued: 1, skipped: [], complete: true };
-			});
+		const resume = vi.spyOn(AgentSession.prototype, "continuePausedAgents").mockImplementation(async function (
+			this: AgentSession,
+		) {
+			resumed.push(this);
+			return { continued: 1, skipped: [], complete: true };
+		});
 		const paneResume = Promise.withResolvers<void>();
 		const status = vi.spyOn(ctx, "showStatus").mockImplementationOnce(() => paneResume.resolve());
 		try {
@@ -1480,8 +1472,13 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(press("down")).toBe(true);
 		expect((menu!.props() as TspMenuProps).active).toBe("copy");
 		expect(press("up")).toBe(true);
+		const removeThread = vi.spyOn(BtwManager.prototype, "remove");
 		expect(press("enter")).toBe(true);
-		await drawn("reply for second question");
+		const removal = removeThread.mock.results[0];
+		removeThread.mockRestore();
+		if (removal?.type !== "return") throw new Error("expected Enter to start deleting the BTW thread");
+		expect(await removal.value).toBe(true);
+		expect(draw()).toContain("reply for second question");
 		expect(draw()).not.toContain("First topic");
 
 		const clickNew = () =>

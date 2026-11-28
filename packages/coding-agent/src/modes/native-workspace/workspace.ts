@@ -150,6 +150,7 @@ export class NativeWorkspace {
 			if (!connection) throw new Error("The workspace pane did not negotiate TSP");
 			entry.connection = connection;
 			this.#requireOpen(entry);
+			driver.setTitle(title);
 
 			const mount = create(
 				() => this.#close(entry),
@@ -187,7 +188,6 @@ export class NativeWorkspace {
 			entry.view = view;
 			renderer.start(connection);
 			driver.writeRaw(CURSOR_HIDE);
-			driver.setTitle(title);
 			driver.releaseInput();
 			this.#requireOpen(entry);
 			return view;

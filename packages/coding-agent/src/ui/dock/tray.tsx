@@ -87,6 +87,8 @@ export interface TrayAgentItem extends TrayFace, TrayDoing {
 	/** Its run's length once settled. */
 	readonly duration: number | undefined;
 	readonly openable: boolean;
+	/** Whether a settled card can be dismissed from the tray. */
+	readonly dismissible?: false;
 	readonly current?: boolean;
 	readonly title?: string;
 	readonly menu?: readonly TspMenuItem[];
@@ -552,7 +554,7 @@ function peekButtons(item: TrayItem): JSXNode[] {
 				tone="error"
 			/>,
 		);
-	} else {
+	} else if (item.item !== "agent" || item.dismissible !== false) {
 		buttons.push(<Button nodeKey="dismiss" text="Dismiss" act={`tray.dismiss=${item.ref}`} />);
 	}
 	buttons.push(close);
@@ -653,7 +655,11 @@ function Peek(props: {
 }
 
 /** See the module docs. */
-export function Tray(props: { readonly model: TrayModel; readonly now?: () => number }): JSXNode {
+export function Tray(props: {
+	readonly model: TrayModel;
+	readonly now?: () => number;
+	readonly hub?: boolean;
+}): JSXNode {
 	const model = props.model;
 	const clock = props.now ?? Date.now;
 	const onAction = (act: string, value: string | undefined): void => {
@@ -686,7 +692,7 @@ export function Tray(props: { readonly model: TrayModel; readonly now?: () => nu
 	return (
 		<col
 			role="omp.tray"
-			hub
+			hub={props.hub !== false}
 			hidden={() => (model.items().length === 0 && peeked() === undefined) || undefined}
 			quiet={() => (model.items().length > 0 && model.quiet()) || undefined}
 			main={() => (model.items().length > 0 ? model.main() : undefined)}

@@ -1996,6 +1996,8 @@ export class InteractiveMode implements InteractiveModeContext {
 								() => driver.columns,
 								supports,
 								data => driver.writeRaw(data),
+								title => driver.setTitle(title),
+								() => workspace.isFocused("btw"),
 							),
 						() => {},
 					);
