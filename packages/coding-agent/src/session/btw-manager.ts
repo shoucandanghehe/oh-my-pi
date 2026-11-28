@@ -1,5 +1,4 @@
 import { type AgentMessage, PAUSE_SHUTDOWN_ABORT_REASON } from "@oh-my-pi/pi-agent-core";
-import { logger } from "@oh-my-pi/pi-utils";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "./agent-session";
@@ -41,8 +40,7 @@ export interface BtwManagerOptions {
 	) => EphemeralConversation;
 	/** Builds durable side capabilities bound to the BTW thread `threadKey`. */
 	createSideOptions?: (threadKey: string) => EphemeralConversationSideOptions;
-	/** Names a thread from its first question; null keeps the question-derived title. */
-	generateTitle?: (input: string) => Promise<string | null>;
+	getAnchorLeafId: () => string | null;
 	nextKey: () => string;
 	now: () => number;
 	onChange?: () => void;
@@ -53,7 +51,7 @@ interface BtwThreadOptions {
 	title: string;
 	titleExplicit?: boolean;
 	createdAt: number;
-	anchorLeafId: string;
+	anchorLeafId: string | null;
 	model: BtwThreadModelRef;
 	conversation: EphemeralConversation;
 	phase?: BtwThreadPhase;
@@ -67,10 +65,10 @@ interface BtwThreadOptions {
 
 export class BtwThread {
 	readonly key: string;
-	title: string;
+	#title: string;
 	readonly titleExplicit: boolean;
 	readonly createdAt: number;
-	anchorLeafId: string;
+	readonly #creationAnchorLeafId: string | null;
 	readonly model: BtwThreadModelRef;
 	conversation: EphemeralConversation;
 	phase: BtwThreadPhase;
@@ -85,10 +83,10 @@ export class BtwThread {
 
 	constructor(options: BtwThreadOptions) {
 		this.key = options.key;
-		this.title = options.title;
+		this.#title = options.title;
 		this.titleExplicit = options.titleExplicit ?? false;
 		this.createdAt = options.createdAt;
-		this.anchorLeafId = options.anchorLeafId;
+		this.#creationAnchorLeafId = options.anchorLeafId;
 		this.model = options.model;
 		this.conversation = options.conversation;
 		this.phase = options.phase ?? "ready";
@@ -98,6 +96,19 @@ export class BtwThread {
 		this.draftImages = options.draftImages ?? [];
 		this.draftImageLinks = options.draftImageLinks ?? [];
 		this.readThrough = Math.min(options.readThrough ?? 0, options.conversation.turns.length);
+	}
+
+	get title(): string {
+		return this.conversation.sessionManager.getSessionName() ?? this.#title;
+	}
+
+	set title(title: string) {
+		this.#title = title;
+	}
+
+	get anchorLeafId(): string | null {
+		const anchor = this.conversation.frozenContext?.anchorLeafId;
+		return anchor === undefined ? this.#creationAnchorLeafId : anchor;
 	}
 
 	get turns() {
@@ -117,7 +128,7 @@ export class BtwManager {
 	readonly #removeSession: BtwManagerOptions["removeSession"];
 	readonly #createConversation: BtwManagerOptions["createConversation"];
 	readonly #createSideOptions: BtwManagerOptions["createSideOptions"];
-	readonly #generateTitle: BtwManagerOptions["generateTitle"];
+	readonly #getAnchorLeafId: BtwManagerOptions["getAnchorLeafId"];
 	readonly #nextKey: BtwManagerOptions["nextKey"];
 	readonly #now: BtwManagerOptions["now"];
 	readonly #onChange: BtwManagerOptions["onChange"];
@@ -136,7 +147,7 @@ export class BtwManager {
 		this.#removeSession = options.removeSession;
 		this.#createConversation = options.createConversation;
 		this.#createSideOptions = options.createSideOptions;
-		this.#generateTitle = options.generateTitle;
+		this.#getAnchorLeafId = options.getAnchorLeafId;
 		this.#nextKey = options.nextKey;
 		this.#now = options.now;
 		this.#onChange = options.onChange;
@@ -187,9 +198,11 @@ export class BtwManager {
 			const detachEntries = session.sessionManager.subscribeToEntries(() => {
 				if (this.#threads.get(key) === thread && thread.conversation.session === session) this.#onChange?.();
 			});
+			const detachName = session.sessionManager.onSessionNameChanged(() => this.#onChange?.());
 			this.#subscriptions.set(key, () => {
 				unsubscribe();
 				detachEntries();
+				detachName();
 			});
 		}
 		return session;
@@ -199,7 +212,7 @@ export class BtwManager {
 	 * Create a durable child thread directly, journaling it before any turn runs.
 	 * The first prompt is driven by the caller via {@link prompt}.
 	 */
-	createChild(input: string, anchorLeafId: string, model: BtwThreadModelRef, title?: string): string {
+	createChild(input: string, anchorLeafId: string | null, model: BtwThreadModelRef, title?: string): string {
 		const key = this.#nextKey();
 		const threadTitle =
 			title ||
@@ -215,9 +228,11 @@ export class BtwManager {
 			createdAt: this.#now(),
 			anchorLeafId,
 			model,
-			conversation: this.#createConversation(model, undefined, this.#createSideOptions?.(key)),
+			conversation: this.#createConversation(model, undefined, {
+				...this.#createSideOptions?.(key),
+				autoTitle: !title,
+			}),
 		});
-		thread.conversation.freeze();
 		this.#threads.set(key, thread);
 		this.#childKeys.push(key);
 		this.#activeKey = key;
@@ -330,8 +345,10 @@ export class BtwManager {
 			await thread.conversation.disposeExtensionRuntime();
 			await this.#removeSession?.(key);
 		} catch (error) {
-			thread.conversation = this.#createConversation(thread.model, undefined, this.#createSideOptions?.(key));
-			thread.conversation.freeze();
+			thread.conversation = this.#createConversation(thread.model, undefined, {
+				...this.#createSideOptions?.(key),
+				autoTitle: !thread.titleExplicit,
+			});
 			thread.phase = "ready";
 			thread.error = undefined;
 			this.#onChange?.();
@@ -405,6 +422,7 @@ export class BtwManager {
 			const session = await this.session(key);
 			await session.prompt(input, {
 				images,
+				attribution: "user",
 				streamingBehavior,
 				expandPromptTemplates: true,
 				runCommands: false,
@@ -419,8 +437,14 @@ export class BtwManager {
 		}
 		const trimmed = input.trim();
 		if (!trimmed && !images?.length) throw new Error("BTW input must not be empty");
+		if (!thread.conversation.frozenContext) {
+			thread.conversation.freeze(this.#getAnchorLeafId());
+		}
 		const requestImages = images?.length ? [...images] : undefined;
-		if (!thread.titleExplicit && thread.turns.length === 0 && trimmed) void this.#nameThread(thread, trimmed);
+		if (!thread.titleExplicit && !thread.started && thread.title === "BTW" && trimmed) {
+			thread.title = trimmed.replace(/\s+/g, " ").slice(0, 60);
+			this.#appendEvent({ version: 1, op: "title", key, title: thread.title });
+		}
 		if (consumeDraft) {
 			this.setDraft(key, "");
 			this.persistDraft(key);
@@ -467,6 +491,7 @@ export class BtwManager {
 			await this.session(key);
 			const result = await thread.conversation.prompt(request.input, {
 				images: request.images,
+				attribution: "user",
 				dedupeReply: false,
 				signal: abortController.signal,
 				expandPromptTemplates: true,
@@ -519,20 +544,6 @@ export class BtwManager {
 		}
 	}
 
-	async #nameThread(thread: BtwThread, input: string): Promise<void> {
-		let title: string | null | undefined;
-		try {
-			title = await this.#generateTitle?.(input);
-		} catch (error) {
-			logger.warn("BTW thread title generation failed", { error: String(error) });
-			return;
-		}
-		if (!title || this.#threads.get(thread.key) !== thread) return;
-		thread.title = title;
-		this.#appendEvent({ version: 1, op: "title", key: thread.key, title });
-		this.#onChange?.();
-	}
-
 	prepareForPausedExit(): void {
 		for (const thread of this.#threads.values()) {
 			this.persistDraft(thread.key);
@@ -541,7 +552,7 @@ export class BtwManager {
 			const request = thread.request;
 			const pendingPrompt =
 				request && (!request.userMessage || !session?.isMessageRecorded(request.userMessage))
-					? { text: request.input, images: request.images, attribution: "agent" as const }
+					? { text: request.input, images: request.images, attribution: "user" as const }
 					: undefined;
 			if (session) {
 				session.recordAgentsPaused([MAIN_AGENT_ID], pendingPrompt);
@@ -570,6 +581,7 @@ export class BtwManager {
 		const threads = key === undefined ? this.children : this.children.filter(thread => thread.key === key);
 		await Promise.all(
 			threads.map(async thread => {
+				if (!thread.started) return;
 				try {
 					const session = await this.session(thread.key);
 					if (!session.hasPausedAgents()) return;
@@ -674,7 +686,10 @@ export class BtwManager {
 			createdAt: restored.createdAt,
 			anchorLeafId: restored.anchorLeafId,
 			model: restored.model,
-			conversation: this.#createConversation(restored.model, checkpoint, this.#createSideOptions?.(restored.key)),
+			conversation: this.#createConversation(restored.model, checkpoint, {
+				...this.#createSideOptions?.(restored.key),
+				autoTitle: !restored.titleExplicit,
+			}),
 			phase: restored.phase,
 			started: restored.started,
 			error: restored.error,

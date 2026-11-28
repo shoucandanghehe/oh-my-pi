@@ -27,7 +27,7 @@
  * draws nothing.
  */
 import { actionRef, For, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
-import type { TspSpan, TspTrayMain, TspTrayStatus } from "@oh-my-pi/pi-wire";
+import type { TspMenuItem, TspSpan, TspTrayMain, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import "../styles/dock";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
 import type { TapeView } from "./tape";
@@ -77,11 +77,16 @@ export interface TrayAgentItem extends TrayFace, TrayDoing {
 	readonly tools: number | undefined;
 	/** `22%` (context fill), else `12K tok`; empty when neither is known. */
 	readonly stats: string;
-	/** Epoch ms its run clock counts from. */
-	readonly start: number;
+	/** Epoch ms its run clock counts from, if known. */
+	readonly start: number | undefined;
 	/** Its run's length once settled. */
 	readonly duration: number | undefined;
 	readonly openable: boolean;
+	/** A durable thread can be deleted rather than dismissed from the tray. */
+	readonly deleteAction?: string;
+	readonly current?: boolean;
+	readonly title?: string;
+	readonly menu?: readonly TspMenuItem[];
 }
 
 /** One finished agent in the done card's closer look. */
@@ -287,9 +292,9 @@ function Clock(props: {
 }
 
 function cardProps(item: TrayItem, acts: readonly TrayAct[]) {
-	const menu = acts
-		.filter(act => act.menu)
-		.map(act => ({ id: act.act, label: act.text, danger: act.tone === "error" }));
+	const menu =
+		(item.item === "agent" ? item.menu : undefined) ??
+		acts.filter(act => act.menu).map(act => ({ id: act.act, label: act.text, danger: act.tone === "error" }));
 	return {
 		role: "omp.tray.card",
 		item: item.item,
@@ -361,16 +366,26 @@ function DoingRow(props: { readonly item: TrayAgentItem }): JSXNode {
 	);
 }
 
-function AgentCard(props: { readonly item: TrayAgentItem; readonly now: number }): JSXNode {
+function AgentCard(props: {
+	readonly item: TrayAgentItem;
+	readonly now: number;
+	readonly onMenuAction: (act: string, ref: string) => void;
+}): JSXNode {
 	const item = props.item;
-	const acts = cardActs(item);
+	const acts = item.menu ? [] : cardActs(item);
 	return (
-		<col key={trayKey(item.key)} {...cardProps(item, acts)}>
+		<col
+			key={trayKey(item.key)}
+			{...cardProps(item, acts)}
+			title={item.title}
+			onAction={item.menu && (act => props.onMenuAction(act, item.ref))}
+		>
 			<row key="head" role="omp.tray.head" gap="xs" align="center">
 				<Dot status={item.status} waiting={item.waiting} />
 				<text key="name" role="omp.tray.name" text={item.name} wrap="none" truncate="end" grow={1} />
 				{item.unread > 0 && <badge key="unread" role="omp.tray.unread" text={String(item.unread)} tone="warning" />}
-				<Clock start={item.start} duration={item.duration} now={props.now} />
+				{item.current && <badge key="current" text="Current" tone="accent" />}
+				{item.start !== undefined && <Clock start={item.start} duration={item.duration} now={props.now} />}
 				{item.tools !== undefined && (
 					<row key="tools" role="omp.tray.tools" align="center">
 						<text key="count" spans={[{ t: "/", s: "dim" }, { t: String(item.tools) }]} wrap="none" />
@@ -435,7 +450,7 @@ function Button(props: {
 	);
 }
 
-/** The closer look's actions: Open, Stop turn while live or Dismiss once settled, then close. */
+/** The closer look's actions target the previewed card, even when another thread owns the composer. */
 function peekButtons(item: TrayItem): JSXNode[] {
 	const close = <Button nodeKey="close" text="" act="tray.peek=" icon="x" label="Close" />;
 	if (item.item === "done") return [close];
@@ -444,7 +459,12 @@ function peekButtons(item: TrayItem): JSXNode[] {
 		buttons.push(<Button nodeKey="open" text="Open" act={`tray.open=${item.ref}`} keys={kbdKeys("enter")} />);
 	if (isActive(item.status)) {
 		buttons.push(<Button nodeKey="stop" text="Stop turn" act={`tray.stop=${item.ref}`} tone="error" />);
-	} else {
+	}
+	if (item.deleteAction) {
+		buttons.push(
+			<Button nodeKey="delete" text="Delete thread" act={`${item.deleteAction}=${item.ref}`} tone="error" />,
+		);
+	} else if (!isActive(item.status)) {
 		buttons.push(<Button nodeKey="dismiss" text="Dismiss" act={`tray.dismiss=${item.ref}`} />);
 	}
 	buttons.push(close);
@@ -527,7 +547,9 @@ function Peek(props: {
 				{meta !== "" && (
 					<text key="meta" role="omp.tray.peek.meta" text={meta} wrap="none" truncate="end" grow={1} shrink={1} />
 				)}
-				{item.item !== "done" && <Clock start={item.start} duration={item.duration} now={props.now} />}
+				{item.item !== "done" && item.start !== undefined && (
+					<Clock start={item.start} duration={item.duration} now={props.now} />
+				)}
 				{peekButtons(item)}
 			</row>
 			{body}
@@ -536,7 +558,11 @@ function Peek(props: {
 }
 
 /** See the module docs. */
-export function Tray(props: { readonly model: TrayModel; readonly now?: () => number }): JSXNode {
+export function Tray(props: {
+	readonly model: TrayModel;
+	readonly now?: () => number;
+	readonly hub?: boolean;
+}): JSXNode {
 	const model = props.model;
 	const clock = props.now ?? Date.now;
 	const onAction = (act: string, value: string | undefined): void => {
@@ -553,14 +579,18 @@ export function Tray(props: { readonly model: TrayModel; readonly now?: () => nu
 		<For each={model.items}>
 			{item => {
 				const now = untrack(clock);
-				return item.item === "agent" ? <AgentCard item={item} now={now} /> : <DoneCard item={item} />;
+				return item.item === "agent" ? (
+					<AgentCard item={item} now={now} onMenuAction={onAction} />
+				) : (
+					<DoneCard item={item} />
+				);
 			}}
 		</For>
 	);
 	return (
 		<col
 			role="omp.tray"
-			hub
+			hub={props.hub !== false}
 			hidden={() => (model.items().length === 0 && peeked() === undefined) || undefined}
 			quiet={() => (model.items().length > 0 && model.quiet()) || undefined}
 			main={() => (model.items().length > 0 ? model.main() : undefined)}

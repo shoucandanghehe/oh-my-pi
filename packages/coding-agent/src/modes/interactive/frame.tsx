@@ -572,6 +572,8 @@ export interface ComposerStatusOptions {
 	readonly effortLevels?: Accessor<readonly string[] | undefined>;
 	/** Use the model provider's configured icon or Tern logo. */
 	readonly providerIcon?: Accessor<boolean>;
+	/** Pane-specific controls next to the model and effort, separate from status facts. */
+	readonly controls?: JSXNode;
 	/** Natively, the attachment chips offer annotation. */
 	readonly annotate?: () => boolean;
 	/** The speech-to-text control. */
@@ -610,6 +612,7 @@ export function bindComposerStatus(
 		},
 		{ equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon },
 	);
+	const hasModel = computed(() => statusLine.facts().model !== undefined);
 	composer.setSlots({
 		context: facts.context,
 		chips: options.chips ?? <ComposerChips composer={composer} annotate={options.annotate} />,
@@ -664,7 +667,7 @@ export function bindComposerStatus(
 			),
 		effort: () => {
 			const level = facts.effort();
-			if (level === undefined || statusLine.settings().compactThinkingLevel) return undefined;
+			if (!hasModel() || level === undefined || statusLine.settings().compactThinkingLevel) return undefined;
 			return (
 				<row
 					key="effort"
@@ -685,6 +688,7 @@ export function bindComposerStatus(
 				<rate key="rate" role="omp.composer.rate" value={value} unit="tok/s" title="Generation rate" />
 			);
 		},
+		controls: options.controls,
 		extras: facts.extras,
 		usage: facts.usage,
 		hostChips: facts.hostChips,
