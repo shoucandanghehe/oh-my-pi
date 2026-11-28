@@ -421,7 +421,8 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		const usage = live?.stats ?? conversation.committedUsage;
 		const tokens = usage.tokens.total ? `${formatNumber(usage.tokens.total)} tok` : undefined;
 		const cost = usage.cost ? formatCost(usage.cost) : undefined;
-		const created = new Date(thread.createdAt);
+		const frozen = conversation.frozenContext;
+		const created = new Date(frozen?.anchorLeafId === undefined ? thread.createdAt : frozen.timestamp);
 		const today = created.toDateString() === new Date().toDateString();
 		const clock = created.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 		const date = today
@@ -437,7 +438,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			aria: [name, state, current ? "Current" : undefined, thread.unread ? `${thread.unread} unread` : undefined]
 				.filter(Boolean)
 				.join(", "),
-			title: `${name} · ${state}\nSees Main up to ${date}${clock}`,
+			title: `${name} · ${state}${frozen ? `\nSees Main up to ${date}${clock}` : ""}`,
 			current,
 			menu: this.#threadActions(thread).map(action => ({ ...action, id: `btw.${action.id}` })),
 			look: false,

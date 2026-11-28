@@ -1,6 +1,7 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import { calculateContextTokens, hasContextTokenUsage } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Effort, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { ExtensionRunner } from "../extensibility/extensions/runner";
 import type { AgentSession } from "./agent-session";
 import type { BtwExtensionRuntime } from "./btw-extension-runtime";
@@ -9,6 +10,7 @@ import { buildSessionContext } from "./session-context";
 import { SessionManager } from "./session-manager";
 
 export interface EphemeralTurnOptions {
+	attribution?: "user";
 	promptText: string;
 	images?: ImageContent[];
 	onTextDelta?: (delta: string) => void;
@@ -25,6 +27,7 @@ export interface EphemeralTurnOptions {
 }
 
 export interface EphemeralConversationSideOptions {
+	readonly autoTitle?: boolean;
 	/** Adds `send_to_main_session` for a user-approved summary delivered into Main. */
 	sendToMainSession?: (summary: string) => void | Promise<void>;
 	approveSummary?: (summary: string, signal?: AbortSignal) => Promise<boolean>;
@@ -105,8 +108,7 @@ const CONTEXT_TYPE = "btw:context";
 interface BtwProjectionCache {
 	sessionId: string;
 	leafId: string | null;
-	checkpoint?: FrozenEphemeralConversationCheckpoint;
-	contextInitialized?: boolean;
+	checkpoint?: EphemeralConversationCheckpoint;
 	messages?: AgentMessage[];
 	messageSession?: AgentSession;
 	messageStreaming?: boolean;
@@ -124,6 +126,8 @@ interface BtwContextOrigin {
 	sessionId: string;
 	sideSessionId: string;
 	markerId: string;
+	timestamp: string;
+	anchorLeafId: string | null | undefined;
 	inheritedIds: ReadonlySet<string>;
 	baseMessages: readonly AgentMessage[];
 }
@@ -136,16 +140,17 @@ function contextOrigin(manager: SessionManager): BtwContextOrigin | undefined {
 	if (existing?.sessionId === sessionId) return existing;
 	const marker = manager.getEntries().find(entry => entry.type === "custom" && entry.customType === CONTEXT_TYPE);
 	if (marker?.type !== "custom") return undefined;
-	const inherited = manager.getBranch(marker.id).filter(entry => entry.id !== marker.id);
-	const lineage = marker.data;
-	const sideSessionId =
-		lineage && typeof lineage === "object" && "sideSessionId" in lineage && typeof lineage.sideSessionId === "string"
-			? lineage.sideSessionId
-			: sessionId;
+	const lineage = isRecord(marker.data) ? marker.data : undefined;
+	const branch = manager.getBranch(marker.id);
+	const inherited = branch.slice(branch.findIndex(entry => entry.id === lineage?.afterEntryId) + 1, -1);
+	const sideSessionId = typeof lineage?.sideSessionId === "string" ? lineage.sideSessionId : sessionId;
 	const origin = {
 		sessionId,
 		sideSessionId,
 		markerId: marker.id,
+		timestamp: marker.timestamp,
+		anchorLeafId:
+			lineage?.anchorLeafId === null || typeof lineage?.anchorLeafId === "string" ? lineage.anchorLeafId : undefined,
 		inheritedIds: new Set(inherited.map(entry => entry.id)),
 		baseMessages: structuredClone(buildSessionContext(inherited, inherited.at(-1)?.id ?? null).messages),
 	};
@@ -177,18 +182,19 @@ export function replayInterruptedBtwText(messages: AgentMessage[]): AgentMessage
 	);
 }
 
-/** Seed a frozen context into a new child session. Subsequent writes belong to AgentSession. */
-export function seedBtwConversation(manager: SessionManager, checkpoint: FrozenEphemeralConversationCheckpoint): void {
-	if (manager.getEntries().some(entry => entry.type === "custom" && entry.customType === CONTEXT_TYPE)) return;
-	if (manager.getEntries().some(entry => entry.type === "message" || entry.type === "custom_message")) {
-		throw new Error("Cannot seed BTW context into a nonempty session");
-	}
+/** Journal the frozen Main prefix separately from any messages the child already received. */
+function seedBtwConversation(
+	manager: SessionManager,
+	checkpoint: FrozenEphemeralConversationCheckpoint,
+	anchorLeafId?: string | null,
+): void {
+	const afterEntryId = manager.getLeafId();
 	const append = (message: AgentMessage): void => {
 		// Frozen summaries are materialized messages, not child compaction operations.
 		manager.appendMaterializedContextMessage(structuredClone(message));
 	};
 	for (const message of checkpoint.baseMessages) append(message);
-	manager.appendCustomEntry(CONTEXT_TYPE, { sideSessionId: checkpoint.sideSessionId });
+	manager.appendCustomEntry(CONTEXT_TYPE, { sideSessionId: checkpoint.sideSessionId, afterEntryId, anchorLeafId });
 	for (const turn of checkpoint.turns) {
 		for (const message of turn.prefixMessages ?? []) append(message);
 		append({
@@ -238,12 +244,11 @@ export function projectBtwMessages(manager: SessionManager, session?: AgentSessi
 }
 
 /** Compatibility projection of the selected standard session branch, never a second journal. */
-export function projectBtwConversation(manager: SessionManager): FrozenEphemeralConversationCheckpoint {
+export function projectBtwConversation(manager: SessionManager): EphemeralConversationCheckpoint {
 	const cache = projectionCache(manager);
 	if (cache.checkpoint) return cache.checkpoint;
 	const origin = contextOrigin(manager);
-	cache.contextInitialized = origin !== undefined;
-	const baseMessages = origin?.baseMessages ?? [];
+	const baseMessages = origin?.baseMessages;
 	const childEntries = origin
 		? manager.getBranch().filter(entry => entry.id !== origin.markerId && !origin.inheritedIds.has(entry.id))
 		: [];
@@ -354,33 +359,40 @@ export class EphemeralConversation {
 		return this.#runtime?.statuses;
 	}
 
-	freeze(): FrozenEphemeralConversationCheckpoint {
-		if (
-			this.sessionManager.getEntries().some(entry => entry.type === "custom" && entry.customType === CONTEXT_TYPE)
-		) {
+	get frozenContext(): Pick<BtwContextOrigin, "timestamp" | "anchorLeafId"> | undefined {
+		return contextOrigin(this.sessionManager);
+	}
+
+	freeze(anchorLeafId?: string | null): FrozenEphemeralConversationCheckpoint {
+		if (this.frozenContext) {
 			return this.checkpoint();
 		}
-		seedBtwConversation(this.sessionManager, {
-			baseMessages: this.#options.checkpoint?.baseMessages ?? this.#options.snapshotBaseMessages(),
-			turns: this.#options.checkpoint?.turns ?? [],
-			trailingMessages: this.#options.checkpoint?.trailingMessages,
-			sideSessionId: this.#options.sideSessionId,
-		});
+		seedBtwConversation(
+			this.sessionManager,
+			{
+				baseMessages: this.#options.checkpoint?.baseMessages ?? this.#options.snapshotBaseMessages(),
+				turns: this.#options.checkpoint?.turns ?? [],
+				trailingMessages: this.#options.checkpoint?.trailingMessages,
+				sideSessionId: this.#options.sideSessionId,
+			},
+			anchorLeafId,
+		);
+		if (this.#session) this.#restoreFrozenMessages(this.#session);
 		return this.checkpoint();
 	}
 
 	checkpoint(): FrozenEphemeralConversationCheckpoint {
 		const checkpoint = projectBtwConversation(this.sessionManager);
-		if (!projectionCache(this.sessionManager).contextInitialized) {
+		if (checkpoint.baseMessages === undefined) {
 			throw new Error("Cannot checkpoint an ephemeral conversation before freezing its context");
 		}
-		return checkpoint;
+		return { ...checkpoint, baseMessages: checkpoint.baseMessages };
 	}
 
 	async initializeExtensionRuntime(): Promise<void> {
 		if (this.#disposed) throw new Error("BTW extension runtime was disposed");
 		if (this.session) return;
-		this.freeze();
+		const wasFrozen = this.frozenContext !== undefined;
 		this.#initializing ??= this.#options.createSession(this.sessionManager).then(async ({ session, runtime }) => {
 			if (this.#disposed) {
 				await session.dispose({
@@ -389,10 +401,16 @@ export class EphemeralConversation {
 				});
 				return;
 			}
+			if (!wasFrozen && this.frozenContext) this.#restoreFrozenMessages(session);
 			this.#session = session;
 			this.#runtime = runtime;
 		});
 		await this.#initializing;
+	}
+
+	#restoreFrozenMessages(session: AgentSession): void {
+		const { messages } = this.sessionManager.buildSessionContext({ preserveInterruptedMessages: true });
+		session.agent.replaceMessages(messages.map(message => structuredClone(message)));
 	}
 
 	async disposeExtensionRuntime(): Promise<void> {
@@ -470,7 +488,7 @@ export class EphemeralConversation {
 		const contextTokens = context ? calculateContextTokens(context.usage) : undefined;
 		const contextWindow = model.contextWindow ?? 0;
 		return {
-			sessionId: this.checkpoint().sideSessionId,
+			sessionId: contextOrigin(this.sessionManager)?.sideSessionId ?? this.#options.sideSessionId,
 			model,
 			thinkingLevel: session.agent.state.thinkingLevel,
 			isStreaming: session.isStreaming,
@@ -495,6 +513,7 @@ export class EphemeralConversation {
 		if (this.isRunning) throw new Error("Ephemeral conversation already has a turn in progress");
 		this.#running = true;
 		try {
+			if (!this.frozenContext) this.freeze();
 			await this.initializeExtensionRuntime();
 			const session = this.session;
 			if (!session) throw new Error("BTW extension runtime was disposed");
@@ -543,7 +562,7 @@ export class EphemeralConversation {
 			try {
 				await session.prompt(input, {
 					images: prepared.images,
-					attribution: "agent",
+					attribution: options.attribution ?? "agent",
 					expandPromptTemplates: options.expandPromptTemplates ?? false,
 					runCommands: false,
 					onPromptAdmitted: options.onPromptAdmitted,
