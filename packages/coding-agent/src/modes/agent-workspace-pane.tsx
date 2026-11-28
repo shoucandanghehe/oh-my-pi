@@ -1,6 +1,15 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import { type AnsiWorkspace, createSurface, effect, onCleanup, Show, untrack, type KeyEvent } from "@oh-my-pi/pi-tui";
+import {
+	type AnsiWorkspace,
+	createSurface,
+	effect,
+	type JSXNode,
+	type KeyEvent,
+	onCleanup,
+	signal,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { CombinedAutocompleteProvider } from "../autocomplete/autocomplete";
 import { getKeybindings } from "../config/keybindings/keybindings";
@@ -32,13 +41,12 @@ import { PaneExtensionWidgets, useExtensionPresentation } from "../ui/dock/widge
 import { handleTranscriptKey } from "../ui/keys/transcript";
 import { AgentTranscriptViewerModel } from "../ui/overlays/panels/agent-transcript-viewer-model";
 import {
-	AgentWorkspaceStatus,
+	AgentWorkspaceNotice,
 	AgentWorkspaceTranscript,
 	STATUS_TONE,
 } from "../ui/overlays/panels/agent-transcript-viewer";
 import { TreeSelector } from "../ui/overlays/pickers/tree-selector";
 import { Overlays } from "../ui/shell/overlays";
-import { StatusLine } from "../ui/status/status-line";
 import { isUserPrompt, syntheticReplayId } from "../ui/transcript/messages/user-message";
 import {
 	copyToClipboard,
@@ -53,8 +61,16 @@ import { ensureSupportedImageInput } from "../utils/image-input";
 import { tagImageAttachmentSource } from "../utils/image-source";
 import { agentTranscriptSource } from "./agent-hub-runtime";
 import { firstOfKind } from "./controllers/selector-views";
+import { bindComposerStatus } from "./interactive/frame";
 import { SessionStatusLine } from "./interactive/status-line";
-import { cfgAutocompleteMaxVisible, cfgTuiVimMode, cfgTuiVimStartMode, cfgTuiVimYankToClipboard } from "./settings";
+import {
+	cfgAutocompleteMaxVisible,
+	cfgComposerShape,
+	cfgComposerTokenRate,
+	cfgTuiVimMode,
+	cfgTuiVimStartMode,
+	cfgTuiVimYankToClipboard,
+} from "./settings";
 import { statusLineSettings } from "./status-line-host";
 import type { NativeWorkspaceSurface } from "./native-workspace/workspace";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
@@ -71,6 +87,8 @@ import { NativePaneScroll } from "./view-model/prompt/native-pane-scroll";
 import { materializeImageChipLinks } from "./utils/ui-helpers";
 import { conversationPosition } from "./utils/conversation-position";
 
+const MISSING_SESSION_STATUS = "Status unavailable · no live session";
+
 const COMMANDS = [
 	{ name: "stop", description: "Interrupt this agent" },
 	{ name: "retry", description: "Retry this agent’s last failed turn" },
@@ -78,7 +96,6 @@ const COMMANDS = [
 	...BUILTIN_SLASH_COMMANDS.filter(command => command.name === "queue" || command.name === "compact"),
 	{ name: "tree", description: "Navigate this agent’s history" },
 ];
-const MISSING_SESSION_STATUS = "Status unavailable · no live session";
 
 interface Draft {
 	text: string;
@@ -784,13 +801,6 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			deferSubmit: replay => pasteOrder.hold(replay),
 		});
 		composer.setNativePlaceholder(`Message ${agentId}`);
-		if (!options.nativeSupports && !remote) {
-			composer.setStatus(({ theme }) =>
-				model.live()
-					? undefined
-					: { content: theme.fg("muted", MISSING_SESSION_STATUS), width: visibleWidth(MISSING_SESSION_STATUS) },
-			);
-		}
 		composer.onSubmit = text => submit(text, submitMode);
 		composer.addKeyHandler(onKey);
 		composer.addPasteHandler(({ text }) => {
@@ -798,6 +808,17 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			if (remote || !current()) return false;
 			const paths = extractImagePastePathsFromText(text, { allowRelativeFile: true });
 			return !!paths && startPaste(target => pastePaneImagePaths(paths, target.cwd, target));
+		});
+		// Stop replaces Send while the agent runs, as on Main's composer; it interrupts as Esc does.
+		composer.addActionHandler(act => {
+			if (act !== "interrupt") return false;
+			void stop(local ? current() : undefined).catch(error => notice(String(error)));
+			return true;
+		});
+		effect(() => {
+			model.rev();
+			const running = local && model.ref()?.status === "running";
+			untrack(() => composer.setState(running ? { running } : {}));
 		});
 		if (sendable) draft.attach(composer);
 		composer.addEditListener(() => {
@@ -824,6 +845,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		effect(() => {
 			const settings = model.settings() ?? options.settings;
 			untrack(() => {
+				composer.setShape(cfgComposerShape.get(settings));
 				composer.setVimStartMode(cfgTuiVimStartMode.get(settings));
 				composer.setVim(cfgTuiVimMode.get(settings));
 				composer.setAutocompleteMaxVisible(cfgAutocompleteMaxVisible.get(settings));
@@ -854,6 +876,47 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		});
 		const presentationSource = () => model.live()?.presentation;
 		const presentation = useExtensionPresentation(presentationSource);
+		// The agent's status line, drawn in its composer by the code that draws Main's.
+		const statusPanel = signal<JSXNode>(undefined);
+		effect(() => {
+			const session = model.live();
+			untrack(() => {
+				if (!session) {
+					if (!options.nativeSupports && !remote)
+						composer.setStatus(({ theme }) => ({
+							content: theme.fg("muted", MISSING_SESSION_STATUS),
+							width: visibleWidth(MISSING_SESSION_STATUS),
+						}));
+					return;
+				}
+				const status = new SessionStatusLine(session, { workspacePane: true });
+				onCleanup(statusLineSettings.listen(session.settings, () => status.reloadSettings()));
+				status.setSession(session, agentId);
+				const line = bindComposerStatus(
+					composer,
+					{
+						settings: status.settings,
+						facts: () => ({
+							...status.facts(),
+							hooks: [...presentation().statuses].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
+						}),
+					},
+					{
+						shape: () => cfgComposerShape.get(model.settings() ?? options.settings),
+						clickable: false,
+						rate: () =>
+							cfgComposerTokenRate.get(model.settings() ?? options.settings) ? status.composerRate() : undefined,
+					},
+				);
+				statusPanel.set(line.panel);
+				onCleanup(() => {
+					statusPanel.set(undefined);
+					composer.setStatus(undefined);
+					composer.setSlots({});
+					status.dispose();
+				});
+			});
+		});
 		const size = () => ({ rows: rows(), columns: options.columns() });
 		return {
 			main: (
@@ -864,7 +927,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			),
 			dock: (
 				<>
-					<AgentWorkspaceStatus model={model} />
+					<AgentWorkspaceNotice model={model} />
 					<PaneExtensionWidgets runner={presentationSource} placement="aboveEditor" size={size} />
 					<QueuedMessages model={queueModel} />
 					{() =>
@@ -873,27 +936,9 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 						!remote && <text key="missing-session" text={MISSING_SESSION_STATUS} tone="muted" />
 					}
 					{sendable && composer.node}
+					{/* As under Main's composer: Tern draws the status in its composer, a plain terminal adds the bar. */}
+					{() => (options.nativeSupports && sendable ? undefined : statusPanel())}
 					<PaneExtensionWidgets runner={presentationSource} placement="belowEditor" size={size} />
-					<Show when={model.live}>
-						{session => {
-							const status = new SessionStatusLine(session, { workspacePane: true });
-							status.setSession(session, agentId);
-							onCleanup(() => status.dispose());
-							onCleanup(statusLineSettings.listen(session.settings, () => status.reloadSettings()));
-							return (
-								<StatusLine
-									settings={status.settings}
-									facts={() => ({
-										...status.facts(),
-										hooks: [...presentation().statuses]
-											.sort(([a], [b]) => a.localeCompare(b))
-											.map(([, text]) => text),
-									})}
-									placement={() => ({ bar: "full", gap: false, autocomplete: composer.completing() })}
-								/>
-							);
-						}}
-					</Show>
 				</>
 			),
 			layer: () => overlays.nodes(),
