@@ -7,6 +7,9 @@
 - Added the TSP `meter` style `wave`: bars that swing with the value, animated by the host, for a live voice or audio level.
 - Added the TSP picker `search` mode `bar`: the search is a pill beside the list with the `scopes` as round buttons after it, and a click on one sends `action {act:"scope", value}`.
 - Added `query` to the TSP picker's caret `anchor`: the `[from, to]` range of the anchor editor's text the picker's `query` is typed as, which a `bar` search shows instead of the editor.
+- Collab session streams carry context revisions and reset boundaries so guests can replay the selected context.
+- Added branch-scoped `context_revision` entries so clients can replay reduced context while preserving original history.
+- Added typed audio and video attachment blocks to session and RPC payloads.
 
 ## [19.2.1] - 2026-11-25
 

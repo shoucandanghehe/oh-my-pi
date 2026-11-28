@@ -11,6 +11,8 @@
 
 - Added `getBunStubDir()` to expose the cache directory used for the `bun` executable stub in compiled applications.
 
+- Removed the unused `getToolsDir()` export. Custom tool discovery is unchanged.
+- Pass the owning operation's cwd to `getWorktreesDir(cwd)` or `getWorktreeDir(cwd, segment)` to resolve relative storage.
 ### Fixed
 
 - Startup timings now show elapsed wall time from Bun’s process clock, distinguish overlapping and unfinished spans, and report optional module reads and evaluations separately instead of attributing loader gaps to modules.

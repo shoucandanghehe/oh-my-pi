@@ -34,6 +34,11 @@
 - Added Factory Droid's Gemini 4 Neon (`gemini-4-neon`), listed once the account's `gemini_4_neon` feature flag enables it, with low, medium, high and xhigh thinking levels (default high), a 1,048,576-token context, Google's list price and Factory's 1.2× input credit rate ([#19841](https://github.com/can1357/oh-my-pi/issues/19841))
 - Added Factory Droid's Gemini 4 Hydrogen (`gemini-4-hydrogen`), listed once the account's `gemini_4_hydrogen` feature flag enables it, with low, medium, high and xhigh thinking levels (default high), a 1,000,000-token context, Google's list price and Factory's 0.6× input credit rate ([#19173](https://github.com/can1357/oh-my-pi/issues/19173))
 
+- Enabled mid-conversation tool updates for GPT-6 Responses and Codex by default. Set `compat.supportsMidConversationToolChanges: false` for incompatible endpoints (based on [#18520](https://github.com/can1357/oh-my-pi/pull/18520) by [@Delije4](https://github.com/Delije4)).
+- Added vendor and route-specific audio/video capabilities for prompts and tool results ([#12443](https://github.com/can1357/oh-my-pi/pull/12443) by [@LaelLuo](https://github.com/LaelLuo)).
+- Added Codex GPT Image 2.5 and 2.6 generation and editing models.
+- Enabled mid-conversation tool changes for supported GPT-6 Responses and Codex models, with an opt-out for custom endpoints (based on [#18520](https://github.com/can1357/oh-my-pi/pull/18520) by [@Delije4](https://github.com/Delije4)).
+
 ### Changed
 
 - Large provider catalogs use less disk space and load faster after their next refresh; existing offline snapshots remain usable.
@@ -50,6 +55,8 @@
 - Fixed `google-vertex` Claude Fable 5.1+ requests failing their first attempt with 400 `thinking.adaptive.block_binding: Extra inputs are not permitted` ([#20765](https://github.com/can1357/oh-my-pi/issues/20765))
 - Fixed ClinePass subscription `deepseek-v4.1-flash-1017` offering no thinking levels; it now exposes `low`/`high`/`max` and sends the selected `reasoning_effort` ([#16414](https://github.com/can1357/oh-my-pi/issues/16414), [#16417](https://github.com/can1357/oh-my-pi/pull/16417) by [@jhste102lab](https://github.com/jhste102lab))
 - Fixed OpenRouter `typesafe/jev-router` being classified as a judge model, which aborted startup for custom providers registering the OpenRouter roster on the `openrouter` chat API ([#15244](https://github.com/can1357/oh-my-pi/issues/15244))
+- Seeded models now survive their provider's model exclusions ([#19184](https://github.com/can1357/oh-my-pi/pull/19184) by [@Xytronix](https://github.com/Xytronix))
+- Devin's Fast models (`-fast`) are no longer listed separately: each model carries its fast lane, which `/fast` switches on
 
 ### Added
 
@@ -58,6 +65,11 @@
 
 - Removed unused public compatibility, model-ID, host, and utility exports.
 - Removed Devin Fusion lead/sidekick model pairings from the model list; omp now lists the lead models directly without redundant entries.
+
+### Fixed
+
+- Preserved GPT-6.2 reasoning across routine tool-result pruning ([#19721](https://github.com/can1357/oh-my-pi/issues/19721)).
+- Chutes, Inception, CoralBricks and Cursor now pick up changes to image support from live model discovery, including when a bundled model already has an older capability list.
 
 ## [19.2.1] - 2026-11-25
 
