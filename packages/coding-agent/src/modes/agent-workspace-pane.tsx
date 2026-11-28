@@ -1,6 +1,15 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import { type AnsiWorkspace, createSurface, effect, onCleanup, Show, untrack, type KeyEvent } from "@oh-my-pi/pi-tui";
+import {
+	type AnsiWorkspace,
+	createSurface,
+	effect,
+	type JSXNode,
+	type KeyEvent,
+	onCleanup,
+	signal,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { CombinedAutocompleteProvider } from "../autocomplete/autocomplete";
 import { getKeybindings } from "../config/keybindings/keybindings";
@@ -23,7 +32,6 @@ import {
 	sessionCommandQueue,
 } from "../session/session-command-queue";
 import { BUILTIN_SLASH_COMMANDS, lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
-import { restoreDetachedDraft } from "../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import { Composer } from "../ui/composer/composer";
 import { QueueModel, QueuedMessages } from "../ui/dock/queue";
@@ -32,13 +40,12 @@ import { PaneExtensionWidgets, useExtensionPresentation } from "../ui/dock/widge
 import { handleTranscriptKey } from "../ui/keys/transcript";
 import { AgentTranscriptViewerModel } from "../ui/overlays/panels/agent-transcript-viewer-model";
 import {
-	AgentWorkspaceStatus,
+	AgentWorkspaceNotice,
 	AgentWorkspaceTranscript,
 	STATUS_TONE,
 } from "../ui/overlays/panels/agent-transcript-viewer";
 import { TreeSelector } from "../ui/overlays/pickers/tree-selector";
 import { Overlays } from "../ui/shell/overlays";
-import { StatusLine } from "../ui/status/status-line";
 import { isUserPrompt, syntheticReplayId } from "../ui/transcript/messages/user-message";
 import {
 	copyToClipboard,
@@ -53,12 +60,21 @@ import { ensureSupportedImageInput } from "../utils/image-input";
 import { tagImageAttachmentSource } from "../utils/image-source";
 import { agentTranscriptSource } from "./agent-hub-runtime";
 import { firstOfKind } from "./controllers/selector-views";
+import { bindComposerStatus } from "./interactive/frame";
 import { SessionStatusLine } from "./interactive/status-line";
-import { cfgAutocompleteMaxVisible, cfgTuiVimMode, cfgTuiVimStartMode, cfgTuiVimYankToClipboard } from "./settings";
+import {
+	cfgAutocompleteMaxVisible,
+	cfgComposerShape,
+	cfgComposerTokenRate,
+	cfgTuiVimMode,
+	cfgTuiVimStartMode,
+	cfgTuiVimYankToClipboard,
+} from "./settings";
 import { statusLineSettings } from "./status-line-host";
 import type { NativeWorkspaceSurface } from "./native-workspace/workspace";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
-import { compactImageMarkers, shiftImageMarkers } from "./view-model/prompt/composer-attachments";
+import type { AgentPaneDraft, AgentWorkspaceDraft } from "./view-model/prompt/agent-pane-draft";
+import { compactImageMarkers } from "./view-model/prompt/composer-attachments";
 import { extractImagePastePathsFromText } from "./view-model/prompt/custom-editor";
 import { PanePaste, pastePaneImagePaths } from "./view-model/prompt/pane-paste";
 import {
@@ -71,6 +87,8 @@ import { NativePaneScroll } from "./view-model/prompt/native-pane-scroll";
 import { materializeImageChipLinks } from "./utils/ui-helpers";
 import { conversationPosition } from "./utils/conversation-position";
 
+const MISSING_SESSION_STATUS = "Status unavailable · no live session";
+
 const COMMANDS = [
 	{ name: "stop", description: "Interrupt this agent" },
 	{ name: "retry", description: "Retry this agent’s last failed turn" },
@@ -78,14 +96,6 @@ const COMMANDS = [
 	...BUILTIN_SLASH_COMMANDS.filter(command => command.name === "queue" || command.name === "compact"),
 	{ name: "tree", description: "Navigate this agent’s history" },
 ];
-const MISSING_SESSION_STATUS = "Status unavailable · no live session";
-
-interface Draft {
-	text: string;
-	images?: ImageContent[];
-	links?: (string | undefined)[];
-	cursor?: number;
-}
 
 interface AgentPanePasteTarget {
 	readonly cwd: string;
@@ -93,46 +103,6 @@ interface AgentPanePasteTarget {
 	pasteText(text: string): void;
 	attach(image: ImageContent, sourcePath?: string): Promise<void>;
 	showError(error: unknown): void;
-}
-
-/** A draft outlives its renderer; asynchronous failures still go back to this agent's draft. */
-export class AgentPaneDraft {
-	#saved: Draft = { text: "" };
-	#composer: Composer | undefined;
-
-	attach(composer: Composer): void {
-		this.#composer = composer;
-		const { text, images, links, cursor } = this.#saved;
-		composer.setDraft(text, images);
-		if (links) composer.pendingImageLinks.splice(0, links.length, ...links);
-		composer.relinkImages();
-		if (cursor !== undefined) composer.setCursor(cursor);
-	}
-
-	detach(composer: Composer): void {
-		if (this.#composer !== composer) return;
-		this.#saved = {
-			text: composer.expandedText(),
-			images: [...composer.pendingImages],
-			links: [...composer.pendingImageLinks],
-			cursor: composer.cursor(),
-		};
-		this.#composer = undefined;
-	}
-
-	restore(draft: Draft): void {
-		if (this.#composer) {
-			restoreDetachedDraft(this.#composer, draft.text, draft.images, draft.links);
-			return;
-		}
-		const old = this.#saved;
-		const prefix = shiftImageMarkers(draft.text, old.images?.length ?? 0);
-		this.#saved = {
-			text: [prefix, old.text].filter(text => text.trim()).join("\n\n"),
-			images: [...(old.images ?? []), ...(draft.images ?? [])],
-			links: [...(old.links ?? []), ...(draft.links ?? draft.images?.map(() => undefined) ?? [])],
-		};
-	}
 }
 
 interface AgentPaneOptions {
@@ -262,7 +232,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		const held = sessionCommandQueue(session);
 		const request = held.request;
 		const pending = held.messages.filter(message => message !== held.drainingMessage);
-		const edit = (id: string, take: () => Draft | undefined): QueuedMessageEdit => ({
+		const edit = (id: string, take: () => AgentWorkspaceDraft | undefined): QueuedMessageEdit => ({
 			id: `${session.instanceKey}/${id}`,
 			restore() {
 				if (disposed || current() !== session || overlays.open()) return;
@@ -287,7 +257,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 					};
 				});
 			});
-		const heldEdit = (entry: object, take: () => Draft | undefined) => {
+		const heldEdit = (entry: object, take: () => AgentWorkspaceDraft | undefined) => {
 			if (!local) return undefined;
 			let id = heldEditIds.get(entry);
 			if (id === undefined) {
@@ -298,7 +268,11 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		};
 		queueModel.groups.set([
 			{ kind: "steering", messages: queued.richText?.steering ?? queued.steering, edits: ordinaryEdits("steering") },
-			{ kind: "follow-up", messages: queued.richText?.followUp ?? queued.followUp, edits: ordinaryEdits("followUp") },
+			{
+				kind: "follow-up",
+				messages: queued.richText?.followUp ?? queued.followUp,
+				edits: ordinaryEdits("followUp"),
+			},
 			{
 				kind: "follow-up",
 				label: "Compaction queued",
@@ -341,7 +315,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		const hasSteering = session.getQueuedMessageEditIds().steering.some(id => id !== undefined);
 		let message = hasSteering ? session.popLastQueuedMessage() : undefined;
 		const last = held.messages.at(-1);
-		let restored: Draft | undefined;
+		let restored: AgentWorkspaceDraft | undefined;
 		if (!message && last && last !== held.drainingMessage) {
 			held.messages.pop();
 			restored = {
@@ -453,7 +427,11 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		});
 	}
 
-	async function send(input: Draft, mode: "steer" | "followUp", submittedGeneration: number): Promise<void> {
+	async function send(
+		input: AgentWorkspaceDraft,
+		mode: "steer" | "followUp",
+		submittedGeneration: number,
+	): Promise<void> {
 		let { text } = input;
 		const { images } = input;
 		let command = parseSlashCommand(text);
@@ -624,7 +602,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		const capturedLinks = composer.pendingImageLinks.splice(0);
 		const compact = compactImageMarkers(text.trim(), capturedImages.length);
 		const keep = compact?.keep ?? capturedImages.map((_, index) => index);
-		const input: Draft = {
+		const input: AgentWorkspaceDraft = {
 			text: compact?.text.trim() ?? text.trim(),
 			images: keep.length ? keep.map(index => capturedImages[index]!) : undefined,
 			links: keep.length ? keep.map(index => capturedLinks[index]) : undefined,
@@ -723,8 +701,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 				const original = composer.expandedText();
 				void editInTerminal(() => openInEditor(command, original, { extension: ".omp.md" })).then(
 					text => {
-						if (!disposed && text !== null && composer.expandedText() === original)
-							composer.setText(text);
+						if (!disposed && text !== null && composer.expandedText() === original) composer.setText(text);
 					},
 					error => notice(`Failed to open external editor: ${String(error)}`),
 				);
@@ -784,13 +761,6 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			deferSubmit: replay => pasteOrder.hold(replay),
 		});
 		composer.setNativePlaceholder(`Message ${agentId}`);
-		if (!options.nativeSupports && !remote) {
-			composer.setStatus(({ theme }) =>
-				model.live()
-					? undefined
-					: { content: theme.fg("muted", MISSING_SESSION_STATUS), width: visibleWidth(MISSING_SESSION_STATUS) },
-			);
-		}
 		composer.onSubmit = text => submit(text, submitMode);
 		composer.addKeyHandler(onKey);
 		composer.addPasteHandler(({ text }) => {
@@ -798,6 +768,17 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			if (remote || !current()) return false;
 			const paths = extractImagePastePathsFromText(text, { allowRelativeFile: true });
 			return !!paths && startPaste(target => pastePaneImagePaths(paths, target.cwd, target));
+		});
+		// Stop replaces Send while the agent runs, as on Main's composer; it interrupts as Esc does.
+		composer.addActionHandler(act => {
+			if (act !== "interrupt") return false;
+			void stop(local ? current() : undefined).catch(error => notice(String(error)));
+			return true;
+		});
+		effect(() => {
+			model.rev();
+			const running = local && model.ref()?.status === "running";
+			untrack(() => composer.setState(running ? { running } : {}));
 		});
 		if (sendable) draft.attach(composer);
 		composer.addEditListener(() => {
@@ -824,6 +805,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		effect(() => {
 			const settings = model.settings() ?? options.settings;
 			untrack(() => {
+				composer.setShape(cfgComposerShape.get(settings));
 				composer.setVimStartMode(cfgTuiVimStartMode.get(settings));
 				composer.setVim(cfgTuiVimMode.get(settings));
 				composer.setAutocompleteMaxVisible(cfgAutocompleteMaxVisible.get(settings));
@@ -854,6 +836,47 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		});
 		const presentationSource = () => model.live()?.presentation;
 		const presentation = useExtensionPresentation(presentationSource);
+		// The agent's status line, drawn in its composer by the code that draws Main's.
+		const statusPanel = signal<JSXNode>(undefined);
+		effect(() => {
+			const session = model.live();
+			untrack(() => {
+				if (!session) {
+					if (!options.nativeSupports && !remote)
+						composer.setStatus(({ theme }) => ({
+							content: theme.fg("muted", MISSING_SESSION_STATUS),
+							width: visibleWidth(MISSING_SESSION_STATUS),
+						}));
+					return;
+				}
+				const status = new SessionStatusLine(session, { workspacePane: true });
+				onCleanup(statusLineSettings.listen(session.settings, () => status.reloadSettings()));
+				status.setSession(session, agentId);
+				const line = bindComposerStatus(
+					composer,
+					{
+						settings: status.settings,
+						facts: () => ({
+							...status.facts(),
+							hooks: [...presentation().statuses].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
+						}),
+					},
+					{
+						shape: () => cfgComposerShape.get(model.settings() ?? options.settings),
+						clickable: false,
+						rate: () =>
+							cfgComposerTokenRate.get(model.settings() ?? options.settings) ? status.composerRate() : undefined,
+					},
+				);
+				statusPanel.set(line.panel);
+				onCleanup(() => {
+					statusPanel.set(undefined);
+					composer.setStatus(undefined);
+					composer.setSlots({});
+					status.dispose();
+				});
+			});
+		});
 		const size = () => ({ rows: rows(), columns: options.columns() });
 		return {
 			main: (
@@ -864,7 +887,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			),
 			dock: (
 				<>
-					<AgentWorkspaceStatus model={model} />
+					<AgentWorkspaceNotice model={model} />
 					<PaneExtensionWidgets runner={presentationSource} placement="aboveEditor" size={size} />
 					<QueuedMessages model={queueModel} />
 					{() =>
@@ -873,27 +896,9 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 						!remote && <text key="missing-session" text={MISSING_SESSION_STATUS} tone="muted" />
 					}
 					{sendable && composer.node}
+					{/* As under Main's composer: Tern draws the status in its composer, a plain terminal adds the bar. */}
+					{() => (options.nativeSupports && sendable ? undefined : statusPanel())}
 					<PaneExtensionWidgets runner={presentationSource} placement="belowEditor" size={size} />
-					<Show when={model.live}>
-						{session => {
-							const status = new SessionStatusLine(session, { workspacePane: true });
-							status.setSession(session, agentId);
-							onCleanup(() => status.dispose());
-							onCleanup(statusLineSettings.listen(session.settings, () => status.reloadSettings()));
-							return (
-								<StatusLine
-									settings={status.settings}
-									facts={() => ({
-										...status.facts(),
-										hooks: [...presentation().statuses]
-											.sort(([a], [b]) => a.localeCompare(b))
-											.map(([, text]) => text),
-									})}
-									placement={() => ({ bar: "full", gap: false, autocomplete: composer.completing() })}
-								/>
-							);
-						}}
-					</Show>
 				</>
 			),
 			layer: () => overlays.nodes(),
@@ -927,12 +932,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 					? (await materializeImageChipLinks([attachment], session.sessionManager))[0]
 					: undefined;
 				if (!isCurrent()) return;
-				const n = composer.pendingImages.length + 1;
-				composer.insertAtom(composer.chipLabel("image", n), `[Image #${n}]`, {
-					kind: "image",
-					image: attachment,
-					link,
-				});
+				composer.attachImage(attachment, { link });
 			},
 			showError(error: unknown) {
 				if (isCurrent()) notice(`Paste failed: ${String(error)}`);

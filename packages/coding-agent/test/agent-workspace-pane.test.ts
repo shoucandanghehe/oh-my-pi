@@ -17,7 +17,7 @@ import { FakeTern, ManualClock } from "../../tui/test/native/fake-tern";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { ExtensionPresentationSource } from "../src/extensibility/extensions/presentation";
-import { AgentPaneDraft, type AgentWorkspaceSurface, mountAgentWorkspacePane } from "../src/modes/agent-workspace-pane";
+import { type AgentWorkspaceSurface, mountAgentWorkspacePane } from "../src/modes/agent-workspace-pane";
 import { NativeAgentPanes } from "../src/modes/controllers/native-agent-panes";
 import type { NativeWorkspaceView } from "../src/modes/native-workspace/workspace";
 import {
@@ -27,6 +27,7 @@ import {
 	cfgStatusLineRightSegments,
 	cfgStatusLineSegmentOptions,
 } from "../src/modes/settings";
+import { AgentPaneDraft } from "../src/modes/view-model/prompt/agent-pane-draft";
 import { type AgentRef, AgentRegistry } from "../src/registry/agent-registry";
 import { AgentSession } from "../src/session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../src/session/agent-session-events";
@@ -37,6 +38,7 @@ import { SessionManager } from "../src/session/session-manager";
 import { waitFor } from "./collab/helpers/throttled-host";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { initTheme } from "../src/ui/theme/service";
+import { keyEvent } from "./helpers/input-harness";
 import { createModeTerminal } from "./helpers/mode-terminal";
 
 const PANE_PNG: ImageContent = {
@@ -71,7 +73,11 @@ async function display(create: (supports: (kind: string) => boolean) => AgentWor
 			refresh();
 		},
 		press(id: string) {
-			tern.input({ type: "key", key: { id, kind: "press", raw: id } });
+			tern.input({ type: "key", key: keyEvent(id) });
+			refresh();
+		},
+		paste(text: string) {
+			tern.input({ type: "paste", paste: { text } });
 			refresh();
 		},
 		act(act: string, index = 0) {
@@ -130,6 +136,7 @@ function workspaceAgent(
 	const followUp: string[] = [];
 	let idleGate: Promise<void> | undefined;
 	const state = { streamMessage: null as AssistantMessage | null, pendingToolCalls: new Set<string>() };
+	const manager = SessionManager.inMemory(options.cwd ?? process.cwd());
 	const listeners = new Set<AgentSessionEventListener>();
 	const publish = (event: AgentSessionEvent) => listeners.forEach(listener => listener(event));
 	let retryCount = 0;
@@ -166,7 +173,8 @@ function workspaceAgent(
 		messages,
 		agent: { state, getPendingToolResults: () => [] },
 		sessionManager: {
-			getCwd: () => options.cwd ?? process.cwd(),
+			getCwd: () => manager.getCwd(),
+			putBlob: manager.putBlob.bind(manager),
 			getUsageStatistics: () => ({ input: 1_234, output: 766, cacheRead: 0, cacheWrite: 0, cost: 2.5 }),
 			getForkBaseline: () => undefined,
 			getSessionName: () => undefined,
@@ -460,6 +468,29 @@ test("native agent panes target their own transcript, draft and slash actions af
 	}
 });
 
+test("native Agent pastes a relative image into its prompt before the next key and Enter", async () => {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-agent-pane-image-"));
+	const imagePath = path.join(cwd, "source.png");
+	await Bun.write(imagePath, Buffer.from(PANE_PNG.data, "base64"));
+	const agent = workspaceAgent("worker", { cwd });
+	const pane = await agent.mount();
+	try {
+		pane.paste("source.png");
+		pane.press("x");
+		pane.press("enter");
+		await agent.prompted;
+		expect(agent.prompts).toEqual([
+			{
+				text: `<IMG id="1" path="${imagePath}"/> x`,
+				options: expect.objectContaining({ images: [expect.objectContaining(PANE_PNG)] }),
+			},
+		]);
+	} finally {
+		pane.close();
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("the native agent pane keeps its displayed reply nodes when a streamed turn enters history", async () => {
 	const agent = workspaceAgent("mixed reply");
 	const pane = await agent.mount();
@@ -587,7 +618,7 @@ test("agent transcript controls copy and retry only that pane, beside its own mo
 		const status = JSON.stringify(left.doc.shape("dock"));
 		expect(status).toContain("model-CopyAgent");
 		expect(status).toContain("high");
-		expect(status).toContain("25.0%");
+		expect(status).toContain("25%");
 		expect(status).toContain("copy agent hook");
 		expect(status).not.toContain("other agent hook");
 

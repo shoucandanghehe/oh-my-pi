@@ -311,156 +311,17 @@ export class AppFrame {
 		}
 		const shown = (this.#barLine = signal(statusLine));
 		const view: StatusLineView = { settings: () => shown().settings(), facts: () => shown().facts() };
-		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
-		const line = createStatusLine({ settings: view.settings, facts: view.facts, placement });
-		this.composer.setStatus(line.chrome.composerStatus);
+		const line = bindComposerStatus(this.composer, view, {
+			shape: this.#shape,
+			clickable: true,
+			rate: () => this.#barLive()?.rate?.(),
+			effortLevels: computed(() => this.#barLive()?.effortLevels?.()),
+			providerIcon: () => this.#barLive()?.providerIcon?.() ?? false,
+			annotate: () => this.shell.native() && this.shell.host?.feature("annotate") === true,
+			dictation: { state: this.dictation, level: this.dictationLevel },
+		});
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
-		const facts = composerFacts({ settings: view.settings, facts: view.facts });
-		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
-		// Facts change every token; the chip rebuilds only when the mark itself does.
-		const providerIcon = computed(
-			(): { provider: string; icon?: string; blob?: string } | undefined => {
-				const provider = view.facts().model?.provider;
-				if (!this.#barLive()?.providerIcon?.() || !provider) return undefined;
-				const logo = ternLogo(provider);
-				const mark = configuredProviderIcon(provider) ?? (logo ? { icon: logo } : undefined);
-				return mark && { provider, ...mark };
-			},
-			{
-				equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon,
-			},
-		);
-		this.composer.setSlots({
-			context: facts.context,
-			chips: (
-				<ComposerChips
-					composer={this.composer}
-					annotate={() => this.shell.native() && this.shell.host?.feature("annotate") === true}
-				/>
-			),
-			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
-			// (it keeps its own tooltip and click); otherwise the level gets a chip of its own. With
-			// `composer.providerIcon`, the provider's icon (its configured one, else Tern's logo, else none) takes
-			// the model glyph's place.
-			model: (
-				<row
-					key="model"
-					role="omp.composer.model"
-					align="center"
-					gap="xs"
-					tone={facts.modelTone}
-					title={() => keyedTitle("Switch model", "app.model.selectTemporary")}
-					actions={{ click: "status.model" }}
-				>
-					{() => {
-						const level = facts.effort();
-						return level !== undefined && view.settings().compactThinkingLevel ? (
-							<effort
-								key="effort"
-								level={level}
-								levels={effortLevels()}
-								role="omp.composer.model.effort"
-								title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
-								actions={{ click: "thinking.cycle" }}
-							/>
-						) : this.#barLive()?.providerIcon?.() ? undefined : (
-							<icon key="icon" name="model" />
-						);
-					}}
-					{() => {
-						const mark = providerIcon();
-						if (!mark) return undefined;
-						return mark.blob ? (
-							<image
-								key="provider"
-								role="omp.composer.model.provider"
-								blob={mark.blob}
-								alt={mark.provider}
-								w={PROVIDER_ICON_SIDE}
-								h={PROVIDER_ICON_SIDE}
-								max={{ w: "2ch", h: "1lines" }}
-							/>
-						) : (
-							<icon key="provider" name={mark.icon ?? "model"} />
-						);
-					}}
-					<text key="name" spans={facts.model} wrap="none" />
-					<icon key="chev" name="chev" />
-				</row>
-			),
-			effort: () => {
-				const level = facts.effort();
-				if (level === undefined || view.settings().compactThinkingLevel) return undefined;
-				return (
-					<row
-						key="effort"
-						role="omp.composer.effort"
-						align="center"
-						gap="xs"
-						title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
-						actions={{ click: "thinking.cycle" }}
-					>
-						<effort key="glyph" level={level} levels={effortLevels()} />
-						{level !== "persistent" && <text key="level" text={level} wrap="none" />}
-					</row>
-				);
-			},
-			rate: () => {
-				const value = this.#barLive()?.rate?.();
-				return value === undefined ? undefined : (
-					<rate key="rate" role="omp.composer.rate" value={value} unit="tok/s" title="Generation rate" />
-				);
-			},
-			extras: facts.extras,
-			usage: facts.usage,
-			dictation: () => {
-				const state = this.dictation();
-				if (state === undefined) return undefined;
-				const busy = state === "starting" || state === "transcribing";
-				return (
-					<row
-						key="dictation"
-						role="omp.composer.dictation"
-						align="center"
-						gap="xs"
-						tone={state === "recording" ? "error" : busy ? "pending" : undefined}
-						title={DICTATION_TITLES[state]}
-						// A start stays cancellable: the model can take a while to load on first use.
-						actions={state === "transcribing" ? undefined : { click: "dictation.toggle" }}
-					>
-						{busy ? (
-							<spinner
-								key="pending"
-								style="orbit"
-								label={state === "starting" ? "Starting…" : "Transcribing…"}
-							/>
-						) : (
-							[
-								<icon key="icon" name={state === "recording" ? "stop" : "mic"} />,
-								state === "recording" &&
-									(nativeRendering() ? (
-										// Natively the voice as a wave and the time recorded say "recording".
-										[
-											<meter
-												key="wave"
-												role="omp.composer.dictation.wave"
-												value={() => this.dictationLevel()}
-												style="wave"
-												size="sm"
-												tone="error"
-											/>,
-											<elapsed key="time" age={0} format="clock" />,
-										]
-									) : (
-										<text key="label" text="Recording · Stop" wrap="none" />
-									)),
-							]
-						)}
-					</row>
-				);
-			},
-		});
 	}
 
 	readonly #statusPanel = signal<JSXNode>(undefined);
@@ -609,6 +470,173 @@ export class AppFrame {
 		dock.slot("tray").set(() => <Tray model={hud.tray} />);
 		dock.slot("tangents").set(() => <Tangents model={hud.tangents} />);
 	}
+}
+
+/** What {@link bindComposerStatus} draws beside the status line itself. */
+export interface ComposerStatusOptions {
+	/** The composer's shape id: whether its top chrome or the standalone bar takes the status. */
+	readonly shape: Accessor<string>;
+	/** The chips advertise their click actions (the composer's action handler routes them). */
+	readonly clickable: boolean;
+	/** The generation rate readout. */
+	readonly rate?: Accessor<number | undefined>;
+	readonly effortLevels?: Accessor<readonly string[] | undefined>;
+	/** Use the model provider's configured icon or Tern logo. */
+	readonly providerIcon?: Accessor<boolean>;
+	/** Natively, the attachment chips offer annotation. */
+	readonly annotate?: () => boolean;
+	/** The speech-to-text control. */
+	readonly dictation?: { readonly state: Accessor<DictationState | undefined>; readonly level: Accessor<number> };
+}
+
+/**
+ * Draw `statusLine` in `composer` as Main's composer does: the top attachment its shape asks for, and the
+ * model, effort, context, rate, fact and usage chips. Panes showing another session reuse it so they look
+ * like Main. Returns the standalone bar (drawn under the composer in a plain terminal) and its preview.
+ */
+export function bindComposerStatus(
+	composer: Composer,
+	statusLine: StatusLineView,
+	options: ComposerStatusOptions,
+): { readonly panel: JSXNode; preview(attachment: StatusAttachment | undefined): UiNode } {
+	const placement = computed(() => shapePlacement(composerShape(options.shape()), composer.completing()));
+	const line = createStatusLine({ settings: statusLine.settings, facts: statusLine.facts, placement });
+	composer.setStatus(line.chrome.composerStatus);
+	const { clickable, dictation } = options;
+	const click = (action: ComposerBarAction) => (clickable ? { click: action } : undefined);
+	const facts = composerFacts({ settings: statusLine.settings, facts: statusLine.facts, clickable });
+	// Facts change every token; the chip rebuilds only when the mark itself does.
+	const providerIcon = computed(
+		(): { provider: string; icon?: string; blob?: string } | undefined => {
+			const provider = statusLine.facts().model?.provider;
+			if (!options.providerIcon?.() || !provider) return undefined;
+			const logo = ternLogo(provider);
+			const mark = configuredProviderIcon(provider) ?? (logo ? { icon: logo } : undefined);
+			return mark && { provider, ...mark };
+		},
+		{ equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon },
+	);
+	composer.setSlots({
+		context: facts.context,
+		chips: <ComposerChips composer={composer} {...(options.annotate ? { annotate: options.annotate } : {})} />,
+		// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
+		// (it keeps its own tooltip and click); otherwise the level gets a chip of its own.
+		model: () =>
+			hasModel() && (
+				<row
+					key="model"
+					role="omp.composer.model"
+					align="center"
+					gap="xs"
+					tone={facts.modelTone}
+					title={clickable ? () => keyedTitle("Switch model", "app.model.selectTemporary") : undefined}
+					actions={click("status.model")}
+				>
+					{() => {
+						const level = facts.effort();
+						return level !== undefined && statusLine.settings().compactThinkingLevel ? (
+							<effort
+								key="effort"
+								level={level}
+								levels={options.effortLevels?.()}
+								role="omp.composer.model.effort"
+								title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
+								actions={click("thinking.cycle")}
+							/>
+						) : options.providerIcon?.() ? undefined : (
+							<icon key="icon" name="model" />
+						);
+					}}
+					{() => {
+						const mark = providerIcon();
+						if (!mark) return undefined;
+						return mark.blob ? (
+							<image
+								key="provider"
+								role="omp.composer.model.provider"
+								blob={mark.blob}
+								alt={mark.provider}
+								w={PROVIDER_ICON_SIDE}
+								h={PROVIDER_ICON_SIDE}
+								max={{ w: "2ch", h: "1lines" }}
+							/>
+						) : (
+							<icon key="provider" name={mark.icon ?? "model"} />
+						);
+					}}
+					<text key="name" spans={facts.model} wrap="none" />
+					{clickable && <icon key="chev" name="chev" />}
+				</row>
+			),
+		effort: () => {
+			const level = facts.effort();
+			if (level === undefined || statusLine.settings().compactThinkingLevel) return undefined;
+			return (
+				<row
+					key="effort"
+					role="omp.composer.effort"
+					align="center"
+					gap="xs"
+					title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
+					actions={click("thinking.cycle")}
+				>
+					<effort key="glyph" level={level} levels={options.effortLevels?.()} />
+					{level !== "persistent" && <text key="level" text={level} wrap="none" />}
+				</row>
+			);
+		},
+		rate: () => {
+			const value = options.rate?.();
+			return value === undefined ? undefined : (
+				<rate key="rate" role="omp.composer.rate" value={value} unit="tok/s" title="Generation rate" />
+			);
+		},
+		extras: facts.extras,
+		usage: facts.usage,
+		dictation: () => {
+			const state = dictation?.state();
+			if (!dictation || state === undefined) return undefined;
+			const busy = state === "starting" || state === "transcribing";
+			return (
+				<row
+					key="dictation"
+					role="omp.composer.dictation"
+					align="center"
+					gap="xs"
+					tone={state === "recording" ? "error" : busy ? "pending" : undefined}
+					title={DICTATION_TITLES[state]}
+					// A start stays cancellable: the model can take a while to load on first use.
+					actions={state === "transcribing" ? undefined : click("dictation.toggle")}
+				>
+					{busy ? (
+						<spinner key="pending" style="orbit" label={state === "starting" ? "Starting…" : "Transcribing…"} />
+					) : (
+						[
+							<icon key="icon" name={state === "recording" ? "stop" : "mic"} />,
+							state === "recording" &&
+								(nativeRendering() ? (
+									// Natively the voice as a wave and the time recorded say "recording".
+									[
+										<meter
+											key="wave"
+											role="omp.composer.dictation.wave"
+											value={() => dictation.level()}
+											style="wave"
+											size="sm"
+											tone="error"
+										/>,
+										<elapsed key="time" age={0} format="clock" />,
+									]
+								) : (
+									<text key="label" text="Recording · Stop" wrap="none" />
+								)),
+						]
+					)}
+				</row>
+			);
+		},
+	});
+	return line;
 }
 
 /** `label`, then the key bound to `action` after two spaces (the hover title of a control). */
