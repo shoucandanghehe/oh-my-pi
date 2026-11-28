@@ -101,6 +101,8 @@ export interface BtwWorkspaceAdapter {
 			columns: () => number,
 			nativeSupports?: (kind: string) => boolean,
 			writeRaw?: (data: string) => void,
+			setTitle?: (title: string) => void,
+			isPaneFocused?: () => Promise<boolean>,
 		) => NativeWorkspaceSurface,
 	): Promise<boolean>;
 	close(): void;
@@ -1821,7 +1823,7 @@ export class BtwController {
 							});
 						},
 					}),
-					generateTitle: input => owner.generateTitle(input),
+					getAnchorLeafId: () => sessionManager.getLeafId(),
 					nextKey: () => `btw-${Snowflake.next()}`,
 					now: Date.now,
 					onChange: () => {
@@ -2009,85 +2011,92 @@ export class BtwController {
 			await workspace.paneClosed;
 			if (!this.#owns(workspace)) return false;
 			if (key && !manager.select(key)) return false;
-			const opened = await this.workspace.open((close, rows, columns, nativeSupports, writeRaw) => {
-				const pane = new BtwConversationPane({
-					cwd: workspace.owner.sessionManager.getCwd(),
-					rows,
-					columns,
-					writeRaw,
-					editInTerminal: nativeSupports ? undefined : this.workspace?.editInTerminal,
-					...(nativeSupports ? { nativeSupports } : { mainSession: workspace.owner }),
-					ansiWorkspace: nativeSupports ? undefined : this.ctx.shell.host?.ansiWorkspace,
-					keybindings: this.ctx.keybindings,
-					revision: this.#durableRevision,
-					threads: () => manager.children,
-					selected: () => (manager.activeKey === undefined ? undefined : manager.thread(manager.activeKey)),
-					loadPresentation: key => {
-						const thread = manager.thread(key);
-						if (!thread || thread.conversation.extensionRunner) return;
-						void manager.session(key).then(
-							() => {
-								if (this.#owns(workspace)) this.#refreshDurable();
-							},
-							error => {
-								if (this.#owns(workspace) && manager.activeKey === key)
-									this.ctx.showError(sanitizeErrorLine(error));
-							},
-						);
-					},
-					select: key => {
-						manager.select(key);
-						manager.markRead(key);
-					},
-					setDraft: (key, draft) => manager.setDraft(key, draft.text, draft.images, draft.imageLinks),
-					persistDraft: key => manager.persistDraft(key),
-					submit: (key, input, mode) => this.#sendThreadInput(workspace, key, input, mode),
-					newThread: () => void this.#createThread(workspace, "", { reuseBlank: true }),
-					cancel: key => this.#stopThread(workspace, key),
-					retry: key => this.#retryThread(workspace, key),
-					dequeue: key => this.#dequeueThread(workspace, key),
-					editQueued: (key, message) => this.#editThreadQueue(workspace, key, message),
-					delete: key => void this.#deleteThread(workspace, key),
-					copy: key => {
-						const reply = manager.thread(key)?.turns.at(-1)?.replyText;
-						if (reply) void this.#copyAnswer(reply);
-					},
-					canPromote: key => this.#canPromote(workspace, key),
-					promote: key => void this.#promote(workspace, key),
-					close,
-					showError: error => this.ctx.showError(sanitizeErrorLine(error)),
-					dictation: this.ctx.dictationSpaceHold ? target => this.ctx.dictationSpaceHold(target) : undefined,
-					hideThinking: () => this.ctx.hideThinkingBlock,
-					proseOnlyThinking: () => this.ctx.proseOnlyThinking,
-				});
-				this.#pane = pane;
-				return {
-					surface: pane.surface,
-					titleDetail: pane.titleDetail,
-					ansiRail: pane.ansiRail,
-					onKey: pane.onKey,
-					isPrompt: isUserPrompt,
-					intercept: pane.intercept,
-					onPasteRequest: pane.onPasteRequest,
-					dispose: () => {
-						if (this.#pane !== pane) return pane.dispose();
-						const pendingInput = new Set(pane.pendingPasteThreads());
-						for (const thread of manager.children) {
-							if ((threadSubmissions.get(thread)?.pending ?? 0) > 0) pendingInput.add(thread);
-						}
-						this.#pane = undefined;
-						pane.dispose();
-						workspace.paneClosed = (async () => {
-							if (this.#owns(workspace)) {
-								await manager.removeEmptyThreads(
-									thread => pendingInput.has(thread) || (threadSubmissions.get(thread)?.pending ?? 0) > 0,
-								);
+			const opened = await this.workspace.open(
+				(close, rows, columns, nativeSupports, writeRaw, setTitle, isPaneFocused) => {
+					if (key === undefined) this.#createThread(workspace, "", { reuseBlank: true });
+					const pane = new BtwConversationPane({
+						cwd: workspace.owner.sessionManager.getCwd(),
+						rows,
+						columns,
+						writeRaw,
+						settings: workspace.owner.settings,
+						mainSession: workspace.owner,
+						setTitle,
+						isPaneFocused,
+						nativeSupports,
+						editInTerminal: nativeSupports ? undefined : this.workspace?.editInTerminal,
+						ansiWorkspace: nativeSupports ? undefined : this.ctx.shell.host?.ansiWorkspace,
+						keybindings: this.ctx.keybindings,
+						revision: this.#durableRevision,
+						threads: () => manager.children,
+						selected: () => (manager.activeKey === undefined ? undefined : manager.thread(manager.activeKey)),
+						loadPresentation: key => {
+							const thread = manager.thread(key);
+							if (!thread?.started || thread.conversation.session) return;
+							void manager.session(key).then(
+								() => {
+									if (this.#owns(workspace)) this.#refreshDurable();
+								},
+								error => {
+									if (this.#owns(workspace) && manager.activeKey === key)
+										this.ctx.showError(sanitizeErrorLine(error));
+								},
+							);
+						},
+						select: key => {
+							manager.select(key);
+							manager.markRead(key);
+						},
+						setDraft: (key, draft) => manager.setDraft(key, draft.text, draft.images, draft.imageLinks),
+						persistDraft: key => manager.persistDraft(key),
+						submit: (key, input, mode) => this.#sendThreadInput(workspace, key, input, mode),
+						newThread: () => void this.#createThread(workspace, "", { reuseBlank: true }),
+						cancel: key => this.#stopThread(workspace, key),
+						retry: key => this.#retryThread(workspace, key),
+						dequeue: key => this.#dequeueThread(workspace, key),
+						editQueued: (key, message) => this.#editThreadQueue(workspace, key, message),
+						delete: key => void this.#deleteThread(workspace, key),
+						copy: key => {
+							const reply = manager.thread(key)?.turns.at(-1)?.replyText;
+							if (reply) void this.#copyAnswer(reply);
+						},
+						canPromote: key => this.#canPromote(workspace, key),
+						promote: key => void this.#promote(workspace, key),
+						close,
+						showError: error => this.ctx.showError(sanitizeErrorLine(error)),
+						dictation: this.ctx.dictationSpaceHold ? target => this.ctx.dictationSpaceHold(target) : undefined,
+						hideThinking: () => this.ctx.hideThinkingBlock,
+						proseOnlyThinking: () => this.ctx.proseOnlyThinking,
+					});
+					this.#pane = pane;
+					return {
+						surface: pane.surface,
+						titleDetail: pane.titleDetail,
+						ansiRail: pane.ansiRail,
+						onKey: pane.onKey,
+						isPrompt: isUserPrompt,
+						intercept: pane.intercept,
+						onPasteRequest: pane.onPasteRequest,
+						dispose: () => {
+							if (this.#pane !== pane) return pane.dispose();
+							const pendingInput = new Set(pane.pendingPasteThreads());
+							for (const thread of manager.children) {
+								if ((threadSubmissions.get(thread)?.pending ?? 0) > 0) pendingInput.add(thread);
 							}
-							await manager.flushEvents();
-						})().catch(error => this.ctx.showError(sanitizeErrorLine(error)));
-					},
-				};
-			});
+							this.#pane = undefined;
+							pane.dispose();
+							workspace.paneClosed = (async () => {
+								if (this.#owns(workspace)) {
+									await manager.removeEmptyThreads(
+										thread => pendingInput.has(thread) || (threadSubmissions.get(thread)?.pending ?? 0) > 0,
+									);
+								}
+								await manager.flushEvents();
+							})().catch(error => this.ctx.showError(sanitizeErrorLine(error)));
+						},
+					};
+				},
+			);
 			if (!opened || !this.#owns(workspace) || !this.#pane) return false;
 			this.#dismissQuick(false);
 			if (manager.activeKey) manager.markRead(manager.activeKey);
@@ -2108,12 +2117,12 @@ export class BtwController {
 		if (options?.reuseBlank) {
 			const { manager } = workspace;
 			const active = manager.activeKey === undefined ? undefined : manager.thread(manager.activeKey);
-			if (active?.phase === "ready" && active.request === undefined && active.turns.length === 0) return active.key;
+			if (active?.phase === "ready" && !active.started && !active.request) return active.key;
 		}
 		const model = workspace.owner.model;
 		const leafId = workspace.owner.sessionManager.getLeafId();
-		if (!model || !leafId) {
-			this.ctx.showError(!model ? "No active model available for BTW." : "Cannot start BTW before Main has a leaf");
+		if (!model) {
+			this.ctx.showError("No active model available for BTW.");
 			return undefined;
 		}
 		return workspace.manager.createChild(input, leafId, { provider: model.provider, id: model.id }, options?.title);
@@ -2474,7 +2483,12 @@ export class BtwController {
 	}
 
 	#retryThread(workspace: DurableWorkspace, key: string): void {
-		if (!this.#owns(workspace) || this.#branchInFlight || this.#transitionCount > 0 || !workspace.manager.thread(key))
+		if (
+			!this.#owns(workspace) ||
+			this.#branchInFlight ||
+			this.#transitionCount > 0 ||
+			!workspace.manager.thread(key)?.started
+		)
 			return;
 		void workspace.manager
 			.session(key)
@@ -2541,7 +2555,7 @@ export class BtwController {
 		if (!(await this.#openDurable(workspace, key))) return false;
 		const thread = workspace.manager.thread(key);
 		if (!thread || !this.#owns(workspace) || workspace.owner.getSleepModeState()) return false;
-		const approved = await this.#pane?.approve(thread.title, summary, signal);
+		const approved = await this.#pane?.approve(thread, summary, signal);
 		return approved === true && !signal?.aborted && this.#owns(workspace) && !workspace.owner.getSleepModeState();
 	}
 
@@ -2583,10 +2597,12 @@ export class BtwController {
 		)
 			return false;
 		const thread = workspace.manager.thread(key);
+		const anchor = thread?.anchorLeafId;
 		return (
 			thread !== undefined &&
+			anchor != null &&
 			this.#completedMessages(thread) !== undefined &&
-			workspace.owner.sessionManager.getEntry(thread.anchorLeafId) !== undefined
+			workspace.owner.sessionManager.getEntry(anchor) !== undefined
 		);
 	}
 
@@ -2611,7 +2627,7 @@ export class BtwController {
 		try {
 			await this.flush();
 			const promoted = await this.ctx.handleBtwPromotion?.(
-				{ anchorLeafId: thread.anchorLeafId, sessionId: workspace.sessionId, turns: [...thread.turns], messages },
+				{ anchorLeafId: thread.anchorLeafId!, sessionId: workspace.sessionId, turns: [...thread.turns], messages },
 				{
 					prepare: async () => {
 						if (!manager.preparePromotion(key)) throw new Error("BTW thread is no longer promotable");
