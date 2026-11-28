@@ -3763,6 +3763,20 @@ pub struct LoginProvider {
 	pub authenticated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogoutAccountManageLink {
+	pub label: String,
+	pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogoutAccountConnection {
+	#[serde(rename = "disconnectLabel")]
+	pub disconnect_label: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub manage: Option<LogoutAccountManageLink>,
+}
+
 /// A stored credential `logout` can remove; `active` marks credentials the session may be using.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogoutAccount {
@@ -3773,6 +3787,8 @@ pub struct LogoutAccount {
 	pub detail: String,
 	pub r#type: LogoutAccountType,
 	pub active: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub connection: Option<LogoutAccountConnection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

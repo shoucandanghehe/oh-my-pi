@@ -863,6 +863,16 @@ export interface LoginProvider {
 	authenticated: boolean;
 }
 
+export interface LogoutAccountManageLink {
+	label: string;
+	url: string;
+}
+
+export interface LogoutAccountConnection {
+	disconnectLabel: string;
+	manage?: LogoutAccountManageLink;
+}
+
 /** A stored credential `logout` can remove; `active` marks credentials the session may be using. */
 export interface LogoutAccount {
 	credentialId: number;
@@ -871,6 +881,7 @@ export interface LogoutAccount {
 	detail: string;
 	type: "api_key" | "oauth";
 	active: boolean;
+	connection?: LogoutAccountConnection;
 }
 
 export interface HandoffResult {

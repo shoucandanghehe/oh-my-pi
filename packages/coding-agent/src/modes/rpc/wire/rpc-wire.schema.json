@@ -3869,6 +3869,35 @@
 				"authenticated"
 			]
 		},
+		"LogoutAccountManageLink": {
+			"type": "object",
+			"properties": {
+				"label": {
+					"type": "string"
+				},
+				"url": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"label",
+				"url"
+			]
+		},
+		"LogoutAccountConnection": {
+			"type": "object",
+			"properties": {
+				"disconnectLabel": {
+					"type": "string"
+				},
+				"manage": {
+					"$ref": "#/$defs/LogoutAccountManageLink"
+				}
+			},
+			"required": [
+				"disconnectLabel"
+			]
+		},
 		"LogoutAccount": {
 			"type": "object",
 			"properties": {
@@ -3893,6 +3922,9 @@
 				},
 				"active": {
 					"type": "boolean"
+				},
+				"connection": {
+					"$ref": "#/$defs/LogoutAccountConnection"
 				}
 			},
 			"required": [

@@ -1053,6 +1053,18 @@ class LoginProvider:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class LogoutAccountManageLink:
+    label: str
+    url: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LogoutAccountConnection:
+    disconnect_label: str
+    manage: LogoutAccountManageLink | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class LogoutAccount:
     """A stored credential `logout` can remove; `active` marks credentials the session may be using."""
     credential_id: int
@@ -1061,6 +1073,7 @@ class LogoutAccount:
     detail: str
     type: Literal["api_key", "oauth"]
     active: bool
+    connection: LogoutAccountConnection | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2567,6 +2580,22 @@ def parse_login_provider(value: object, path: str = "LoginProvider") -> LoginPro
     )
 
 
+def parse_logout_account_manage_link(value: object, path: str = "LogoutAccountManageLink") -> LogoutAccountManageLink:
+    payload = expect_object(value, path)
+    return LogoutAccountManageLink(
+        label=required(payload, "label", decode_str, path),
+        url=required(payload, "url", decode_str, path),
+    )
+
+
+def parse_logout_account_connection(value: object, path: str = "LogoutAccountConnection") -> LogoutAccountConnection:
+    payload = expect_object(value, path)
+    return LogoutAccountConnection(
+        disconnect_label=required(payload, "disconnectLabel", decode_str, path),
+        manage=optional(payload, "manage", parse_logout_account_manage_link, path),
+    )
+
+
 def parse_logout_account(value: object, path: str = "LogoutAccount") -> LogoutAccount:
     payload = expect_object(value, path)
     return LogoutAccount(
@@ -2576,6 +2605,7 @@ def parse_logout_account(value: object, path: str = "LogoutAccount") -> LogoutAc
         detail=required(payload, "detail", decode_str, path),
         type=required(payload, "type", cast('Decoder[Literal["api_key", "oauth"]]', literal(frozenset({"api_key", "oauth"}))), path),
         active=required(payload, "active", decode_bool, path),
+        connection=optional(payload, "connection", parse_logout_account_connection, path),
     )
 
 
@@ -4363,6 +4393,8 @@ __all__ = [
     "LiveTranscriptEvent",
     "LoginProvider",
     "LogoutAccount",
+    "LogoutAccountConnection",
+    "LogoutAccountManageLink",
     "LogoutResult",
     "ManualCompactionEndEvent",
     "ManualCompactionStartEvent",
@@ -4559,6 +4591,8 @@ __all__ = [
     "parse_live_transcript_event",
     "parse_login_provider",
     "parse_logout_account",
+    "parse_logout_account_connection",
+    "parse_logout_account_manage_link",
     "parse_logout_result",
     "parse_manual_compaction_end_event",
     "parse_manual_compaction_start_event",

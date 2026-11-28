@@ -3669,14 +3669,57 @@ func (v *LoginProvider) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type LogoutAccountManageLink struct {
+	Label string `json:"label"`
+	URL   string `json:"url"`
+}
+
+func (v *LogoutAccountManageLink) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LogoutAccountManageLink", v.decodeFrom)
+}
+
+func (v *LogoutAccountManageLink) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LogoutAccountManageLink
+	d := fieldDecoder{raw: raw, owner: "LogoutAccountManageLink"}
+	d.required("label", &out.Label)
+	d.required("url", &out.URL)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type LogoutAccountConnection struct {
+	DisconnectLabel string                   `json:"disconnectLabel"`
+	Manage          *LogoutAccountManageLink `json:"manage,omitempty"`
+}
+
+func (v *LogoutAccountConnection) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LogoutAccountConnection", v.decodeFrom)
+}
+
+func (v *LogoutAccountConnection) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LogoutAccountConnection
+	d := fieldDecoder{raw: raw, owner: "LogoutAccountConnection"}
+	d.required("disconnectLabel", &out.DisconnectLabel)
+	d.optional("manage", &out.Manage)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // A stored credential `logout` can remove; `active` marks credentials the session may be using.
 type LogoutAccount struct {
-	CredentialID int64             `json:"credentialId"`
-	Provider     string            `json:"provider"`
-	Label        string            `json:"label"`
-	Detail       string            `json:"detail"`
-	Type         LogoutAccountType `json:"type"`
-	Active       bool              `json:"active"`
+	CredentialID int64                    `json:"credentialId"`
+	Provider     string                   `json:"provider"`
+	Label        string                   `json:"label"`
+	Detail       string                   `json:"detail"`
+	Type         LogoutAccountType        `json:"type"`
+	Active       bool                     `json:"active"`
+	Connection   *LogoutAccountConnection `json:"connection,omitempty"`
 }
 
 func (v *LogoutAccount) UnmarshalJSON(data []byte) error {
@@ -3692,6 +3735,7 @@ func (v *LogoutAccount) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("detail", &out.Detail)
 	d.required("type", &out.Type)
 	d.required("active", &out.Active)
+	d.optional("connection", &out.Connection)
 	if d.err != nil {
 		return d.err
 	}

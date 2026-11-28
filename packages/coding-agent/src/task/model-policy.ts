@@ -209,7 +209,10 @@ async function approveUpgrade(
 		signal?.throwIfAborted();
 	} finally {
 		pending.waiters--;
-		if (pending.waiters === 0) pending.controller.abort();
+		if (pending.waiters === 0) {
+			if (pendingUpgrades.get(session) === pending) pendingUpgrades.delete(session);
+			pending.controller.abort();
+		}
 	}
 }
 

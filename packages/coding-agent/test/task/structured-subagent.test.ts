@@ -45,6 +45,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import { authorizeAgentDelegation } from "@oh-my-pi/pi-coding-agent/task/model-policy";
 import {
 	buildStructuredSubagentRecoveryHint,
 	resolveEffectiveSubagentPolicy,
@@ -2016,6 +2017,26 @@ describe("model tier delegation", () => {
 		await restored.close();
 	});
 
+	it.each(["Approve", "Deny"] as const)("keeps %s when switching branches within the same session", async answer => {
+		mockDiscovery();
+		const journal = SessionManager.inMemory();
+		const select = vi.fn(async () => answer);
+		const parent = tierSession(journal, "default", select);
+		const branchPoint = journal.getLeafId()!;
+		journal.appendMessage({ role: "user", content: "First branch", timestamp: Date.now() });
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		const spawn = () => runStructuredSubagent(request({ session: parent, agent: "slow" }));
+		if (answer === "Approve") await spawn();
+		else await expect(spawn()).rejects.toThrow("denied for this main session");
+
+		journal.branch(branchPoint);
+		journal.appendMessage({ role: "user", content: "Sibling branch", timestamp: Date.now() });
+		if (answer === "Approve") await spawn();
+		else await expect(spawn()).rejects.toThrow("denied for this main session");
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(run).toHaveBeenCalledTimes(answer === "Approve" ? 2 : 0);
+	});
+
 	it("makes children ask Main even when an upgrade grant is available", async () => {
 		mockDiscovery();
 		const select = vi.fn(async () => "Approve");
@@ -2157,5 +2178,35 @@ describe("model tier delegation", () => {
 		await continuing;
 		expect(select).toHaveBeenCalledTimes(1);
 		expect(run).toHaveBeenCalledTimes(1);
+	});
+
+	it("opens a new approval when another request arrives as the last waiter cancels", async () => {
+		const delegation = { agent: "slow", assignment: "Check the integration" };
+		const entered = Promise.withResolvers<void>();
+		const abandoned = Promise.withResolvers<string | undefined>();
+		const next = Promise.withResolvers<void>();
+		const select = vi
+			.fn<ExtensionUIContext["select"]>()
+			.mockImplementationOnce((_title, _choices, options) => {
+				options?.signal?.addEventListener(
+					"abort",
+					() => {
+						queueMicrotask(() => next.resolve(authorizeAgentDelegation(parent, delegation)));
+						abandoned.resolve(undefined);
+					},
+					{ once: true },
+				);
+				entered.resolve();
+				return abandoned.promise;
+			})
+			.mockResolvedValue("Approve");
+		const parent = tierSession(SessionManager.inMemory(), "default", select);
+		const controller = new AbortController();
+		const cancelled = authorizeAgentDelegation(parent, delegation, controller.signal);
+		await entered.promise;
+		controller.abort();
+
+		await Promise.all([expect(cancelled).rejects.toHaveProperty("name", "AbortError"), next.promise]);
+		expect(select).toHaveBeenCalledTimes(2);
 	});
 });
