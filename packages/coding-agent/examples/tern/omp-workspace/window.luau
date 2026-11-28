@@ -1,6 +1,6 @@
 --!strict
 
-local pending: { [string]: boolean } = {}
+local pending: { [number | string]: boolean } = {}
 
 local function balancePending(cx: WindowCx)
 	local focused = cx.session:pane("@focused")
@@ -20,6 +20,14 @@ local function balancePending(cx: WindowCx)
 	end
 end
 
+tern.on("title", function(ev: TitleEvent, cx: WindowCx)
+	if ev.title == "omp-workspace:balance" then
+		pending[ev.pane] = true
+		balancePending(cx)
+	end
+end)
+
+-- Keep accepting notifications from OMP releases that used the CLI.
 tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	local owner = link.url:match("^omp%-workspace://balance/(%d+)$")
 	if owner == nil then

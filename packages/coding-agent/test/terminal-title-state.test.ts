@@ -8,6 +8,7 @@ import {
 	setExtensionTerminalTitle,
 	initTerminalTitleState,
 	popTerminalTitle,
+	reportTernWorkspaceBalance,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
 	setTerminalTitleSpinnerInterval,
@@ -129,7 +130,7 @@ function resetObserved(writes: string[], windowsTitleMock: WindowsConsoleTitleMo
 	if (windowsTitleMock) windowsTitleMock.titles.length = 0;
 }
 
-describe("disposeTerminalTitleState", () => {
+describe("terminal title lifecycle", () => {
 	let writes: string[] = [];
 	let stdoutSpy: { mockRestore(): void } | undefined;
 	let prevHeadless = false;
@@ -183,6 +184,15 @@ describe("disposeTerminalTitleState", () => {
 			if (value === undefined) delete Bun.env[key];
 			else Bun.env[key] = value;
 		}
+	});
+
+	it("signals a workspace resize and restores the current extension title in one write", () => {
+		setExtensionTerminalTitle("My live title");
+		resetObserved(writes, windowsTitleMock);
+
+		reportTernWorkspaceBalance();
+
+		expect(writes).toEqual(["\x1b]2;omp-workspace:balance\x1b\\\x1b]2;My live title\x1b\\"]);
 	});
 
 	it("stops the spinner so no further OSC-title write fires on a tick after dispose", () => {

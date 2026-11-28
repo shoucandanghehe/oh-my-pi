@@ -171,6 +171,7 @@
 
 ### Fixed
 
+- Native agent and BTW panes automatically rebalance in remote Tern sessions with the `omp-workspace` 0.3.0 window plugin.
 - BTW captures Main's context when you send the first prompt, so a draft can see Main messages sent while it was open.
 - Opening BTW starts a blank draft without running the agent; closing the pane discards untouched drafts and keeps drafts with content.
 - BTW in Tern uses Main's composer formatting, widget layout, working indicator, and automatic titles. The thread switcher and new-thread button tuck away when the pane loses focus.
