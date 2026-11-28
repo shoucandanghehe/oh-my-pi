@@ -1,49 +1,29 @@
 /** Drive an installed Tern by screen coordinates; no user panes, credentials, or model requests. */
 import { expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type } from "@oh-my-pi/omptype";
-import { $which, isEnoent, TempDir } from "@oh-my-pi/pi-utils";
-import { $ } from "bun";
+import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 import { quotePosixArgv } from "../src/utils/shell-quote";
+import { skipWithoutTern, startHeadlessTern, type TernControlReply, type TernElement } from "./helpers/headless-tern";
 
-const element = type({ "text?": "string", "title?": "string", rect: ["number", "number", "number", "number"] });
-const reply = type({ ok: "boolean", "error?": "string", "nodes?": element.array() });
-type Element = typeof element.infer;
-
-const tern = $which("tern");
-const available = Boolean(tern) && process.platform !== "win32";
 const ANNOTATION_SOURCE = ['const greeting = "hello";', "const answer = 42;", "console.log(greeting);", ""].join("\n");
-type ControlReply = typeof reply.infer;
 type TernHarness = {
-	ctl: (...args: string[]) => Promise<ControlReply>;
+	ctl: (...args: string[]) => Promise<TernControlReply>;
 	visible(
 		selector: string,
-		match: (node: Element) => boolean,
+		match: (node: TernElement) => boolean,
 		description: string,
 		viewport?: readonly [number, number],
-	): Promise<Element>;
-	click(node: Element): Promise<ControlReply>;
-	enterText(text: string): Promise<ControlReply>;
+	): Promise<TernElement>;
+	click(node: TernElement): Promise<TernControlReply>;
+	enterText(text: string): Promise<TernControlReply>;
 };
 
 async function withTern(
 	run: (harness: TernHarness) => Promise<void>,
-	session?: (cwd: string) => readonly unknown[],
+	{ annotations = false, session }: { annotations?: boolean; session?: (cwd: string) => readonly unknown[] } = {},
 ): Promise<void> {
-	if (!tern || !available) throw new Error("test:tern requires Tern with `serve` and `ctl` on PATH and a POSIX shell");
 	await using dir = await TempDir.create("@omp-tern-");
-	const socket = dir.join("control.sock");
-	const home = dir.join("home");
 	const agent = dir.join("agent");
-	const env = {
-		PATH: Bun.env.PATH,
-		LANG: "en_US.UTF-8",
-		SHELL: "/bin/sh",
-		HOME: home,
-		TERN_CONFIG_DIR: dir.join("tern"),
-	};
-	await fs.mkdir(home);
 	await Bun.write(dir.join("sample-note.txt"), "Local completion target\n");
 	await Bun.write(dir.join("sample-source.ts"), ANNOTATION_SOURCE);
 	await Bun.write(
@@ -69,67 +49,17 @@ async function withTern(
 	const sessionPath = dir.join("fixture.jsonl");
 	const entries = session?.(dir.path());
 	if (entries) await Bun.write(sessionPath, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
-	const log = Bun.file(dir.join("server.log"));
-	const server = Bun.spawn([tern, "serve", "--control", socket, "--out", dir.path()], {
-		cwd: dir.path(),
-		env,
-		stdin: "ignore",
-		stdout: "ignore",
-		stderr: log,
-		timeout: 90_000,
-	});
-
-	async function ctl(...args: string[]): Promise<ControlReply> {
-		const response = await $`${tern} ctl --control ${socket} ${args}`.env(env).quiet();
-		const data = reply.assert(response.json());
-		if (!data.ok) throw new Error(`${args[0]}: ${data.error}`);
-		return data;
-	}
-	async function visible(
-		selector: string,
-		match: (node: Element) => boolean,
-		description: string,
-		viewport?: readonly [number, number],
-	): Promise<Element> {
-		const deadline = performance.now() + 10_000;
-		let nodes: Element[] = [];
-		do {
-			nodes = (await ctl("tree", selector)).nodes ?? [];
-			const found = nodes.find(node => {
-				if (!match(node)) return false;
-				if (!viewport) return true;
-				const [x, y, w, h] = node.rect;
-				return w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= viewport[0] && y + h <= viewport[1];
-			});
-			if (found) return found;
-			await Bun.sleep(25);
-		} while (performance.now() < deadline && server.exitCode === null);
-		throw new Error(`Expected ${description}; visible ${selector}: ${JSON.stringify(nodes).slice(0, 1000)}`);
-	}
-	const click = ({ rect: [x, y, w, h] }: Element) => ctl("click", String(x + w / 2), String(y + h / 2));
-	const enterText = (text: string) => ctl("type", JSON.stringify(text));
+	await using ui = await startHeadlessTern(dir);
+	const { ctl, visible, click, enterText, env, log } = ui;
 
 	try {
-		const deadline = performance.now() + 10_000;
-		for (;;) {
-			try {
-				await fs.access(socket);
-				break;
-			} catch (error) {
-				if (!isEnoent(error) || performance.now() >= deadline || server.exitCode !== null) throw error;
-				await Bun.sleep(25);
-			}
-		}
-		await ctl("size", "1200", "800", "2");
-		await ctl("reduce-motion", "on");
-		await ctl("ready");
-		// The temporary cwd and HOME isolate discovery. --no-extensions also hides bundled /annotate.
+		if (annotations) await ctl("reduce-motion", "on");
 		await enterText(
 			`${quotePosixArgv(["cd", dir.path()])} && exec ${quotePosixArgv([
 				"env",
 				"-i",
 				`PATH=${env.PATH}`,
-				`HOME=${home}`,
+				`HOME=${env.HOME}`,
 				`LANG=${env.LANG}`,
 				`PI_CODING_AGENT_DIR=${agent}`,
 				"TERM=xterm-256color",
@@ -139,6 +69,7 @@ async function withTern(
 				"PI_TEST_RUNTIME=1",
 				process.execPath,
 				path.resolve(import.meta.dir, "../src/cli.ts"),
+				...(annotations ? [] : ["--no-extensions"]),
 				"--no-skills",
 				"--no-rules",
 				"--no-lsp",
@@ -155,14 +86,11 @@ async function withTern(
 	} catch (error) {
 		if (await log.exists()) console.error((await log.text()).slice(-1600));
 		throw error;
-	} finally {
-		if (server.exitCode === null) await ctl("quit").catch(() => server.kill());
-		await server.exited;
 	}
 }
 
-test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
-	"real Tern pointer controls preserve the draft and annotate a highlighted source line",
+test.skipIf(skipWithoutTern)(
+	"real Tern pointer controls change the model without losing the composed draft",
 	async () => {
 		await withTern(async ({ ctl, visible, click, enterText }) => {
 			const draft = (text: string) =>
@@ -171,15 +99,6 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 				visible(".sf-row.sf-act", node => node.text === `Smoke ${name}`, `model chip Smoke ${name}`);
 
 			await chip("alpha");
-			await enterText("discard me");
-			const singleLine = await draft("discard me");
-			await ctl("key", "Ctrl+Enter");
-			await visible(
-				".sf-editor",
-				n => n.text === "discard me" && n.rect[3] > singleLine.rect[3],
-				"draft on two lines after Ctrl+Enter",
-			);
-			await ctl("key", process.platform === "darwin" ? "Meta+a" : "Ctrl+a");
 			await enterText("keep @sample-no");
 			await click(
 				await visible(".pk-row", node => node.text?.includes("sample-note.txt") === true, "file suggestion"),
@@ -218,35 +137,63 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 				pickers = (await ctl("tree", ".sf-layer > .sf-picker")).nodes;
 			}
 			expect(pickers).toEqual([]);
-			await ctl("key", process.platform === "darwin" ? "Meta+a" : "Ctrl+a");
-			await enterText("/annotate sample-source.ts");
-			await ctl("key", "Enter");
+		});
+	},
+	100_000,
+);
 
-			const reviewList = '.sf-list[data-role="omp.review.text"]';
-			await visible(`${reviewList} .sf-t-info`, node => node.text === "const", "highlighted TypeScript keyword");
-			await ctl("size", "850", "700", "2");
-			const isSecondLine = (node: Element) => node.text?.includes("const answer = 42;") === true;
-			await click(await visible(`${reviewList} .sf-item`, isSecondLine, "visible source line 2"));
-			await visible(`${reviewList} .sf-item[aria-selected="true"]`, isSecondLine, "selected source line 2");
-			await ctl("key", "a");
-			await visible(".sf-text", node => node.text === "Note on line 2", "note editor for the selected line");
-			const annotationNote = "Check this exact value.";
-			await enterText(annotationNote);
-			await ctl("key", "Enter");
-			await visible(`${reviewList} .sf-item`, node => node.text?.includes(annotationNote) === true, "saved note");
-			await click(
-				await visible(
-					'[data-role="omp.actions"] [data-role="omp.btn"]',
-					node => node.text === "Paste into prompt",
-					"paste annotations action",
-				),
-			);
+test.skipIf(skipWithoutTern)(
+	"real Tern inserts a newline on Ctrl+Enter without submitting the draft",
+	async () => {
+		await withTern(async ({ ctl, visible, enterText }) => {
+			await enterText("discard me");
+			const singleLine = await visible(".sf-editor", node => node.text === "discard me", "initial draft");
+			await ctl("key", "Ctrl+Enter");
 			await visible(
-				'.sf-card[data-role="omp.composer.chip"]',
-				node => node.text?.includes("Feedback on") === true,
-				"annotation feedback pasted into the composer",
+				".sf-editor",
+				node => node.text === "discard me" && node.rect[3] > singleLine.rect[3],
+				"draft on two lines after Ctrl+Enter",
 			);
 		});
+	},
+	30_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern pointer controls annotate a highlighted source line",
+	async () => {
+		await withTern(
+			async ({ ctl, visible, click, enterText }) => {
+				await enterText("/annotate sample-source.ts");
+				await ctl("key", "Enter");
+
+				const reviewList = '.sf-list[data-role="omp.review.text"]';
+				await visible(`${reviewList} .sf-t-info`, node => node.text === "const", "highlighted TypeScript keyword");
+				await ctl("size", "850", "700", "2");
+				const isSecondLine = (node: TernElement) => node.text?.includes("const answer = 42;") === true;
+				await click(await visible(`${reviewList} .sf-item`, isSecondLine, "visible source line 2"));
+				await visible(`${reviewList} .sf-item[aria-selected="true"]`, isSecondLine, "selected source line 2");
+				await ctl("key", "a");
+				await visible(".sf-text", node => node.text === "Note on line 2", "note editor for the selected line");
+				const annotationNote = "Check this exact value.";
+				await enterText(annotationNote);
+				await ctl("key", "Enter");
+				await visible(`${reviewList} .sf-item`, node => node.text?.includes(annotationNote) === true, "saved note");
+				await click(
+					await visible(
+						'[data-role="omp.actions"] [data-role="omp.btn"]',
+						node => node.text === "Paste into prompt",
+						"paste annotations action",
+					),
+				);
+				await visible(
+					'.sf-card[data-role="omp.composer.chip"]',
+					node => node.text?.includes("Feedback on") === true,
+					"annotation feedback pasted into the composer",
+				);
+			},
+			{ annotations: true },
+		);
 	},
 	100_000,
 );
@@ -281,96 +228,332 @@ function annotationSession(cwd: string): readonly unknown[] {
 	];
 }
 
-test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
+test.skipIf(skipWithoutTern)(
 	"`/copy` and `/annotate session` preserve block previews and exact selection on desktop and phone",
 	async () => {
 		for (const command of ["/copy", "/annotate session"] as const) {
-			await withTern(async ({ ctl, visible, click, enterText }) => {
-				for (const mode of ["desktop", "phone"] as const) {
-					const viewport = mode === "phone" ? ([390, 844] as const) : ([1200, 800] as const);
-					async function pressVisible(selector: string, match: (node: Element) => boolean, description: string) {
-						const node = await visible(selector, match, description, viewport);
-						if (mode === "desktop") {
-							await click(node);
-							return;
+			await withTern(
+				async ({ ctl, visible, click, enterText }) => {
+					for (const mode of ["desktop", "phone"] as const) {
+						const viewport = mode === "phone" ? ([390, 844] as const) : ([1200, 800] as const);
+						async function pressVisible(
+							selector: string,
+							match: (node: TernElement) => boolean,
+							description: string,
+						) {
+							const node = await visible(selector, match, description, viewport);
+							if (mode === "desktop") {
+								await click(node);
+								return;
+							}
+							const [x, y, w, h] = node.rect;
+							const coords = [String(x + w / 2), String(y + h / 2)];
+							await ctl("touch", "down", "1", ...coords);
+							await ctl("touch", "up", "1", ...coords);
 						}
-						const [x, y, w, h] = node.rect;
-						const coords = [String(x + w / 2), String(y + h / 2)];
-						await ctl("touch", "down", "1", ...coords);
-						await ctl("touch", "up", "1", ...coords);
-					}
 
-					if (mode === "phone") {
-						await ctl("size", String(viewport[0]), String(viewport[1]), "2");
-						await ctl("phone", "on");
-					}
-					const context = `${mode} ${command}`;
-					if (mode === "phone")
-						await pressVisible(".sf-editor", node => node.text === "What are we cooking?", "phone composer");
-					await enterText(command);
-					if (mode === "phone")
-						await pressVisible("[title]", node => node.title?.startsWith("Send") === true, "phone Send button");
-					else await ctl("key", "Enter");
-					await visible(
-						".sf-picker .pk-row.sel",
-						node => node.text?.includes("newerTurnWithoutBlocks") === true,
-						`${context}: latest turn initially selected`,
-						viewport,
-					);
-					const isEarlierTurn = (node: Element) => node.text?.includes("sessionWholeTurnOnly") === true;
-					await pressVisible(".sf-picker .pk-row", isEarlierTurn, `${context}: earlier turn with two blocks`);
-					await visible(".sf-picker .pk-row.sel", isEarlierTurn, `${context}: earlier turn highlighted`, viewport);
-					await pressVisible('.sf-picker .pk-btn[title^="Blocks"]', () => true, `${context}: Blocks action`);
-
-					const preview = '.sf-section[data-role="omp.picker.block.focused"]';
-					if (mode === "desktop")
+						if (mode === "phone") {
+							await ctl("size", String(viewport[0]), String(viewport[1]), "2");
+							await ctl("phone", "on");
+						}
+						const context = `${mode} ${command}`;
+						if (mode === "phone")
+							await pressVisible(".sf-editor", node => node.text === "What are we cooking?", "phone composer");
+						await enterText(command);
+						if (mode === "phone")
+							await pressVisible(
+								"[title]",
+								node => node.title?.startsWith("Send") === true,
+								"phone Send button",
+							);
+						else await ctl("key", "Enter");
 						await visible(
-							preview,
-							node => node.text?.includes("sessionBlockOne") === true,
-							`${context}: full first-block preview beside the list`,
+							".sf-picker .pk-row.sel",
+							node => node.text?.includes("newerTurnWithoutBlocks") === true,
+							`${context}: latest turn initially selected`,
 							viewport,
 						);
-					// The timeline label also contains this snippet; match a descended block row.
-					const isSecondBlock = (node: Element) =>
-						node.text?.startsWith("ts ·") === true && node.text.includes("sessionBlockTwo");
-					if (command === "/copy") {
-						// Browse without changing the system clipboard.
-						await visible(".sf-picker .pk-row", isSecondBlock, `${context}: second block row`, viewport);
-						await pressVisible('.sf-picker .pk-btn[title^="Back"]', () => true, `${context}: Back action`);
+						const isEarlierTurn = (node: TernElement) => node.text?.includes("sessionWholeTurnOnly") === true;
+						await pressVisible(".sf-picker .pk-row", isEarlierTurn, `${context}: earlier turn with two blocks`);
 						await visible(
 							".sf-picker .pk-row.sel",
 							isEarlierTurn,
-							`${context}: Back restores the turn`,
+							`${context}: earlier turn highlighted`,
 							viewport,
 						);
-						if (mode === "phone") continue;
-						await pressVisible('.sf-picker .pk-btn[title^="Close"]', () => true, `${context}: Close action`);
-						const deadline = performance.now() + 2_000;
-						while ((await ctl("tree", ".sf-layer > .sf-picker")).nodes?.length) {
-							if (performance.now() > deadline) throw new Error(`${context}: picker did not close`);
-							await Bun.sleep(25);
+						await pressVisible('.sf-picker .pk-btn[title^="Blocks"]', () => true, `${context}: Blocks action`);
+
+						const preview = '.sf-section[data-role="omp.picker.block.focused"]';
+						if (mode === "desktop")
+							await visible(
+								preview,
+								node => node.text?.includes("sessionBlockOne") === true,
+								`${context}: full first-block preview beside the list`,
+								viewport,
+							);
+						// The timeline label also contains this snippet; match a descended block row.
+						const isSecondBlock = (node: TernElement) =>
+							node.text?.startsWith("ts ·") === true && node.text.includes("sessionBlockTwo");
+						if (command === "/copy") {
+							// Browse without changing the system clipboard.
+							await visible(".sf-picker .pk-row", isSecondBlock, `${context}: second block row`, viewport);
+							await pressVisible('.sf-picker .pk-btn[title^="Back"]', () => true, `${context}: Back action`);
+							await visible(
+								".sf-picker .pk-row.sel",
+								isEarlierTurn,
+								`${context}: Back restores the turn`,
+								viewport,
+							);
+							if (mode === "phone") continue;
+							await pressVisible('.sf-picker .pk-btn[title^="Close"]', () => true, `${context}: Close action`);
+							const deadline = performance.now() + 2_000;
+							while ((await ctl("tree", ".sf-layer > .sf-picker")).nodes?.length) {
+								if (performance.now() > deadline) throw new Error(`${context}: picker did not close`);
+								await Bun.sleep(25);
+							}
+							continue;
 						}
-						continue;
-					}
-					await pressVisible(".sf-picker .pk-row", isSecondBlock, `${context}: second block row`);
-					if (mode === "desktop")
-						await pressVisible(
-							preview,
+						await pressVisible(".sf-picker .pk-row", isSecondBlock, `${context}: second block row`);
+						if (mode === "desktop")
+							await pressVisible(
+								preview,
+								node => node.text?.includes("sessionBlockTwo") === true,
+								`${context}: click the second-block side preview`,
+							);
+						const source = await visible(
+							'.sf-list[data-role="omp.review.text"]',
 							node => node.text?.includes("sessionBlockTwo") === true,
-							`${context}: click the second-block side preview`,
+							`${context}: annotation contains the second snippet`,
+							viewport,
 						);
-					const source = await visible(
-						'.sf-list[data-role="omp.review.text"]',
-						node => node.text?.includes("sessionBlockTwo") === true,
-						`${context}: annotation contains the second snippet`,
-						viewport,
-					);
-					expect(source.text).not.toContain("sessionWholeTurnOnly");
-					expect(source.text).not.toContain("sessionBlockOne");
-					if (mode === "desktop") await ctl("key", "Escape");
-				}
-			}, annotationSession);
+						expect(source.text).not.toContain("sessionWholeTurnOnly");
+						expect(source.text).not.toContain("sessionBlockOne");
+						if (mode === "desktop") await ctl("key", "Escape");
+					}
+				},
+				{ annotations: true, session: annotationSession },
+			);
 		}
 	},
 	100_000,
+);
+
+const TRAY = ".sf-dock .sf-tray";
+const CARD = `${TRAY} .sf-tray-card`;
+const COMPOSER = ".sf-dock [data-role^='omp.editor']";
+const NEW_THREAD = `${COMPOSER} [data-role='omp.composer.bar'] button`;
+const LEGACY_ACTIONS = ".sf-dock button, .sf-dock [data-role='omp.btn']";
+const MESSAGE = ".sf-main .sf-md";
+
+function only(nodes: TernElement[] | undefined, description: string): TernElement {
+	if (nodes?.length !== 1) throw new Error(`Expected one rendered ${description}; found ${nodes?.length ?? 0}`);
+	const [node] = nodes;
+	if (!node || node.rect[2] <= 0 || node.rect[3] <= 0) throw new Error(`Rendered ${description} has no area`);
+	return node;
+}
+
+function bottom({ rect: [, y, , h] }: TernElement) {
+	return y + h;
+}
+
+/** Await the observed clipboard or cancel write from the real PTY; its I/O is outside Bun's clock. */
+async function fixtureOutput(file: Bun.BunFile, description: string): Promise<string> {
+	const deadline = performance.now() + 5000;
+	do {
+		try {
+			const text = await file.text();
+			if (text) return text;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		await Bun.sleep(25);
+	} while (performance.now() < deadline);
+	throw new Error(`Missing fixture output: ${description}`);
+}
+
+async function startBtwFixture(dir: TempDir) {
+	const ui = await startHeadlessTern(dir);
+	const log = Bun.file(dir.join("fixture.log"));
+	try {
+		await ui.enterText(
+			`exec ${quotePosixArgv([
+				"env",
+				"-i",
+				`PATH=${ui.env.PATH}`,
+				`HOME=${ui.env.HOME}`,
+				`LANG=${ui.env.LANG}`,
+				"PI_TEST_RUNTIME=1",
+				"TERM=xterm-256color",
+				"TERM_PROGRAM=tern",
+				process.execPath,
+				path.join(import.meta.dir, "helpers/tern-btw-fixture.ts"),
+			])} 2>${quotePosixArgv([log.name!])}`,
+		);
+		await ui.ctl("key", "Enter");
+		await ui.visible(COMPOSER, node => node.text?.includes("tray-fixture-model") === true, "BTW dock composer");
+		await ui.visible(MESSAGE, node => node.text === "Geometry thread saved answer.", "selected thread transcript");
+		return ui;
+	} catch (error) {
+		const stderr = (await log.exists()) ? await log.text() : "";
+		await ui[Symbol.asyncDispose]();
+		throw new Error(`Headless BTW fixture did not render${stderr ? `:\n${stderr}` : ""}`, { cause: error });
+	}
+}
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW renders its thread cards in the dock above the composer",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-");
+		await using ui = await startBtwFixture(dir);
+		const tray = only((await ui.ctl("tree", `${TRAY} .sf-tray-strip`)).nodes, "BTW tray card strip in the dock");
+		const composer = only((await ui.ctl("tree", COMPOSER)).nodes, "BTW dock composer");
+		expect(bottom(tray)).toBeLessThanOrEqual(composer.rect[1]);
+		const cards = (await ui.ctl("tree", CARD)).nodes ?? [];
+		expect(cards).toHaveLength(2);
+		expect(cards[0]!.text).toContain("Geometry thread");
+		expect(cards[1]!.text).toContain("Notes thread");
+		expect(cards[0]!.rect[0]).toBeLessThan(cards[1]!.rect[0]);
+		expect(cards[0]!.rect[1]).toBeCloseTo(cards[1]!.rect[1]);
+		expect(cards.every(card => card.rect[3] > 0 && bottom(card) <= composer.rect[1])).toBe(true);
+	},
+	35_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW activates a different thread by clicking its card or pressing Enter after an arrow key",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-open-");
+		await using ui = await startBtwFixture(dir);
+		const notes = only((await ui.ctl("tree", `${CARD}:nth-child(2)`)).nodes, "Notes thread card");
+		expect(notes.text).toContain("Notes thread");
+		await ui.click(notes);
+		await ui.visible(
+			MESSAGE,
+			node => node.text === "Notes thread saved answer.",
+			"Notes thread transcript after clicking its card",
+		);
+		await ui.ctl("key", "Left");
+		await ui.visible(
+			`${CARD}[aria-selected='true']`,
+			node => node.text?.includes("Geometry thread") === true,
+			"keyboard cursor on the first card without activating it",
+		);
+		expect((await ui.ctl("tree", MESSAGE)).nodes?.map(node => node.text)).toContain("Notes thread saved answer.");
+		await ui.ctl("key", "Enter");
+		await ui.visible(MESSAGE, node => node.text === "Geometry thread saved answer.", "first transcript after Enter");
+	},
+	35_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW creates a thread through the + next to the composer model chip",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-new-");
+		await using ui = await startBtwFixture(dir);
+		const add = only(
+			(await ui.ctl("tree", NEW_THREAD)).nodes?.filter(node => node.text?.trim() === "+"),
+			"+ new thread button in the composer bar",
+		);
+		const model = only(
+			(await ui.ctl("tree", `${COMPOSER} [data-role='omp.composer.model']`)).nodes,
+			"composer model chip",
+		);
+		expect(add.rect[0]).toBeGreaterThanOrEqual(model.rect[0] + model.rect[2]);
+		expect(add.rect[1]).toBeLessThan(bottom(model));
+		expect(bottom(add)).toBeGreaterThan(model.rect[1]);
+		await ui.click(add);
+		await ui.visible(
+			CARD,
+			node => node.text?.includes("Created thread 1") === true && node.text.includes("Current"),
+			"new thread selected in the tray",
+		);
+		expect((await ui.ctl("tree", CARD)).nodes).toHaveLength(3);
+	},
+	35_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW right-click Copy answer acts on the card's thread without selecting it",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-menu-");
+		await using ui = await startBtwFixture(dir);
+		const notes = only((await ui.ctl("tree", `${CARD}:nth-child(2)`)).nodes, "right-clickable Notes thread card");
+		await ui.click(notes, "right");
+		const copy = await ui.visible(
+			"[role='menuitem']",
+			node => node.text?.trim() === "Copy answer",
+			"card context menu's Copy answer",
+		);
+		await ui.click(copy);
+		const clipboard = Bun.file(dir.join("clipboard"));
+		expect(await fixtureOutput(clipboard, "right-clicked card's copied reply")).toBe("Notes thread saved answer.");
+		expect((await ui.ctl("tree", MESSAGE)).nodes?.map(node => node.text)).toContain("Geometry thread saved answer.");
+	},
+	35_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW swaps the tray for Threads / New / Close when Agents tray is disabled",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-settings-");
+		await using ui = await startBtwFixture(dir);
+		const fallbackButtons = () =>
+			ui
+				.ctl("tree", LEGACY_ACTIONS)
+				.then(reply =>
+					reply.nodes
+						?.filter(node => node.rect[2] > 0 && node.rect[3] > 0)
+						.flatMap(node => (node.text && ["Threads", "New", "Close"].includes(node.text) ? [node.text] : [])),
+				);
+		expect(await fallbackButtons()).toEqual([]);
+		only((await ui.ctl("tree", TRAY)).nodes, "BTW tray before disabling it");
+		await ui.ctl("prefs", "search", "Agents tray");
+		const toggle = only(
+			(await ui.ctl("tree", "button.pf-sw.on[role='switch']")).nodes,
+			"enabled Agents tray preference",
+		);
+		await ui.click(toggle);
+		await ui.ctl("prefs", "close");
+		await ui.visible(
+			LEGACY_ACTIONS,
+			node => node.text === "Threads",
+			"fallback Threads button after turning the tray off",
+		);
+		expect(await fallbackButtons()).toEqual(expect.arrayContaining(["Threads", "New", "Close"]));
+		expect((await ui.ctl("tree", TRAY)).nodes ?? []).toEqual([]);
+	},
+	35_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW MAIN is inert and Escape cancels a reply without creating a thread",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-escape-");
+		await using ui = await startBtwFixture(dir);
+		const main = only((await ui.ctl("tree", `${TRAY} .sf-tray-main`)).nodes, "inert MAIN label on the BTW tray");
+		expect(main.text?.toUpperCase()).toBe("MAIN");
+		expect(main.title ?? "").not.toMatch(/back to main/i);
+		await ui.click(main);
+		const field = only((await ui.ctl("tree", `${COMPOSER} .sf-editor`)).nodes, "BTW editor before Escape");
+		await ui.click(field);
+		await ui.visible(`${COMPOSER} .sf-editor.focused`, node => node.rect[3] > 0, "focused BTW editor");
+		await ui.ctl("key", "Escape");
+		const cancelled = Bun.file(dir.join("cancelled-thread"));
+		expect(await fixtureOutput(cancelled, "selected thread cancelled by Escape")).toBe("geometry");
+		const cards = (await ui.ctl("tree", CARD)).nodes ?? [];
+		expect(cards).toHaveLength(2);
+		expect(cards.some(node => node.text?.includes("Created thread"))).toBe(false);
+	},
+	35_000,
+);
+
+test.skipIf(skipWithoutTern)(
+	"real Tern BTW draws no Read-only label when a thread is selected",
+	async () => {
+		await using dir = await TempDir.create("@omp-tern-btw-label-");
+		await using ui = await startBtwFixture(dir);
+		const labels = (await ui.ctl("tree", ".sf-main .sf, .sf-dock .sf, .sf-layer .sf")).nodes ?? [];
+		expect(labels.filter(node => node.text === "Read-only" && node.rect[2] > 0 && node.rect[3] > 0)).toEqual([]);
+	},
+	35_000,
 );
