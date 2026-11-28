@@ -14,12 +14,14 @@ import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { AgentPaneDraft, mountAgentWorkspacePane } from "../../src/modes/agent-workspace-pane";
+import { InternalUrlRouter } from "../../src/internal-urls";
+import { mountAgentWorkspacePane } from "../../src/modes/agent-workspace-pane";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { SessionFocusController } from "../../src/modes/controllers/session-focus-controller";
 import { SessionStatusLine } from "../../src/modes/interactive/status-line";
 import type { InteractiveModeContext } from "../../src/modes/types";
 import { conversationPosition } from "../../src/modes/utils/conversation-position";
+import { AgentPaneDraft } from "../../src/modes/view-model/prompt/agent-pane-draft";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSessionEvent } from "../../src/session/agent-session-events";
@@ -320,6 +322,8 @@ describe("focused view of a worker-homed agent session", () => {
 		const remote = mirrorOf("W1");
 		const view = focusHarness();
 
+		// Before the first watch, the worker has not published the view's entry list.
+		expect((await InternalUrlRouter.instance().resolve("history://W1")).content).toContain("first question");
 		await view.controller.focusAgent("W1");
 		expect(view.controller.target).toBe(remote);
 		expect(view.statusSessions).toEqual([remote]);

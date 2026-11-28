@@ -164,7 +164,7 @@ export class NativeWorkspace {
 			}
 			entry.mount = mount;
 			const renderer = createRoot(dispose => {
-				const surfaces = new NativeSurfaces({ ...mount, title });
+				const surfaces = new NativeSurfaces({ ...mount, title, role: "omp.session" });
 				entry.stopRenderer = () => {
 					try {
 						surfaces.stop(false);

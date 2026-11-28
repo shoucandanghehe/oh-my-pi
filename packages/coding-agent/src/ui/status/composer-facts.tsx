@@ -187,6 +187,7 @@ export function composerFacts(props: {
 	readonly facts: Accessor<StatusFacts>;
 	/** `composer.bar`: what the bar shows, in order; {@link DEFAULT_COMPOSER_BAR} without it. */
 	readonly items?: Accessor<readonly ComposerBarItem[] | undefined>;
+	readonly clickable?: boolean;
 }): {
 	readonly context: JSXNode;
 	readonly extras: JSXNode;
@@ -202,6 +203,7 @@ export function composerFacts(props: {
 } {
 	const effective = computed(() => effectiveStatusSettings(props.settings()));
 	const items = computed(() => props.items?.() ?? DEFAULT_COMPOSER_BAR);
+	const clickable = props.clickable ?? true;
 	const dim = (spans: TspSpan[]) =>
 		props.facts().focusedAgentId ? spans.map(part => ({ ...part, s: part.s ? `${part.s} dim` : "dim" })) : spans;
 
@@ -224,7 +226,7 @@ export function composerFacts(props: {
 				spans: dim(view.spans),
 				...(view.icon !== undefined ? { icon: view.icon } : {}),
 				...(view.tone !== undefined ? { tone: view.tone } : {}),
-				...(action ? { actions: { click: action } } : {}),
+				...(clickable && action ? { actions: { click: action } } : {}),
 				...(view.motion ? { motion: view.motion } : {}),
 			});
 		});
@@ -330,7 +332,7 @@ export function composerFacts(props: {
 				label={() => meter().label}
 				total={() => meter().total}
 				title={() => meter().title}
-				actions={{ click: "status.context" }}
+				actions={clickable ? { click: "status.context" } : undefined}
 			/>
 		),
 		extras: (
@@ -367,7 +369,7 @@ export function composerFacts(props: {
 				spend={() => (cost() ? spendTotals(props.facts()) : undefined)}
 				wrap="none"
 				title={() => (cost() ? `Session cost ${cost()}` : undefined)}
-				actions={{ click: "status.cost" }}
+				actions={clickable ? { click: "status.cost" } : undefined}
 			/>
 		),
 		hostChips,
