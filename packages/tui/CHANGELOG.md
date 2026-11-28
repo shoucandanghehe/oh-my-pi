@@ -14,19 +14,20 @@
 - Added `MarkdownOptions.linkUrls` and `MarkdownLook.linkUrls` to hide the URL drawn after named links whose label is an OSC 8 hyperlink ([#13162](https://github.com/can1357/oh-my-pi/pull/13162) by [@pavel-kalmykov](https://github.com/pavel-kalmykov))
 - `ProcessTerminalDriver.setResizeScrollback()` and `FrameWriter.setResizeScrollback()` change the resize scrollback policy of a running driver ([#20845](https://github.com/can1357/oh-my-pi/issues/20845))
 - Added opt-in fullscreen terminal rendering: a scrollable transcript above a pinned dock, a draggable scrollbar, character/word/line selection and incremental search. The normal exit can append the transcript or keep the original screen ([#2040](https://github.com/can1357/oh-my-pi/issues/2040), building on [#2103](https://github.com/can1357/oh-my-pi/pull/2103) by [@shoucandanghehe](https://github.com/shoucandanghehe) and [#20766](https://github.com/can1357/oh-my-pi/pull/20766) by [@camjac251](https://github.com/camjac251))
-- Agent and BTW splits use the fullscreen renderer, with separate scrolling, selection, and search in each pane.
+- Agent and BTW split panes use the fullscreen renderer, with independent focus, scrolling, selection, and search.
 - Fullscreen selections copy logical text from the transcript, input, and HUD, and survive rewrapping. Right-click copies a selection or pastes into that pane's draft.
 - The fullscreen scrollbar shows sub-row positions and a clickable `▽` to return to live output.
-### Added
-
+- Drag a fullscreen pane to preview where it will dock. Automatic placement can reflow panes into a grid without losing their drafts or focus.
+- A fullscreen pane can keep a separate reading position for each transcript.
 - `TextEdit.paste` marks an edit that types a bracketed paste ([#20681](https://github.com/can1357/oh-my-pi/issues/20681))
 - `Host.requestFrame()` schedules a terminal frame even when nothing on screen changed ([#20704](https://github.com/can1357/oh-my-pi/pull/20704) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - `Host.contentInHistory(node)` reports whether the terminal acknowledged rows of a main node's own content in scrollback, not only the separator above it ([#20724](https://github.com/can1357/oh-my-pi/pull/20724) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Added `tool.gl` symbol across unicode, nerd, and ascii presets for the GitLab tool ([#20396](https://github.com/can1357/oh-my-pi/pull/20396) by [@asuffield](https://github.com/asuffield))
-- Added `MarkdownOptions.linkUrls` and `MarkdownLook.linkUrls` to control whether URLs are displayed after named OSC 8 hyperlinks.
-- Added `TextEdit.paste` to identify edits produced by bracketed paste operations.
-- Added `tool.gl` symbols to the Unicode, Nerd Font, and ASCII presets for the GitLab tool.
 - Terminal painters can attach one-shot marks to rows as they enter scrollback without re-emitting them on redraw.
+
+### Changed
+
+- Fullscreen terminal workspaces draw split dividers with heavy, accent-colored lines.
 
 ### Fixed
 
@@ -40,10 +41,10 @@
 - Fixed SIXEL and iTerm2 images overflowing rows, scrolling the terminal unexpectedly, or rendering incorrectly when they extend beyond the visible screen.
 - Fullscreen split panes display SIXEL, iTerm2 and direct Kitty images without painting over neighboring panes. Kitty images release their data when the last visible copy leaves fullscreen.
 - Fixed fast Vietnamese Telex input on Windows so characters are no longer dropped or duplicated.
-- Streaming code blocks now enter terminal scrollback as they move off screen, rather than waiting until the block is complete.
-- Reduced idle CPU usage on Windows after `/restart`.
-- Improved recovery from lost Tern surfaces and malformed TSP responses.
-- Typing in a Tern composer now remains responsive while an agent is streaming, even when Tern is slow to acknowledge frames.
+- Code blocks in a streaming reply now reach scrollback line by line as they scroll off screen, instead of staying out of reach until the block ends ([#13676](https://github.com/can1357/oh-my-pi/issues/13676), [#20561](https://github.com/can1357/oh-my-pi/pull/20561) by [@Frexxis](https://github.com/Frexxis))
+- Reduced idle CPU use on Windows after `/restart` ([#20518](https://github.com/can1357/oh-my-pi/pull/20518) by [@ethancawse](https://github.com/ethancawse)).
+- Reopened lost Tern surfaces on an `unknown surface` reply, stopped frames if the reopen was rejected, and kept recognizable broken TSP replies out of the editor ([#20550](https://github.com/can1357/oh-my-pi/issues/20550)).
+- Typing in a Tern composer keeps echoing while an agent streams, instead of stalling for seconds when Tern is slow to acknowledge frames ([#20463](https://github.com/can1357/oh-my-pi/pull/20463) by [@Xytronix](https://github.com/Xytronix)).
 - Clicks in Tern now show their effect while Tern is slow to acknowledge frames: an ask form you submit leaves the screen at once instead of staying with a Submit button that no longer responds.
 - Fixed inverse video styling leaking into padding and borders at wrapped line endings.
 - Fixed win32 input-mode key records being inserted as literal composer text in certain timing conditions.
@@ -55,28 +56,11 @@
 - Enabled kitty Unicode placeholder image rendering by default in Rex ([#19830](https://github.com/can1357/oh-my-pi/issues/19830))
 - Inline images inside tmux on terminals without Kitty Unicode placeholders (e.g. WezTerm) are no longer drawn at tmux's cursor; they use SIXEL when tmux renders it, else are skipped ([#19396](https://github.com/can1357/oh-my-pi/issues/19396))
 - Catppuccin, Rosé Pine, GitHub Dark and Celestial themes now draw composer and message text in their palette text color instead of the generic default ([#16374](https://github.com/can1357/oh-my-pi/issues/16374))
-### Added
-
-- Added an opt-in ANSI app viewport with split panes, independent focus and scrolling, and drag-to-dock controls.
-- ANSI transcripts show visible content first on open and resize, with a draggable scrollbar and a return-to-bottom control.
-- ANSI pane docking previews the moved content, and automatic placement can reflow panes into a grid while keeping their drafts and focus.
-- ANSI workspace surfaces can retain separate reading positions for different transcripts in the same pane.
-
-### Fixed
-
-- Code blocks in a streaming reply now reach scrollback line by line as they scroll off screen, instead of staying out of reach until the block ends ([#13676](https://github.com/can1357/oh-my-pi/issues/13676), [#20561](https://github.com/can1357/oh-my-pi/pull/20561) by [@Frexxis](https://github.com/Frexxis))
-- Reduced idle CPU use on Windows after `/restart` ([#20518](https://github.com/can1357/oh-my-pi/pull/20518) by [@ethancawse](https://github.com/ethancawse)).
-- Reopened lost Tern surfaces on an `unknown surface` reply, stopped frames if the reopen was rejected, and kept recognizable broken TSP replies out of the editor ([#20550](https://github.com/can1357/oh-my-pi/issues/20550)).
-- Typing in a Tern composer keeps echoing while an agent streams, instead of stalling for seconds when Tern is slow to acknowledge frames. ([#20463](https://github.com/can1357/oh-my-pi/pull/20463) by [@Xytronix](https://github.com/Xytronix))
 - Saved device calls retain their text and attachments when terminal transcripts reopen.
 - Native Windows consoles batch input to keep large pastes responsive ([#19783](https://github.com/can1357/oh-my-pi/issues/19783)).
-- Kitty input preserves IME text commits, and the ANSI viewport preserves pane-local selections and clipboard targets.
-- In the ANSI viewport, Ctrl+C copies the selection before editing the draft, soft wraps copy as plain text, and multi-click and edge drag selections work across the transcript and fixed controls.
+- Kitty input preserves IME text commits, and fullscreen split panes preserve pane-local selections and clipboard targets.
+- In fullscreen, Ctrl+C copies the selection before editing the draft, soft wraps copy as plain text, and multi-click and edge drag selections work across the transcript and fixed controls.
 - File and image links from OMP running in WSL open in Windows Tern.
-
-### Changed
-
-- Fullscreen terminal workspaces draw split dividers with heavy, accent-colored lines.
 
 ## [19.2.1] - 2026-11-25
 

@@ -4,9 +4,9 @@
 
 ### Added
 
-- Added a `gitlab` tool renderer for shared sessions and HTML exports.
+- Added a `gitlab` tool renderer for shared sessions and HTML exports ([#20396](https://github.com/can1357/oh-my-pi/pull/20396) by [@asuffield](https://github.com/asuffield)).
 - Shared-session and HTML-exported edit cards now display cross-worktree edit notices when an edit modifies a sibling Git worktree ([#20823](https://github.com/can1357/oh-my-pi/pull/20823) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
-### Changed
+
 ### Fixed
 
 - Live transcripts apply branch-local context revisions while retaining the original session history.

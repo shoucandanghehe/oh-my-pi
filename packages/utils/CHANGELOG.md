@@ -5,14 +5,17 @@
 ### Breaking Changes
 
 - Removed the unused `getToolsDir()` export; custom tool discovery is unchanged.
+- `getWorktreeDir` now takes the owning operation's working directory first: `getWorktreeDir(cwd, segment)`.
 - `@oh-my-pi/pi-utils/chalk` detects color on first use instead of at import. Use `detectColorLevel(process.env, Boolean(stream.isTTY))` in place of the `supportsColor` and `supportsColorStderr` exports.
 
 ### Added
 
 - Added `getBunStubDir()` to expose the cache directory used for the `bun` executable stub in compiled applications.
 
-- Removed the unused `getToolsDir()` export. Custom tool discovery is unchanged.
-- Pass the owning operation's cwd to `getWorktreesDir(cwd)` or `getWorktreeDir(cwd, segment)` to resolve relative storage.
+### Changed
+
+- `getWorktreesDir(cwd)` resolves relative worktree storage against the supplied working directory; without one, only absolute overrides apply.
+
 ### Fixed
 
 - Startup timings now show elapsed wall time from Bun’s process clock, distinguish overlapping and unfinished spans, and report optional module reads and evaluations separately instead of attributing loader gaps to modules.
