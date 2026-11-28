@@ -59,14 +59,15 @@ export class RemoteTerminal implements TerminalDriver {
 				break;
 			case "input": {
 				const event = message.event;
-				if (this.#earlyInput && (event.type === "key" || event.type === "paste")) this.#earlyInput.push(event);
-				else this.#deliver(event);
+				if (this.#earlyInput && (event.type === "key" || event.type === "paste" || event.type === "focus")) {
+					this.#earlyInput.push(event);
+				} else this.#deliver(event);
 				break;
 			}
 		}
 	}
 
-	/** Deliver startup keys and pastes only after the destination surface subscribes. */
+	/** Deliver startup input only after the destination surface subscribes. */
 	releaseInput(): void {
 		const early = this.#earlyInput;
 		this.#earlyInput = undefined;

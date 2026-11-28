@@ -29,12 +29,13 @@ import {
 	onCleanup,
 	read,
 	type Reactive,
+	type ScrollRequest,
 	signal,
 } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { unstyledText } from "@oh-my-pi/pi-tui/text/styled-spans";
-import { wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
 import type { HookSelectorSlider } from "../../../modes/view-model/overlays/hook-selector";
 import { fuzzyFilter } from "../../../utils/fuzzy";
@@ -44,9 +45,9 @@ import type { HookLookOption, HookLookTerm } from "../../styles/pickers/hook";
 import { editSearchLine, type LineState } from "../settings/line-edit";
 import { menuCoerce, menuMove } from "./menu";
 import { closeAction, PICKER_KEY, pickerAction } from "./select-sheet";
-import { confirmKbd } from "../../keys/hints";
+import { actionKbd, confirmKbd } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
-import { ActionButton } from "../panels/common";
+import { ActionButton, KeycapHints } from "../panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 
@@ -90,6 +91,8 @@ export interface HookSelectorProps {
 	readonly inline?: boolean;
 	/** A yes/no question: the card asks it with its options as the action bar's buttons, no list. */
 	readonly confirm?: boolean;
+	/** Keep long inline details scrollable without pushing the choices out of the dock. */
+	readonly detailViewportRows?: number;
 	/** Milliseconds until the highlighted option is selected (restarted by every key). */
 	readonly timeout?: number;
 	onTimeout?(): void;
@@ -114,7 +117,10 @@ function normalize(option: HookSelectorOptionInput): HookSelectorOption {
 export function HookSelector(props: HookSelectorProps): JSXNode {
 	const options = props.options.map(normalize);
 	const initialTitle = read(props.title);
-	const [heading = "", ...details] = unstyledText(initialTitle).split(/\r?\n/);
+	const [heading = "", ...titleDetails] = unstyledText(initialTitle).split(/\r?\n/);
+	const detailViewportRows = props.inline ? props.detailViewportRows : undefined;
+	const details = detailViewportRows === undefined ? titleDetails : titleDetails.map(line => replaceTabs(line));
+	const detailScroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const detailPage = signal(0);
 	let lastPage = 0;
 	let detailWidth = 0;
@@ -126,6 +132,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			detailWidth = width;
 			detailRows = details.flatMap(line => (line ? wrap(line, width) : [""]));
 		}
+		budget = Math.min(budget, detailViewportRows ?? Infinity);
 		const size = Math.max(1, detailRows.length > budget ? budget - 1 : budget);
 		lastPage = Math.max(0, Math.ceil(detailRows.length / size) - 1);
 		const page = Math.min(detailPage(), lastPage);
@@ -253,6 +260,10 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 				detailPage.set(
 					Math.max(0, Math.min(lastPage, Math.min(detailPage(), lastPage) + (nav === "pageUp" ? -1 : 1))),
 				);
+				if (detailViewportRows !== undefined && details.length > 0) {
+					const by = nav === "pageUp" ? "page-up" : "page-down";
+					detailScroll.update(previous => ({ by, n: previous.n + 1 }));
+				}
 				return true;
 			case "up":
 				cursor.set(menuMove(visible().length, cursor(), -1, isDisabled));
@@ -408,9 +419,18 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 						</row>
 					)}
 				</row>
-				{details.length > 0 && (
-					<text key="detail" role="omp.hook-select.detail" spans={[{ t: details.join("\n") }]} wrap="word" />
-				)}
+				{details.length > 0 &&
+					(detailViewportRows !== undefined ? (
+						<list key="detail-scroll" max={{ lines: detailViewportRows }}>
+							<col key="detail" scroll={detailScroll}>
+								{details.map((line, index) => (
+									<text key={String(index)} spans={[{ t: line || " ", s: "accent" }]} wrap="word" />
+								))}
+							</col>
+						</list>
+					) : (
+						<text key="detail" role="omp.hook-select.detail" spans={[{ t: details.join("\n") }]} wrap="word" />
+					))}
 			</col>
 			{slider?.caption && <text key="slider-caption" spans={[{ t: stripEscapes(slider.caption), s: "dim" }]} />}
 			{slider && (
@@ -459,6 +479,17 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 					<text key="search" spans={[{ t: "Search: ", s: "dim" }, { t: search().text }]} wrap="none" />
 				) : null
 			}
+			{detailViewportRows !== undefined && details.length > 0 && props.helpText === undefined && (
+				<KeycapHints
+					nodeKey="hints"
+					hints={() => [
+						{
+							keys: [actionKbd("tui.select.pageUp", "pageUp"), actionKbd("tui.select.pageDown", "pageDown")],
+							label: "details",
+						},
+					]}
+				/>
+			)}
 			{(props.confirm || props.helpText !== undefined) && (
 				<row key="actions" role="omp.actions" align="center" gap="sm">
 					{props.helpText !== undefined && (

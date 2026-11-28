@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
@@ -32,7 +32,7 @@ it("reopens two independent child journals with their own drafts, frozen snapsho
 	const main = new AgentSession({
 		agent: new Agent({ initialState: { model, systemPrompt: ["Main instructions"] }, promptCacheKey: "main-cache" }),
 		sessionManager: SessionManager.inMemory(cwd),
-		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "title.generator": "tiny" }),
 		modelRegistry: registry,
 		sideStreamFn: mock.stream,
 	});
@@ -53,20 +53,36 @@ it("reopens two independent child journals with their own drafts, frozen snapsho
 				sessionManager: store.getSessionManager(key),
 				onSessionClosed: closed => store.adoptClosedSession(key, closed),
 			}),
+			getAnchorLeafId: () => main.sessionManager.getLeafId(),
 			nextKey: () => `topic-${++keySequence}`,
 			now: () => keySequence,
 		});
 	}
 	try {
 		manager = await openWorkspace();
+		const first = manager.createChild("", "draft-anchor", modelRef);
+		manager.setDraft(first, "first question");
+		await manager.session(first);
+		await manager.dispose();
+		manager = await openWorkspace();
+		expect(manager.thread(first)?.draft).toBe("first question");
+		const draftSession = await manager.session(first);
+		const generatedTitle = "Review the frozen context";
+		const generateTitle = vi.spyOn(draftSession, "generateTitle").mockResolvedValue(generatedTitle);
+		const named = Promise.withResolvers<void>();
+		const detachName = draftSession.sessionManager.onSessionNameChanged(named.resolve);
 		const initial = { role: "user", content: "Main snapshot one", timestamp: 1 } as const;
+		const firstAnchor = main.sessionManager.appendMessage(initial);
 		main.agent.replaceMessages([initial, createAssistantMessage("Main response")]);
-		const first = manager.createChild("first question", "main-anchor-1", modelRef, "First");
+		await manager.prompt(first, "first question");
+		await named.promise;
+		detachName();
+		expect(generateTitle).toHaveBeenCalledWith("first question");
+		generateTitle.mockRestore();
 		const secondMain = { role: "user", content: "Main snapshot two", timestamp: 3 } as const;
 		main.agent.replaceMessages([initial, createAssistantMessage("Main response"), secondMain]);
 		const second = manager.createChild("another question", "main-anchor-2", modelRef, "Second");
 		const mainMessages = structuredClone(main.messages);
-		await manager.prompt(first, "first question");
 		await manager.prompt(second, "another question");
 		manager.setDraft(first, "draft for first");
 		manager.setDraft(second, "draft for second");
@@ -74,9 +90,10 @@ it("reopens two independent child journals with their own drafts, frozen snapsho
 		await manager.dispose();
 		manager = await openWorkspace();
 		expect(manager.children.map(thread => [thread.title, thread.draft, thread.unread])).toEqual([
-			["First", "draft for first", 0],
+			[generatedTitle, "draft for first", 0],
 			["Second", "draft for second", 1],
 		]);
+		expect(manager.thread(first)?.anchorLeafId).toBe(firstAnchor);
 		const child = await manager.session(first);
 		expect(child).not.toBe(main);
 		await manager.prompt(first, "follow-up question");
@@ -96,6 +113,10 @@ it("reopens two independent child journals with their own drafts, frozen snapsho
 		expect(followUp?.options?.sessionId).toBe(call1?.options?.sessionId);
 		expect(followUp?.options?.parentSessionId).toBe(main.sessionId);
 		expect(followUp?.options?.promptCacheKey).toBe("main-cache");
+		expect(call1?.context.messages.flatMap(message => userText(message) ?? [])).toEqual([
+			"Main snapshot one",
+			"first question",
+		]);
 		const followUpUsers = followUp?.context.messages.flatMap(message => userText(message) ?? []);
 		expect(followUpUsers).toContain("Main snapshot one");
 		expect(followUpUsers).not.toContain("Main snapshot two");

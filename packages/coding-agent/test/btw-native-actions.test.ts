@@ -3,6 +3,7 @@ import { signal } from "@oh-my-pi/pi-tui";
 import { NativeSurfaces, TspConnection } from "@oh-my-pi/pi-tui/native/index";
 import { FakeTern, ManualClock } from "../../tui/test/native/fake-tern";
 import { KeybindingsManager } from "../src/config/keybindings/keybindings";
+import { Settings } from "../src/config/settings";
 import { BtwThread } from "../src/session/btw-manager";
 import { EphemeralConversation, type EphemeralConversationTurn } from "../src/session/ephemeral-conversation";
 import { SessionManager } from "../src/session/session-manager";
@@ -42,6 +43,7 @@ async function mount(threads: readonly BtwThread[]) {
 	const copied: string[] = [];
 	const pane = new BtwConversationPane({
 		cwd: process.cwd(),
+		settings: Settings.isolated(),
 		rows: () => tern.rows,
 		columns: () => tern.columns,
 		nativeSupports: kind => connection.supports(kind),
@@ -150,6 +152,27 @@ test("BTW transcript copies individual prompts, answers and errors and retries t
 		ui.key("f5");
 		expect(ui.copied).toEqual(["A first question", answer, failure]);
 		expect(ui.retried).toEqual(["failed topic", "other topic"]);
+	} finally {
+		ui.close();
+	}
+});
+
+test("BTW displays the saved rich prompt and copies its readable text", async () => {
+	const thread = topic("rich prompt");
+	thread.conversation.sessionManager.appendMessage({
+		role: "user",
+		content: "Different provider projection",
+		richText: ["Inspect ", { type: "paste", n: 1, wrapped: true, content: "saved attachment text" }],
+		timestamp: 1,
+	});
+	const ui = await mount([thread]);
+	try {
+		const markdown = [...ui.doc.nodes.values()].find(node => node.k === "md");
+		expect(markdown?.p.text).toStartWith("Inspect ");
+		expect(markdown?.p.marks).toEqual([expect.objectContaining({ from: 8 })]);
+		expect(markdown?.p.text).not.toContain("saved attachment text");
+		ui.act("copy-message");
+		expect(ui.copied).toEqual(["Inspect saved attachment text"]);
 	} finally {
 		ui.close();
 	}

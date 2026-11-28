@@ -37,6 +37,7 @@ export async function runNativePaneRelay(endpoint: string): Promise<void> {
 			.start()
 			.then(() => {
 				if (stopping) return;
+				driver.setMouse("off", true);
 				const { columns, rows, capabilities } = driver;
 				ready = true;
 				send({ type: "ready", state: { columns, rows, capabilities } });

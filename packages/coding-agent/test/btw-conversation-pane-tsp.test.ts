@@ -4,6 +4,7 @@ import { NativeSurfaces, TspConnection } from "@oh-my-pi/pi-tui/native/index";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { FakeTern, ManualClock } from "../../tui/test/native/fake-tern";
 import { KeybindingsManager } from "../src/config/keybindings/keybindings";
+import { Settings } from "../src/config/settings";
 import { BtwThread } from "../src/session/btw-manager";
 import { EphemeralConversation } from "../src/session/ephemeral-conversation";
 import { SessionManager } from "../src/session/session-manager";
@@ -48,6 +49,7 @@ async function mount(threads: readonly BtwThread[]) {
 	const submission = Promise.withResolvers<void>();
 	const pane = new BtwConversationPane({
 		cwd: process.cwd(),
+		settings: Settings.isolated(),
 		rows: () => tern.rows,
 		columns: () => tern.columns,
 		nativeSupports: kind => (kind === "scroll" ? connection.hasFeature(kind) : connection.supports(kind)),
@@ -241,7 +243,7 @@ test("BTW submits a topic-relative image before the intervening key and Enter", 
 			key: "image",
 			mode: "steer",
 			draft: {
-				text: "[Image #1] x",
+				text: `<IMG id="1" path="${image}"/> x`,
 				images: [expect.objectContaining({ type: "image", mimeType: "image/png", data: PIXEL })],
 				imageLinks: [image],
 			},

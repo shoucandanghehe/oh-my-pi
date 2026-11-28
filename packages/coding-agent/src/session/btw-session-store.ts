@@ -22,7 +22,7 @@ const eventSchema = type({
 	title: "string",
 	"titleExplicit?": "boolean | undefined",
 	createdAt: "number",
-	anchorLeafId: "string",
+	anchorLeafId: "string | null",
 	model: { provider: "string", id: "string" },
 })
 	.or({ ...eventBase, op: "'title'", title: "string" })
@@ -222,7 +222,7 @@ export class BtwSessionStore {
 					agentIds: [MAIN_AGENT_ID],
 					...(!recorded
 						? {
-								pendingPrompt: { text: request.input, images: request.images, attribution: "agent" },
+								pendingPrompt: { text: request.input, images: request.images, attribution: "user" },
 							}
 						: {}),
 				});
@@ -254,7 +254,7 @@ export class BtwSessionStore {
 					: undefined);
 			records.push({
 				key,
-				title: metadata.title,
+				title: manager.getSessionName() ?? metadata.title,
 				titleExplicit: metadata.create.titleExplicit,
 				createdAt: metadata.create.createdAt,
 				anchorLeafId: metadata.create.anchorLeafId,
