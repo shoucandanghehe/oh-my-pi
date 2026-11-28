@@ -633,6 +633,8 @@ bun dev
 
 `bun setup` installs Bun workspaces and builds `@oh-my-pi/pi-natives`. Re-run `bun run build:native` after changing Rust crates or `packages/natives`.
 
+After rebasing, run `bun run test:fork` for the same regression suites as [Fork checks](.github/workflows/fork-checks.yml). `bun run test:fork --dry-run` lists the suites and checks that their files are still present. For native desktop interactions, run `bun run test:tern` with Tern on `PATH`.
+
 Nix users get the pinned Bun and Rust toolchains plus all native build dependencies:
 
 ```sh

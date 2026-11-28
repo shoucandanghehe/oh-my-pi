@@ -9,6 +9,7 @@ type Mode =
 	| "all"
 	| "local"
 	| "local-ts"
+	| "fork"
 	| "workspace"
 	| "native"
 	| "coding-agent-singleton"
@@ -55,6 +56,7 @@ const validModes: Record<Mode, true> = {
 	all: true,
 	local: true,
 	"local-ts": true,
+	fork: true,
 	workspace: true,
 	native: true,
 	"coding-agent-singleton": true,
@@ -556,8 +558,94 @@ async function codingAgentTestCommands(bucket: CodingAgentBucket): Promise<TestC
 	});
 }
 
+// Pin the regression files: bun test silently ignores a missing path when
+// another path in the same invocation still matches after a rebase.
+const forkSuites: [label: string, cwd: string, ...files: string[]][] = [
+	["Codex transport and replay", "packages/agent", "remote-compaction.test.ts"],
+	["Media discovery", "packages/catalog", "media-capability-policy.test.ts"],
+	["Media transport", "packages/ai", "media-input.test.ts", "openai-completions-tool-result-images.test.ts"],
+	["Fullscreen", "packages/tui", "term/workspace.test.tsx", "term/fullscreen-screen.test.tsx"],
+	[
+		"Codex settings, approvals and RPC",
+		codingAgentCwd,
+		"settings-stream-fn.test.ts",
+		"task/structured-subagent.test.ts",
+		"rpc-wire/generated.test.ts",
+		"rpc-queued-message.test.ts",
+	],
+	[
+		"Turn admission and compaction",
+		codingAgentCwd,
+		"agent-session-compaction-cancellation.test.ts",
+		"agent-session-auto-compaction-queue.test.ts",
+		"agent-session-prompt-abort-race.test.ts",
+		"agent-session-prompt-dispatch-race.test.ts",
+		"compaction-speculation.test.ts",
+		"session-maintenance-compaction-cache-key.test.ts",
+	],
+	[
+		"Branch and pause recovery",
+		codingAgentCwd,
+		"agent-session-pause-resume.test.ts",
+		"agent-session-sleep-mode.test.ts",
+		"agent-session-btw-branch.test.ts",
+		"collab/host-compaction-guest-sync.test.ts",
+	],
+	[
+		"Pane input and queues",
+		codingAgentCwd,
+		"agent-workspace-pane.test.ts",
+		"ui-helpers-pending-bar.test.ts",
+		"input-controller-input-events.test.ts",
+		"input-controller-enhanced-paste-order.test.ts",
+		"input-controller-paste-burst.test.ts",
+	],
+	[
+		"BTW threads",
+		codingAgentCwd,
+		"modes/controllers/btw-controller.test.ts",
+		"session/btw-manager.test.ts",
+		"btw-readonly-tools.test.ts",
+		"btw-follow-up.test.ts",
+	],
+	[
+		"Side transcripts",
+		codingAgentCwd,
+		"btw-tray-tsp.test.ts",
+		"btw-conversation-pane-tsp.test.ts",
+		"side-transcript-render.test.tsx",
+	],
+	[
+		"Rewind",
+		codingAgentCwd,
+		"rewind-page-native.test.ts",
+		"rewind-selector.test.ts",
+		"rewind-sibling-variants.test.ts",
+		"selector-controller-tree-summary.test.ts",
+	],
+	[
+		"Attachment delivery",
+		codingAgentCwd,
+		"agent-session-file-mention-vision.test.ts",
+		"agent-session-image-description-model-switch.test.ts",
+		"sdk-wire-stripped-images.test.ts",
+		"agent-session-video-attachment.test.ts",
+		"session/provider-image-budget.test.ts",
+	],
+	["Worktree isolation", codingAgentCwd, "task/worktree.test.ts"],
+	["Tool contracts", codingAgentCwd, "tools/grep-pagination.test.ts", "tools/proc-service.test.ts"],
+];
+
 async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 	switch (mode) {
+		case "fork":
+			return Promise.all(
+				forkSuites.map(async ([label, cwd, ...files]) => {
+					const paths = files.map(file => `./test/${file}`);
+					for (const file of paths) await fs.access(path.join(repoRoot, cwd, file));
+					return { label, cwd, command: ["bun", "test", ...onlyFailuresArgs, ...paths], parallel: 1 };
+				}),
+			);
 		case "workspace":
 			return fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8));
 		case "native":
