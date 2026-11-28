@@ -11,7 +11,7 @@ rust_library(
     name = "builtins",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
-    compile_data = glob([
+    compile_data = ["src/perl/charnames.zst"] + glob([
         "src/*.txt",
         # The `file` magic database and rule order.
         "src/file/magic*",
