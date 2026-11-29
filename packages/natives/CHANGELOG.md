@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed in-project worktrees recursively copying their own storage directory.
+- Read the requested page content from Read the Docs and preserve its documentation structure.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

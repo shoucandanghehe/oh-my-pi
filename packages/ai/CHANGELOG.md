@@ -5,6 +5,11 @@
 ### Added
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
+- Unified stream options can request or omit a visible reasoning summary on supported OpenAI, Azure OpenAI, and Codex routes independently of reasoning effort.
+- Added route-resolved audio and video input with early errors for unsupported attachments and wire encodings for OpenAI, OpenAI-compatible video ([#12443](https://github.com/can1357/oh-my-pi/pull/12443) by [@LaelLuo](https://github.com/LaelLuo)), and Google.
+- Added multipart image editing for OpenAI-compatible proxies that require uploads, including Codex image models.
+- Added `preferWebsockets: "only"` for Codex streaming and streamed compaction. Connection failures and busy session sockets no longer fall back to SSE in this mode.
+- Supported GPT-6 Responses and Codex sessions keep prior tool declarations when tools are added or temporarily disabled.
 
 ### Changed
 
@@ -16,6 +21,11 @@
 - Fixed the OpenAI-compatible Responses gateway's `response.completed` output using different item IDs than the streamed `response.output_item.done` events.
 - Fixed OpenRouter side requests (composer predictions, idle recaps) missing the conversation's prompt cache: they now send the parent conversation's `session_id`, so sticky routing reaches the cache-warm provider ([#22582](https://github.com/can1357/oh-my-pi/pull/22582) by [@serverinspector](https://github.com/serverinspector)).
 - Fixed completed streaming text blocks appearing cut off when secrets are configured and the provider pauses before its next event ([#22608](https://github.com/can1357/oh-my-pi/issues/22608)).
+- Codex can prepare a summary in the background while the live turn continues over WebSocket with its existing cache key and incremental history.
+- Chat Completions, Gemini and Vertex validate media on the model route used for the request, including remapped reasoning levels and disabled reasoning.
+- Tool images follow the route's tool-result capabilities independently of user images. Chat Completions keeps image-only tool text empty when sending the image.
+- Native judgments honor credential reset deadlines and `Retry-After` while remaining cancellable ([#14970](https://github.com/can1357/oh-my-pi/issues/14970)).
+- OpenAI and Azure OpenAI Responses requests can ask for reasoning summaries without overriding the model’s default reasoning effort.
 
 ## [19.5.1] - 2026-12-11
 

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `getWorktreeDir` now takes the owning operation's working directory first: `getWorktreeDir(cwd, segment)`.
+
+### Changed
+
+- `getWorktreesDir(cwd)` resolves relative worktree storage against the supplied working directory; without one, only absolute overrides apply.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
