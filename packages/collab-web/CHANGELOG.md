@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Image tool cards show natural-language prompts, reference paths and native generation settings alongside previews.
+
+### Fixed
+
+- Live transcripts apply branch-local context revisions while retaining the original session history.
+- Joining or following a rewound session now shows the host’s selected branch.
+
 ## [19.9.0] - 2026-12-29
 
 ### Changed

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added isolated child loops that can reuse their parent's exact tool snapshot or extend its tool prefix while enforcing their own permissions.
+- Added a process-wide pause barrier at model-call boundaries and durable shutdown for parked loops.
+- Added route-resolved audio and video validation for turns, tool results, and remote compaction.
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed
