@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- `EditFileOutcome.status` identifies partially applied edits. Transcript scans expose recorded edit outcomes and separate partial counts.
+- Receive a remote WebRTC microphone as 16 kHz mono `Float32Array` samples with `WebRtcAudioReceiver`, without opening local audio devices.
+
+### Fixed
+
+- Fixed in-project worktrees recursively copying their own storage directory.
+- Read the requested page content from Read the Docs and preserve its documentation structure.
+
 ## [19.8.1] - 2026-12-18
 
 ### Added

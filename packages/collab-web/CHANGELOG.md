@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Live transcripts apply branch-local context revisions while retaining the original session history.
+- Joining or following a rewound session now shows the host’s selected branch.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

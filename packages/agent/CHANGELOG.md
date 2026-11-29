@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added isolated child loops that can advertise their parent's tool catalog for cache reuse while enforcing their own tool permissions.
+- Added a process-wide pause barrier at model-call boundaries and durable shutdown for parked loops.
+- Added route-resolved audio and video validation for turns, tool results, and remote compaction.
+
+### Fixed
+
+- Compaction and branch summaries now track landed files from freeform edits, including partial changes and renames.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

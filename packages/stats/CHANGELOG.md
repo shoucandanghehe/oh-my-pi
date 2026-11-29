@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Compare local session costs and request distributions by workload, including tool activity before and after compaction, with `omp stats audit`.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

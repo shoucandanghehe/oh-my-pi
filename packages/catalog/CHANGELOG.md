@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `Model.promptCachePersistent` to override the endpoint's default prompt-cache lifetime policy.
+- Enabled mid-conversation tool updates by default for supported GPT-6 Responses and Codex models. Set `compat.supportsMidConversationToolChanges: false` for incompatible endpoints (based on [#18520](https://github.com/can1357/oh-my-pi/pull/18520) by [@Delije4](https://github.com/Delije4)).
+- Added vendor and route-specific audio/video capabilities for prompts and tool results ([#12443](https://github.com/can1357/oh-my-pi/pull/12443) by [@LaelLuo](https://github.com/LaelLuo)).
+- Added Codex GPT Image 2.5 and 2.6 generation and editing models.
+
+### Fixed
+
+- Refreshing model discovery updates media support for the reported route and discards stale capability data when the endpoint changes.
+- Preserved GPT-6.2 reasoning across routine tool-result pruning ([#19721](https://github.com/can1357/oh-my-pi/issues/19721)).
+- Chutes, Inception, CoralBricks and Cursor now pick up changes to image support from live model discovery, including when a bundled model already has an older capability list.
+- ai& models keep their documented display names when live discovery omits a name.
+
 ## [19.8.2] - 2026-12-18
 
 ### Breaking Changes

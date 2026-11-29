@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Added
+
+- Unified stream options can request or omit a visible reasoning summary on supported OpenAI, Azure OpenAI, and Codex routes independently of reasoning effort.
+- Added route-resolved audio and video input with early errors for unsupported attachments and wire encodings for OpenAI, OpenAI-compatible video ([#12443](https://github.com/can1357/oh-my-pi/pull/12443) by [@LaelLuo](https://github.com/LaelLuo)), and Google.
+- Added multipart image editing for OpenAI-compatible proxies that require uploads, including Codex image models.
+- Added `preferWebsockets: "only"` for Codex streaming and streamed compaction. Connection failures and busy session sockets no longer fall back to SSE in this mode.
+- Supported GPT-6 Responses and Codex sessions keep prior tool declarations when tools are added or temporarily disabled.
+
+### Fixed
+
+- Codex sessions keep recent recordings and omit older audio when repeated reads exceed the combined audio limit ([#7](https://github.com/shoucandanghehe/oh-my-pi/issues/7)).
+- Codex can prepare a summary in the background while the live turn continues over WebSocket with its existing cache key and incremental history.
+- Chat Completions, Gemini and Vertex validate media on the model route used for the request, including remapped reasoning levels and disabled reasoning.
+- Tool images follow the route's tool-result capabilities independently of user images. Chat Completions keeps image-only tool text empty when sending the image.
+- Native judgments honor credential reset deadlines and `Retry-After` while remaining cancellable ([#14970](https://github.com/can1357/oh-my-pi/issues/14970)).
+- OpenAI and Azure OpenAI Responses requests can ask for reasoning summaries without overriding the model’s default reasoning effort.
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
