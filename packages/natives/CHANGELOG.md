@@ -2,10 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- `EditFileOutcome.status` identifies partially applied edits. Transcript scans expose recorded edit outcomes and separate partial counts.
+- Receive a remote WebRTC microphone as 16 kHz mono `Float32Array` samples with `WebRtcAudioReceiver`, without opening local audio devices.
+
 ### Fixed
 
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
+- Terminating a worker now closes its active IPC connections so peers can release their resources.
+- Fixed in-project worktrees recursively copying their own storage directory.
+- Read the requested page content from Read the Docs and preserve its documentation structure.
 
 ## [19.8.13] - 2026-12-24
 

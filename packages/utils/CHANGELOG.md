@@ -2,10 +2,17 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `getWorktreeDir` now takes the owning operation's working directory first: `getWorktreeDir(cwd, segment)`.
 
 ### Added
 
 - Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+
+### Changed
+
+- `getWorktreesDir(cwd)` resolves relative worktree storage against the supplied working directory; without one, only absolute overrides apply.
 
 ## [19.8.13] - 2026-12-24
 

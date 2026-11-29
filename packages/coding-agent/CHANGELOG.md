@@ -2,6 +2,79 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `generate_image` now takes one `prompt`, `input` paths or data URLs, and native `size` instead of structured subject fields, input objects, and `image_size`. Provider failures stop the request before switching models.
+- Enable the terminal split workspace with `tui.screen: fullscreen` instead of `PI_TUI_RENDER_BACKEND=app-viewport`; by default, only Main’s transcript is written to terminal scrollback on exit.
+
+### Added
+
+- `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
+- Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
+- The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Use `/model lock` and `/model unlock` or the Tern model picker to pin all model calls, including subagents and background work, to the current model for this session and its resumes.
+- Discover image models with `generate_image --models`, inspect options with `--info`, edit `attachment://` originals with masks, and save originals with matching file extensions while reviewing smaller previews.
+- Generate 4K graphics, animated GIFs and SVGs with GPT Image 2.6, or use Nano Banana 3 for 8K upscaling, layers, cutouts, dense maps and grounded rendering. `--info` distinguishes subscription and API controls.
+- Map a catalog model to a proxy-specific wire name with `modelOverrides.<id>.requestModelId`.
+- Apple Silicon users can install the precompiled [Snapshot Bun package](https://github.com/shoucandanghehe/oh-my-pi/releases/download/app-viewport-backend/omp-app-viewport-darwin-arm64.tgz) without building OMP locally.
+- Use `/shake audio` to free audio input budget while keeping source files, time ranges and analysis, even after resuming the session.
+- In Tern, hover over **Send** or **Stop** to reveal **T** for dictation and the microphone for sending or attaching recordings from the host or a remote viewer.
+- GPT-6.3 Astra on Codex can inspect video attachments and local recordings with `video_view`, decoding timestamped frames and audio locally with FFmpeg.
+- OMP now reduces uploads for recordings, voice messages and video audio with mono AAC up to 24 kHz and 128 kbps, keeping compatible smaller recordings intact.
+- `read` can inspect audio metadata with `clip.mp3:info` and listen to specific intervals such as `clip.mp3:30s-60s` or `clip.mp3:5m-`.
+- Codex V2 compaction now carries open todos, recent file changes, command outcomes and running job IDs into the next request, including after resume.
+- Run `omp stats audit --since 7d` for an offline breakdown of turn costs, cache reuse, prediction acceptance, compaction, waits and tool retries. Use `--json` for comparisons.
+- Use `wait` with `untilEvent: true` to skip idle snapshots for a single job or service wait while keeping live progress, output alerts and interrupts.
+- Edits report `success`, `partial`, or `failed` in result details. Inspect `editStatus` in `archive.calls()` and partial edit counts in `archive.stats()`.
+- Set `promptCachePersistent: true` on a provider or model in `models.yml` to skip idle compaction and cache refreshes on gateways with persistent prompt caching.
+- Set `openaiReasoningSummary` to control visible reasoning summaries on supported OpenAI, Azure OpenAI, and Codex routes ([#8006](https://github.com/can1357/oh-my-pi/issues/8006)).
+- Use `/memory off` and `/memory on` to control built-in memory for the current session, including after resume. Turns recorded while memory is off are excluded from automatic retention.
+- Set `memory.disabledModels` to pause built-in memory automatically whenever a listed model is active.
+- Narrow Hindsight `recall` by mention time, project or global scope and fact type, and choose retrieval effort per search.
+- Follow Hindsight `memory://` links from a recalled observation to supporting facts and original passages ([#7587](https://github.com/can1357/oh-my-pi/issues/7587)).
+- Draft a Hindsight correction with `memory_edit propose`. The tool checks the quote against its original passage and leaves the bank unchanged.
+- Extensions and SDK callers can opt custom task messages into automatic session titles without changing message attribution.
+- Added `default` and `slow` delegation tiers in task and eval, with session-scoped approval before upgrading.
+- Fullscreen live panels scroll with Main, and rendering has no default FPS limit. Set `tui.maxFps` or `--max-fps` for an explicit limit.
+- Attach audio and video from the CLI or `@file` mentions on supported routes; session replay and HTML exports retain the attachments. Configure OpenAI-compatible image models, including those served by custom Codex proxies, in `models.yml`.
+- Set `providers.openaiWebsockets: only` to require WebSockets for Codex turns and streamed compaction without falling back to SSE.
+- Fullscreen terminal workspaces support Agent and BTW splits.
+- Tern fits running agents into a grid using the available screen size. Pick an agent in the tray to bring it into view without displacing pinned panes or drafts.
+- Extensions can supply a `paneView` with styled text or a live shimmer for text widgets in worker-hosted agent panes.
+- `/btw <question>` starts a durable side thread. In Tern, the answer streams in Main’s transcript; open its card menu to continue in the BTW pane. In ANSI, press Enter in the quick panel to open the same thread with its draft and history. Threads can investigate with read-only tools, share an approved summary, or promote into a session branch.
+- In fullscreen, BTW thread lists can preview topics on hover. Status shows the open topic's own model, effort and usage.
+- Unattended fullscreen subagent panes fade to gray before closing. Use `/debug petrify` to preview the effect.
+- `/queue /compact [mode] [focus]` defers compaction until the current run finishes. Agent panes preserve submission order across multiple compactions, including numbered lists that mix messages and `/compact`.
+- Extensions can append or replace assistant thinking and opt custom task messages into automatic session titles ([#19302](https://github.com/can1357/oh-my-pi/issues/19302)).
+- Extensions can ask a question on the host alone with `ctx.ui.localAskDialog` and restrict answers to the listed choices with `allowCustomInput: false`.
+- `roast` records optional agent feedback locally in `roast.db`.
+- `/pause` can save the session and exit after committed tools finish. Reopen the session and run `/continue` to resume the paused agents.
+- `/sleep [authorization]` refuses questions and approval prompts while you are away. Resume and rewind follow the selected branch's latest instruction. Use `/sleep off` to restore prompts; new and cleared conversations start awake.
+
+### Changed
+
+- Claude on NanoGPT now keeps up to 90 images per request and on Snowflake up to 20, instead of 5, within each host's request size limit ([#24243](https://github.com/can1357/oh-my-pi/pull/24243) by [@Xytronix](https://github.com/Xytronix))
+- A usage-aware fallback returns to the model it left once that model's usage recovers; while it stands in, the `/switch` picker and bare `/switch` or `/model` name that model ([#23395](https://github.com/can1357/oh-my-pi/pull/23395) by [@will-bogusz](https://github.com/will-bogusz))
+- A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `/promote` opens a resumable fork in the BTW pane while Main and other BTW threads keep running.
+- Promoted BTW threads keep their parent's Codex prompt-cache route and their own response history.
+- BTW keeps Main’s tool declarations for prompt cache reuse and runs mounted read-only commands through `bash`.
+- Clarified that the BTW sharing tool shows you the exact summary for approval before sending it to Main.
+- File `lsp symbols` queries prefer exact names and show source ranges and direct members. Use `--fuzzy` for substring matches and `--full` for deeper symbols.
+- LSP navigation reads each file once for context and symbol checks, and shows overlapping excerpts once while keeping every match position.
+- Background `bash` and `eval` completions skip output already visible in the foreground preview while retaining the original result in session history.
+- `todo` updates report newly completed tasks, the active task and overall progress. Use `view` for the full checklist.
+- `read` outlines show the source range of each fold even with line numbers off. Use `file.ts:12-40` to expand one.
+- Repeated full `skill://` reads reuse unchanged text still in model context; the session retains the full results.
+- Agents can close a task list after the final check without starting another action.
+- Mounted MCP tools now appear by server by default. Use `o2ctl mcp tools <server>` for the live command list and instructions, or set `tools.commandDocs: catalog` for per-command listings.
+- Hindsight loads project conventions on demand via `help://recall/conventions` when available, keeping preferences and project decisions in context.
+- Sessions using a shared, project-tagged Hindsight bank now download only global and matching project summaries.
+- Hindsight searches memory on demand by default. Set `hindsight.autoRecall: true` for automatic first-turn recall, replay and compaction searches; `hindsight.recallRelevance: on` filters automatic matches with the judge.
+
 ### Fixed
 
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
@@ -18,26 +91,95 @@
 - The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - A `magic` edit that touches several files at once no longer fails on the Antigravity CLI provider, and its session ends when the edit does ([#24285](https://github.com/can1357/oh-my-pi/pull/24285) by [@eggpeat](https://github.com/eggpeat))
-### Added
-
-- `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
-- `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
-- Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
-- The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
-- `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
-
-### Changed
-
-- Claude on NanoGPT now keeps up to 90 images per request and on Snowflake up to 20, instead of 5, within each host's request size limit ([#24243](https://github.com/can1357/oh-my-pi/pull/24243) by [@Xytronix](https://github.com/Xytronix))
-- A usage-aware fallback returns to the model it left once that model's usage recovers; while it stands in, the `/switch` picker and bare `/switch` or `/model` name that model ([#23395](https://github.com/can1357/oh-my-pi/pull/23395) by [@will-bogusz](https://github.com/will-bogusz))
-- A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
-- Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
-
-### Fixed
-
 - Open sessions no longer freeze when the omp daemon restarts or upgrades: idle sessions reconnect to it in the background ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Sessions keep saving after the omp daemon takes more than 10 seconds to answer; before, every later save in that process could fail with "Another writer holds session" ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Entering `/vibe` with a checkpoint still open no longer makes the agent reply over and over that it cannot run `rewind` ([#23720](https://github.com/can1357/oh-my-pi/issues/23720)) ([#24077](https://github.com/can1357/oh-my-pi/pull/24077) by [@wolfiesch](https://github.com/wolfiesch))
+- On narrow Tern phone screens, the running status truncates before the voice controls and Stop stays round and aligned ([#10](https://github.com/shoucandanghehe/oh-my-pi/issues/10)).
+- Sessions reclaim their write locks after a connection loss. A competing writer now affects only the contested transcript, keeping other sessions, `/btw` and subagents available ([#22868](https://github.com/can1357/oh-my-pi/issues/22868)).
+- File sessions save a private recovery journal while waiting to reclaim a write lock and catch up automatically. If recovery storage also fails, the UI warns before closing.
+- Closing subagents now releases session locks in the background so a stalled daemon no longer freezes the UI for ten seconds per release.
+- Automatic agent splits and rearrangements in Tern keep you in the tab you’re using, including across local and WSL sessions ([#8](https://github.com/shoucandanghehe/oh-my-pi/issues/8)).
+- Returning to a Tern tab now fits agent panes to the full workspace, placing them beside Main on wide screens even when only a side pane resizes ([#9](https://github.com/shoucandanghehe/oh-my-pi/issues/9)).
+- When identical images appear in one message, the image budget now keeps the newest copies that fit, including on later turns.
+- In Windows Tern, picking a WSL folder now moves the session there and keeps the folder label and picker in sync with the session’s working directory.
+- `/move /` and `/cd /` now switch to the filesystem root.
+- Confirming a directory in the `/move` picker now selects that directory even when it has children. The status bar shows the viewed session’s path and Git checkout together.
+- Fixed a 90-second system shutdown delay when MCP reconnected and restarted the daemon while OMP was exiting ([#4](https://github.com/shoucandanghehe/oh-my-pi/issues/4)).
+- Tool command help shows fixed argument values, such as `--op {propose}` for Hindsight's `memory_edit`.
+- LSP lookups without a line prefer a unique declaration over mentions in comments. Ambiguous names and missing lines show candidate positions, and failed LSP commands return a nonzero exit code.
+- Loading Hindsight summaries no longer creates or updates a bank when auto-seeding is off and no missions are configured.
+- The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
+- The fullscreen terminal BTW pane again shows session status in the composer border and separates its expandable topic rail from the transcript. Press Alt+T to toggle the rail.
+- Subagent and BTW split panes in Tern are styled like Main again. Subagent panes show their model, effort, context and cost in the composer like Main does, and Stop interrupts a running subagent.
+- In Tern, the BTW pane shows thread cards above the composer and a `+` beside the model to start a thread. Delete a thread from its card details. Quick questions in Main show active tools on one line.
+- Debugger attach detects the target executable natively, and Windows eval probes no longer need `taskkill.exe` for cleanup.
+- `worktree.base` and `OMP_WORKTREE_DIR` accept cwd-relative paths resolved from the owning session or CLI command.
+- Pruning and shake save branch-local context revisions. Session readers replay those revisions on the selected branch and retain the original history, so rewinding restores earlier content.
+- System and tool guidance now reflects actual tool limits, permission boundaries, and recovery paths ([#15857](https://github.com/can1357/oh-my-pi/issues/15857)).
+- In Tern, BTW uses the Main composer and working indicator. Thread cards show the newest first; summary approval stays inline with the conversation visible.
+- Rewinding during compaction discards the outdated summary and returns pending input. Extension messages wait for the updated context and stay with their original conversation.
+- Editing a queued compaction restores it and its dependent input together in Main, Agent and BTW panes.
+- Normal exits and session switches interrupt all active BTW threads. Reopen a thread to retry its last turn with **Retry**, `F5` or `/retry`; unsent drafts stay separate.
+- Paused BTW threads resume together after reopening, including across repeated pause and resume cycles.
+- Rewind opens on the requested branch and lets you scroll long branch previews. The inline session tree closes before replay starts.
+- Delayed pastes and pending submissions stay with the original editor when focus moves between panes.
+- Side panes resolve links, show translated thinking and refresh status for the displayed conversation. Empty model chips are hidden.
+- Startup hooks receive audio and video from file mentions and relayed user messages. Image handling follows the selected route's separate prompt and tool capabilities.
+- Background Codex compaction keeps the live WebSocket available for the next model request.
+- Tern sends an explicitly supplied prompt on its own and keeps late clipboard content in the editor for the next message.
+- Input that finishes preparing after a conversation switch returns to the editor with its attachments alongside any new draft.
+- A retained task workspace under a checkout subdirectory protects its parent from cleanup and reuse.
+- Durable `/btw` questions can finish independently. Drafts referencing an unavailable model no longer block other threads or `/continue`, and Copy answer selects the latest completed nonblank reply.
+- Agent panes leave the thinking-level shortcut to Main.
+- Collab guests follow the host's branch after a rewind, including when joining later.
+- RPC `remove_queued_message` returns audio and video attachments and identifies any media omitted to fit the response.
+- Tagged models are reusable on the same branch. Task guidance now treats multiple tags as a pool without prescribing task counts.
+- New sessions use collision-safe project directories. Resume finds complete legacy copies and asks for an explicit match when histories or ID prefixes are ambiguous ([#7593](https://github.com/can1357/oh-my-pi/issues/7593)).
+- Agent Hub shows a warning if rereading local history fails while keeping the previous transcript visible.
+- Fullscreen recordings and live streams send incremental updates when only a few rows change.
+- The status bar's directory link opens the WSL project in Windows Tern.
+- A new higher-tier subagent request can open a fresh approval prompt while the previous request is being cancelled.
+- Native agent and BTW panes automatically rebalance in remote Tern sessions with the `omp-workspace` 0.3.0 window plugin.
+- A durable BTW thread freezes the input of Main's latest model request when first sent, leaving its subsequent reply and in-progress tools in Main.
+- Stopping a paused BTW thread keeps its history and prevents `/continue` from restarting it.
+- BTW reopens continued threads after the original session exits and reports divergent copies without blocking other threads.
+- BTW keeps its reasoning effort across restarts and preserves the OpenAI prompt prefix across follow-ups.
+- BTW shares approved summaries through the `send_to_main_session` Bash tool command while keeping general shell execution disabled.
+- Opening BTW starts a blank draft without running the agent; closing the pane discards untouched drafts and keeps drafts with content.
+- In Tern, BTW aligns its working indicator with the composer and shows thread dots with hover previews while a reply runs.
+- In Tern, clicking a BTW thread card expands its details like a Main agent card. Press Enter to open the thread or Escape to close the details.
+- The Tern BTW tray puts newly created threads first.
+- `/resume` refreshes the subagent display after the switch succeeds, including when the destination has no subagents. If the switch fails, the current session keeps its subagents.
+- The Tern agent tray and Agent Hub keep agents from earlier sessions out of the current session after `/resume`.
+- Tern uses its native display even with `tui.screen: fullscreen` and falls back to the configured ANSI screen if negotiation fails ([#2](https://github.com/shoucandanghehe/oh-my-pi/issues/2)).
+- Clipboard paste keeps the attachment and subsequent keystrokes in the originating pane, including PNG-only Windows clipboard images pasted into WSL.
+- Finder images pasted into BTW and subagent panes use the copied files rather than their icons. Main reads text and images from one clipboard snapshot on WSL.
+- Main queues the submitted text and attachments without clearing the next draft. `/queue /compact` completes its command and mode with Tab and returns to the editor if the conversation changes before dispatch.
+- In Tern, Edit restores the selected pending Main message. Editing a queued compaction returns it and the messages waiting on it to the draft.
+- Interrupting a BTW or subagent reply returns uncommitted steering and queued input to that pane's draft, just as in Main.
+- Restored audio and video attachment labels beside custom tool output in terminal transcripts, including tools mounted in Bash and reopened sessions.
+- BTW and subagent panes show streaming tool arguments and results in the same cards as Main.
+- Subagent panes show their own queued input and model status, complete commands and paths, and provide message-level copy and retry.
+- Relative transcript links in subagent panes open against the subagent's working directory, including after it parks.
+- BTW and subagent panes show session-local extension widgets; worker-homed panes also run input hooks on their own worker.
+- Switching or previewing BTW topics in ANSI preserves each topic's reading position. New reuses the current blank topic and keeps its draft.
+- BTW follow-ups keep their original context and read-only tool results in the inline view and over RPC, including results collected before cancellation.
+- BTW panes can copy and retry individual messages, edit the selected queued entry, and continue only the selected topic.
+- Side panes keep pasted images and image paths with the submitted draft and show clickable BTW file and image links.
+- Tern's Ctrl+Enter inserts a newline, and keyboard scrolling works in BTW and subagent transcripts.
+- ANSI subagent panes refill available space and stay open after you rearrange them; the Agent Hub shortcut works from a subagent pane.
+- Subagents retain their scoped MCP tools when browser settings change.
+- HTML exports from preview binaries embed the matching transcript viewer.
+- Resuming an idle GPT-6.2 session retains earlier reasoning across superseded tool results ([#19721](https://github.com/can1357/oh-my-pi/issues/19721)).
+- Codex Responses-Lite uses native Alpha Search, including with a configured proxy ([#7319](https://github.com/can1357/oh-my-pi/issues/7319)).
+- `find` skips a rate-limited judge until its credential can retry and uses a healthy fallback ([#14970](https://github.com/can1357/oh-my-pi/issues/14970)).
+- New Hindsight mental-model refreshes replace or retain whole pages within the injection budget.
+- User-appended instructions keep their user label even when supplied alone and respect the instruction hierarchy and approval requirements.
+- Delayed Tern clipboard data stays with the draft that requested it, including after switching topics.
+- Live task cards keep their place when the reply becomes history.
+- Reopened Agent panes show the final output and changed files of background jobs.
+- `/rewind` can search the whole transcript while rendering only the current window.
+- `/model lock` now blocks request overrides and provider retries that would send a different model or upstream route.
 
 ## [19.8.14] - 2026-12-24
 
