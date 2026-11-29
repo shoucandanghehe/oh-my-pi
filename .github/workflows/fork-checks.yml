@@ -54,6 +54,11 @@ jobs:
            with:
               tool: cargo-nextest@0.9.152
               fallback: none
+         - name: Cache Rust build dependencies
+           uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+           with:
+              cache-bin: false
+              save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/fork-checks' }}
          # One host build, no cross-platform artifacts or codegen. The checkout's
          # loader accepts the generic filename, and Cargo can reuse dependencies
          # for the Rust tests in this job.
