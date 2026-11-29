@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### Added
+
+- Agent and BTW split panes use the fullscreen renderer, with independent focus, scrolling, selection, and search.
+- Fullscreen selections copy logical text from the transcript, input, and HUD, and survive rewrapping. Right-click copies a selection or pastes into that pane's draft.
+- The fullscreen scrollbar shows sub-row positions and a clickable `▽` to return to live output.
+- Drag a fullscreen pane to preview where it will dock. Automatic placement can reflow panes into a grid without losing their drafts or focus.
+- A fullscreen pane can keep a separate reading position for each transcript.
+
+### Changed
+
+- Fullscreen terminal workspaces draw split dividers with heavy, accent-colored lines.
+
+### Fixed
+
+- Fullscreen transcripts draw the visible rows first on open and resize, and stop animating spinners scrolled off screen.
+- Fullscreen panes keep unchanged bodies between frames, distinguish the focused title, and request pointer motion for hover controls. Supported terminals use pixel-accurate mouse input.
+- A late Tern handshake now hands the live surface over from ANSI without losing the draft or unbalancing terminal keyboard modes.
+- Fullscreen split panes display SIXEL, iTerm2 and direct Kitty images without painting over neighboring panes. Kitty images release their data when the last visible copy leaves fullscreen.
+- Saved device calls retain their text and attachments when terminal transcripts reopen.
+- Native Windows consoles batch input to keep large pastes responsive ([#19783](https://github.com/can1357/oh-my-pi/issues/19783)).
+- Kitty input preserves IME text commits, and fullscreen split panes preserve pane-local selections and clipboard targets.
+- In fullscreen, Ctrl+C copies the selection before editing the draft, soft wraps copy as plain text, and multi-click and edge drag selections work across the transcript and fixed controls.
+- File and image links from OMP running in WSL open in Windows Tern.
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed

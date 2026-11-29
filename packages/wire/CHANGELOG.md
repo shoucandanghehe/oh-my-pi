@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Collab session streams carry branch-scoped `context_revision` entries and `reset_boundary` entries so clients can replay the selected context while preserving original history.
+- Added typed audio and video attachment blocks to session and RPC payloads.
+
 ## [19.4.4] - 2026-12-04
 
 ### Added

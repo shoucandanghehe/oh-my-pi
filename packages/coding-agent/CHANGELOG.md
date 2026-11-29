@@ -2,10 +2,43 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Enable the terminal split workspace with `tui.screen: fullscreen` instead of `PI_TUI_RENDER_BACKEND=app-viewport`; by default, only Main’s transcript is written to terminal scrollback on exit.
+
 ### Added
 
 - Every saved-reset spend attempt, automatic or from `/usage reset` and `omp usage reset`, is now recorded in the omp log, so it shows which process spent an account's reset and why ([#19626](https://github.com/can1357/oh-my-pi/pull/19626) by [@will-bogusz](https://github.com/will-bogusz))
 - Added the local omp version to `omp auth-broker status`, flagging a broker that runs a different version ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
+- Added `/memory off` and `/memory on` to control memory for the current session. Turns recorded while memory is off are excluded from automatic retention.
+- Extensions and SDK callers can opt custom task messages into automatic session titles without changing message attribution.
+- Added `default` and `slow` delegation tiers in task and eval, with session-scoped approval before upgrading.
+- Use `/memory off` to pause built-in memory for a single session, including after resume, and `/memory on` to restore it without archiving the paused turns.
+- Fullscreen live panels scroll with Main, and rendering has no default FPS limit. Set `tui.maxFps` or `--max-fps` for an explicit limit.
+- Attach audio and video from the CLI or `@file` mentions on supported routes; session replay and HTML exports retain the attachments. Configure OpenAI-compatible image models, including those served by custom Codex proxies, in `models.yml`.
+- Set `providers.openaiWebsockets: only` to require WebSockets for Codex turns and streamed compaction without falling back to SSE.
+- Fullscreen terminal workspaces support Agent and BTW splits.
+- `/btw <question>` starts a durable side thread; Enter opens the same conversation with its draft and history. Threads can investigate with read-only tools, share an approved summary, or promote into a session branch.
+- In fullscreen, BTW thread lists can preview topics on hover. Status shows the open topic's own model, effort and usage.
+- Unattended fullscreen subagent panes fade to gray before closing. Use `/debug petrify` to preview the effect.
+- `/queue /compact [mode] [focus]` defers compaction until the current run finishes. Pane-local controls target their own session.
+- Select a general-purpose delegation tier through the available agents; upgrading from a classified Main model requires session-wide approval.
+- Extensions can append or replace assistant thinking and opt custom task messages into automatic session titles ([#19302](https://github.com/can1357/oh-my-pi/issues/19302)).
+- Extensions can ask a question on the host alone with `ctx.ui.localAskDialog` and restrict answers to the listed choices with `allowCustomInput: false`.
+- `roast` records optional agent feedback locally in `roast.db`.
+- `/pause` can save the session and exit after committed tools finish. Reopen the session and run `/continue` to resume the paused agents.
+- `/sleep [authorization]` refuses questions and approval prompts while you are away and enables automatic backgrounding for long bash and eval calls. Use `/sleep off` to restore prompts.
+
+### Changed
+
+- The fullscreen terminal BTW pane again shows session status in the composer border and separates its expandable topic rail from the transcript. Press Alt+T to toggle the rail.
+- Subagent and BTW split panes in Tern are styled like Main again. Subagent panes show their model, effort, context and cost in the composer like Main does, and Stop interrupts a running subagent.
+- In Tern, the BTW pane shows thread cards above the composer, a `+` beside the model to start a thread, and thread actions on each card’s right-click menu.
+- Debugger attach detects the target executable natively, and Windows eval probes no longer need `taskkill.exe` for cleanup.
+- `worktree.base` and `OMP_WORKTREE_DIR` accept cwd-relative paths resolved from the owning session or CLI command.
+- Pruning and shake save branch-local context revisions. Session readers replay those revisions on the selected branch and retain the original history, so rewinding restores earlier content.
+- System and tool guidance now reflects actual tool limits, permission boundaries, and recovery paths ([#15857](https://github.com/can1357/oh-my-pi/issues/15857)).
+- In Tern, BTW uses the Main composer and working indicator. Thread cards show the newest first; summary approval stays inline with the conversation visible.
 
 ### Fixed
 
@@ -20,6 +53,42 @@
 - A snapcompact archive is now re-rendered in the frame shape of the model reading it after a model switch, from its kept text, instead of sending the frames drawn for the model that compacted: a Gemini model after GPT gets Gemini's 2048 px frames, and a model given its own `snapcompactShape` gets that shape. Switching back sends the original frames. When no installed font can draw that model's frames, it reads the archive as text within its share of the window, as compaction falls back to text ([#19620](https://github.com/can1357/oh-my-pi/pull/19620) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed a subagent's `browser.open` taking over a tab another agent opened under the same name: it drove the other agent's page, or, on another browser, was told to close it. The open is now refused and names the agent that holds the tab; a subagent can still reuse a tab its parent opened, as it is ([#21676](https://github.com/can1357/oh-my-pi/pull/21676) by [@will-bogusz](https://github.com/will-bogusz))
 - The `computer` tool's guidance now says `UserIntervened` also comes from Windows takeovers, which wait for you to pause before they start ([#20019](https://github.com/can1357/oh-my-pi/pull/20019) by [@will-bogusz](https://github.com/will-bogusz))
+- A new higher-tier subagent request can open a fresh approval prompt while the previous request is being cancelled.
+- Native agent and BTW panes automatically rebalance in remote Tern sessions with the `omp-workspace` 0.3.0 window plugin.
+- BTW captures Main's context when you send the first prompt, so a draft can see Main messages sent while it was open.
+- Opening BTW starts a blank draft without running the agent; closing the pane discards untouched drafts and keeps drafts with content.
+- In Tern, BTW aligns its working indicator with the composer and shows thread dots with hover previews while a reply runs.
+- In Tern, clicking a BTW thread card expands its details like a Main agent card. Press Enter to open the thread or Escape to close the details.
+- The Tern BTW tray puts newly created threads first.
+- `/resume` refreshes the subagent display after the switch succeeds, including when the destination has no subagents. If the switch fails, the current session keeps its subagents.
+- The Tern agent tray and Agent Hub keep agents from earlier sessions out of the current session after `/resume`.
+- Tern uses its native display even with `tui.screen: fullscreen` and falls back to the configured ANSI screen if negotiation fails ([#2](https://github.com/shoucandanghehe/oh-my-pi/issues/2)).
+- Clipboard paste keeps the attachment and subsequent keystrokes in the originating pane, including PNG-only Windows clipboard images pasted into WSL.
+- Finder images pasted into BTW and subagent panes use the copied files rather than their icons. Main reads text and images from one clipboard snapshot on WSL.
+- Main queues the submitted text and attachments without clearing the next draft. `/queue /compact` completes its command and mode with Tab and returns to the editor if the conversation changes before dispatch.
+- In Tern, Edit restores the selected pending Main message. Editing a queued compaction returns it and the messages waiting on it to the draft.
+- Interrupting a BTW or subagent reply returns uncommitted steering and queued input to that pane's draft, just as in Main.
+- Restored audio and video attachment labels beside custom tool output in terminal transcripts, including tools mounted in Bash and reopened sessions.
+- BTW and subagent panes show streaming tool arguments and results in the same cards as Main.
+- Subagent panes show their own queued input and model status, complete commands and paths, and provide message-level copy and retry.
+- Relative transcript links in subagent panes open against the subagent's working directory, including after it parks.
+- BTW and subagent panes show session-local extension widgets; worker-homed panes also run input hooks on their own worker.
+- Switching or previewing BTW topics in ANSI preserves each topic's reading position. New reuses the current blank topic and keeps its draft.
+- BTW follow-ups keep their original context and read-only tool results in the inline view and over RPC, including results collected before cancellation.
+- BTW panes can copy and retry individual messages, edit the selected queued entry, and continue only the selected topic.
+- Side panes keep pasted images and image paths with the submitted draft and show clickable BTW file and image links.
+- Tern's Ctrl+Enter inserts a newline, and keyboard scrolling works in BTW and subagent transcripts.
+- ANSI subagent panes refill available space and stay open after you rearrange them; the Agent Hub shortcut works from a subagent pane.
+- Subagents retain their scoped MCP tools when browser settings change.
+- HTML exports from preview binaries embed the matching viewer for offline use.
+- Resuming an idle GPT-6.2 session retains earlier reasoning across superseded tool results ([#19721](https://github.com/can1357/oh-my-pi/issues/19721)).
+- Codex Responses-Lite uses native Alpha Search, including with a configured proxy ([#7319](https://github.com/can1357/oh-my-pi/issues/7319)).
+- `find` skips a rate-limited judge until its credential can retry and uses a healthy fallback ([#14970](https://github.com/can1357/oh-my-pi/issues/14970)).
+- New Hindsight mental-model refreshes replace or retain whole pages within the injection budget.
+- User-appended instructions keep their user label even when supplied alone and respect the instruction hierarchy and approval requirements.
+- Delayed Tern clipboard data stays with the draft that requested it, including after switching topics.
+- Live task cards keep their place when the reply becomes history.
+- `/rewind` can search the whole transcript while rendering only the current window.
 
 ## [19.4.4] - 2026-12-04
 

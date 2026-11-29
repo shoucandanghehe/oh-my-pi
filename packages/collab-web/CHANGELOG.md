@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Live transcripts apply branch-local context revisions while retaining the original session history.
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

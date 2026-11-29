@@ -5,6 +5,14 @@
 ### Added
 
 - Added version exchange between auth-broker clients and the broker: clients log a warning when the broker runs a different omp version, and the broker logs each client's version and records it per client ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
+- Added route-resolved audio and video input with early errors for unsupported attachments and wire encodings for OpenAI, OpenAI-compatible video ([#12443](https://github.com/can1357/oh-my-pi/pull/12443) by [@LaelLuo](https://github.com/LaelLuo)), and Google.
+- Added multipart image editing for OpenAI-compatible proxies that require uploads, including Codex image models.
+- Added `preferWebsockets: "only"` for Codex streaming and streamed compaction. Connection failures and busy session sockets no longer fall back to SSE in this mode.
+- Supported GPT-6 Responses and Codex sessions keep prior tool declarations when tools are added or temporarily disabled.
+
+### Fixed
+
+- Native judgments honor credential reset deadlines and `Retry-After` while remaining cancellable ([#14970](https://github.com/can1357/oh-my-pi/issues/14970)).
 
 ## [19.4.4] - 2026-12-04
 
