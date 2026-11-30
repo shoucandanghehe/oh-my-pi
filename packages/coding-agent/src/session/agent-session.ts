@@ -246,6 +246,7 @@ import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
+import type { SubagentMemoryScope } from "../memory-backend/types";
 import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
@@ -1745,6 +1746,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
+	readonly #parentMemoryScope?: SubagentMemoryScope;
+	#enablingSessionMemory = false;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
 
 	#resetPromptMaintenanceState(): void {
@@ -2935,6 +2938,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			isDisposed: () => this.#isDisposed,
 			cwd: () => this.sessionManager.getCwd(),
+			isMemoryDisabled: () => this.sessionManager.isMemoryDisabled(),
+			getMemoryPolicy: () => this.sessionManager.getMemoryPolicy(),
 			addDisposer: dispose => this.addDisposer(dispose),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			memoryBackendSession: () => this,
@@ -2949,12 +2954,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			refreshBaseSystemPrompt: () => this.#tools.refreshBaseSystemPrompt(),
 			replaceMemoryTools: tools => this.#tools.replaceMemoryTools(tools),
 		};
+		this.#parentMemoryScope = config.parentMemoryScope;
 		this.#memory = new SessionMemory(memoryHost, {
 			memoryEnabled: this.memoryEnabled,
 			memoryAgentDir: config.memoryAgentDir,
 			memoryTaskDepth: config.memoryTaskDepth,
 			createMemoryTools: config.createMemoryTools,
+			parentMemory: config.parentMemoryScope?.states,
 		});
+		if (config.memoryAgentDir)
+			this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#memory.syncMemoryPolicy()));
 		// Resolve the wire service-tier per request so the Fireworks Priority
 		// toggle scopes priority to Fireworks alone, without mutating the shared
 		// session `serviceTier` that drives `/fast` and OpenAI/Anthropic priority.
@@ -7667,7 +7676,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Run one abortable auto-learn capture outside the primary agent loop. */
 	async runAutolearnCapture(capture: (signal: AbortSignal) => Promise<void>): Promise<void> {
-		if (this.#autolearnCaptureTask || this.#isDisposed) return;
+		if (this.#autolearnCaptureTask || this.#isDisposed || this.sessionManager.isMemoryDisabled()) return;
 		const controller = new AbortController();
 		this.#autolearnCaptureAbortController = controller;
 		const task = (async () => {
@@ -8942,6 +8951,46 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	applyMemoryBackend(options: { retainMnemopi?: boolean } = {}): Promise<void> {
 		if (!this.memoryEnabled) return Promise.resolve();
 		return this.#memory.applyMemoryBackend(options);
+	}
+
+	/** Bind a task subtree to this transcript's policy rather than the mutable pane. */
+	createSubagentMemoryScope(owner = this.sessionManager.getSessionId()): SubagentMemoryScope {
+		const stillOwned = () => !this.#isDisposed && this.sessionManager.getSessionId() === owner;
+		return {
+			policy: () => {
+				if (!stillOwned()) return { disabled: true, revision: 0 };
+				const policy = this.sessionManager.getMemoryPolicy();
+				return this.#enablingSessionMemory ? { ...policy, disabled: true } : policy;
+			},
+			states: () => {
+				if (!stillOwned() || this.#enablingSessionMemory || this.sessionManager.isMemoryDisabled()) return {};
+				return (
+					this.#parentMemoryScope?.states() ?? {
+						parentHindsightSessionState: this.getHindsightSessionState(),
+						parentMnemopiSessionState: this.getMnemopiSessionState(),
+					}
+				);
+			},
+		};
+	}
+
+	/** Applies the user-controlled memory policy at a boundary between turns. */
+	async setMemoryDisabled(disabled: boolean): Promise<void> {
+		const queued = this.#enterSessionTransition(() => this.setMemoryDisabled(disabled));
+		if (queued) return queued;
+		if ((this.sessionManager.getHeader()?.memoryDisabled === true) === disabled)
+			return this.#memory.syncMemoryPolicy();
+		this.#assertIdleForSnapshot("change session memory");
+		using _transition = this.#beginSessionTransition();
+		if (disabled) this.#abortAutolearnCapture();
+		this.#enablingSessionMemory = !disabled;
+		try {
+			await this.sessionManager.setMemoryDisabled(disabled);
+			await this.applyMemoryBackend();
+			this.#closeAllProviderSessions("session memory changed");
+		} finally {
+			this.#enablingSessionMemory = false;
+		}
 	}
 
 	/** Resolves once every memory-setting edit so far, and the backend transitions it started, has settled. */
@@ -10889,6 +10938,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		laps.lap("mcpMs");
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
+			await this.#memory.syncMemoryPolicy();
 			await this.#memory.transition;
 			laps.lap("memoryMs");
 			if (!isCurrent()) return cancelled;
@@ -16723,9 +16773,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			this.#restoreSamplingOverrides();
 
-			if (switchingToDifferentSession) {
-				await this.#memory.resetContextForNewTranscript();
-			}
+			await this.#memory.resetContextForNewTranscript({ resetTracking: switchingToDifferentSession });
 			// The switch has committed: a rolled-back one must not write the target's journal.
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			if (switchingToDifferentSession || didReloadConversationChange) {

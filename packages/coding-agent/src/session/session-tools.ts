@@ -3083,7 +3083,7 @@ export class SessionTools {
 		isCurrent: () => boolean,
 		signal?: AbortSignal,
 	): Promise<SystemPromptPreparation> {
-		const backend = await resolveMemoryBackend(this.#host.settings);
+		const backend = await resolveMemoryBackend(this.#host.settings, this.#host.sessionManager.isMemoryDisabled());
 		if (!isCurrent() || !backend.beforeAgentStartPrompt) return { systemPrompt: this.#baseSystemPrompt };
 
 		try {

@@ -28,6 +28,7 @@ import type { DaemonCompletionEvent } from "../daemon/protocol";
 import { LspTool } from "../lsp/tool";
 import type { MCPManagerApi, MCPToolScope } from "../mcp";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
+import type { SubagentMemoryScope } from "../memory-backend/types";
 import type { MnemopiSessionState } from "../mnemopi/state";
 import type { PlanModeState } from "../plan-mode/state";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
@@ -349,6 +350,7 @@ export interface ToolSession {
 				| "getSessionStorageDirs"
 				| "branchNavigationRevision"
 				| "appendEntriesAtomically"
+				| "isMemoryDisabled"
 			>
 		>;
 	/**
@@ -382,6 +384,7 @@ export interface ToolSession {
 	getAgentId?: () => string | null;
 	/** Owning session identity for operations that change a live agent's state. */
 	getAgentSession?: () => AgentSessionHandle | undefined;
+	createSubagentMemoryScope?: () => SubagentMemoryScope;
 	/** Parent cache identity for sibling sharing; the child stores it independently of its initial model, and each request consumes it only when its own model opts in. */
 	getPromptCacheKey?: () => string | undefined;
 	/** Prompt cache entry the session's latest main-loop request wrote, while still current (see `AgentSession.promptCacheEntry`). */

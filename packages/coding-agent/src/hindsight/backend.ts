@@ -34,7 +34,7 @@ export const hindsightBackend: MemoryBackend = {
 	async start(options: MemoryBackendStartOptions): Promise<void> {
 		const { session, settings } = options;
 		const sessionId = session.sessionId;
-		if (!sessionId) return;
+		if (!sessionId || session.sessionManager.isMemoryDisabled()) return;
 
 		// Subagents alias the parent's state so recall/retain/reflect tool calls
 		// persist to the same Hindsight bank. Auto-recall and auto-retain stay
@@ -303,7 +303,8 @@ async function installPrimaryState(
 	banksSet: HindsightBankSet,
 ): Promise<HindsightSessionState | undefined> {
 	const sessionId = session.sessionId;
-	if (!sessionId) return undefined;
+	const policy = session.sessionManager.getMemoryPolicy();
+	if (!sessionId || policy.disabled) return undefined;
 
 	const config = loadHindsightConfig(settings);
 	if (!isHindsightConfigured(config)) return undefined;
@@ -318,14 +319,20 @@ async function installPrimaryState(
 	// !== state` and drops the batch. Re-read after the await so a concurrent
 	// owner cannot leave the actual current state undisposed.
 	let previous = session.getHindsightSessionState();
+	const canInstall = (): boolean => {
+		const current = session.sessionManager.getMemoryPolicy();
+		return !current.disabled && current.revision === policy.revision;
+	};
 	if (previous) {
 		await previous.flushRetainQueue();
+		if (!canInstall()) return undefined;
 	}
 	const latest = session.getHindsightSessionState();
 	if (latest && latest !== previous) {
 		previous?.dispose();
 		previous = latest;
 		await previous.flushRetainQueue();
+		if (!canInstall()) return undefined;
 	}
 
 	const state = new HindsightSessionState({
@@ -349,6 +356,7 @@ async function installPrimaryState(
 		displaced.dispose();
 	}
 	previous?.dispose();
+	if (session.sessionManager.isMemoryDisabled() || session.getHindsightSessionState() !== state) return undefined;
 	state.attachSessionListeners();
 	// Deliver what earlier processes left in this destination's outbox; stored tags route each event.
 	void state.retainQueue.flush();
@@ -379,6 +387,7 @@ async function installPrimaryState(
  * scheduler can tell a completed transition from a no-op.
  */
 async function reconcilePrimaryState(session: AgentSession): Promise<boolean> {
+	if (session.sessionManager.isMemoryDisabled()) return false;
 	const current = session.getHindsightSessionState();
 	if (current?.aliasOf) return false;
 

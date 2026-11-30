@@ -209,6 +209,7 @@ interface ReviveOwnerOptions {
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	const parentSession = {
 		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
+		createSubagentMemoryScope: () => ({ policy: () => ({ disabled: false, revision: 0 }), states: () => ({}) }),
 		sessionFile: path.join(cwd, "parent.jsonl"),
 		get effectiveExtensionRoots() {
 			return owner.extensionRoots?.() ?? MERGE_ROOTS;

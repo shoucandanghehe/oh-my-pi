@@ -474,6 +474,8 @@ describe("subagent runs routed into pooled workers", () => {
 		setSubagentWorkerPoolForTests(pool);
 
 		const reopened = await SessionManager.open(mainFile, sessions, undefined, { suppressBreadcrumb: true });
+		// A worker cannot read the live root's local-only policy from its remote session handle.
+		await reopened.setMemoryDisabled(true);
 		const mainLeaf = reopened.getLeafId();
 		const resumed = rootSession(reopened);
 		const lifecycle = AgentLifecycleManager.global();
@@ -509,6 +511,7 @@ describe("subagent runs routed into pooled workers", () => {
 
 			const user = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user");
 			if (!user) throw new Error("Worker continuation did not persist its user message");
+			expect(user.memoryExcluded).toBe(true);
 			const labelId = await manager.appendLabelChange(user.id, "worker bookmark");
 			expect(appended).toContain(labelId);
 			const pending = [...manager.getTree()];

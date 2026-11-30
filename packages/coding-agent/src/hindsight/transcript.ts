@@ -32,6 +32,7 @@ export function retentionStart(entries: readonly SessionEntry[], header?: Sessio
  * - Skip entries whose type isn't `"message"` (compaction, branch_summary,
  *   custom_message, tool exec records, ...). Those don't represent a
  *   conversational turn, only the LLM's plain-text utterances do.
+ * - Skip entries marked as excluded during a memory-off interval.
  * - Skip messages whose role isn't `"user"` or `"assistant"`. We deliberately
  *   ignore `toolResult`, `bashExecution`, `hookMessage`, etc. — they're noise
  *   for memory purposes.
@@ -44,7 +45,7 @@ export function extractMessages(entries: readonly SessionEntry[], start = 0): Hi
 
 	for (let i = start; i < entries.length; i++) {
 		const entry = entries[i]!;
-		if (entry.type !== "message") continue;
+		if (entry.type !== "message" || entry.memoryExcluded) continue;
 		const msg = entry.message;
 		const role = msg.role;
 		if (role !== "user" && role !== "assistant") continue;
@@ -66,7 +67,7 @@ export function countUserTurns(entries: readonly SessionEntry[], start = 0): num
 	let count = 0;
 	for (let i = start; i < entries.length; i++) {
 		const entry = entries[i]!;
-		if (entry.type !== "message" || entry.message.role !== "user") continue;
+		if (entry.type !== "message" || entry.memoryExcluded || entry.message.role !== "user") continue;
 		if (hasSubstantiveContent(extractUserText(entry.message))) count++;
 	}
 	return count;

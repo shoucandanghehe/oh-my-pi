@@ -7,9 +7,10 @@ import { all as allSettings, combine, type Derived } from "../config/registry";
 import type { Settings } from "../config/settings";
 import type { HindsightSessionState } from "../hindsight/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
-import type { MemoryBackendStartOptions } from "../memory-backend/types";
+import type { MemoryBackendParent, MemoryBackendStartOptions } from "../memory-backend/types";
 import type { MnemopiSessionState } from "../mnemopi/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
+import type { SessionMemoryPolicy } from "./session-entries";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
@@ -42,6 +43,8 @@ export interface SessionMemoryHost {
 	isDisposed(): boolean;
 	/** Session working directory; memory bank scopes derive from it. */
 	cwd(): string;
+	isMemoryDisabled(): boolean;
+	getMemoryPolicy(): SessionMemoryPolicy;
 	/** Registers teardown to run when the session is disposed (settings listeners bound to this host). */
 	addDisposer(dispose: () => void): void;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
@@ -58,10 +61,12 @@ export interface SessionMemoryHost {
 
 /** Owns memory backend transitions and transcript-scoped memory state. */
 export class SessionMemory {
+	readonly #enabled: boolean;
 	readonly #host: SessionMemoryHost;
 	readonly #memoryAgentDir: string | undefined;
 	readonly #memoryTaskDepth: number;
 	readonly #createMemoryTools: (() => Promise<AgentTool[]>) | undefined;
+	readonly #parentMemory: (() => MemoryBackendParent) | undefined;
 	#memoryBackendTransition: Promise<void> = Promise.resolve();
 	#localMemoryStartupAbort: AbortController | undefined;
 	#baseSystemPromptBeforeMemoryPromotion: string[] | undefined;
@@ -73,6 +78,7 @@ export class SessionMemory {
 	#observedSettings: Record<string, unknown> | undefined;
 	/** Dispatched setting changes still running, including backend hooks that run outside the transition queue. */
 	readonly #settingsChanges = new Set<Promise<void>>();
+	#appliedMemoryPolicy: SessionMemoryPolicy;
 
 	constructor(
 		host: SessionMemoryHost,
@@ -82,14 +88,18 @@ export class SessionMemory {
 			memoryAgentDir?: string;
 			memoryTaskDepth?: number;
 			createMemoryTools?: () => Promise<AgentTool[]>;
+			parentMemory?: () => MemoryBackendParent;
 		},
 	) {
 		this.#host = host;
+		this.#enabled = options.memoryEnabled !== false;
 		this.#memoryAgentDir = options.memoryAgentDir;
 		this.#memoryTaskDepth = options.memoryTaskDepth ?? 0;
 		this.#createMemoryTools = options.createMemoryTools;
+		this.#parentMemory = options.parentMemory;
 		if (this.#memoryAgentDir) this.#runtimeCwd = host.cwd();
-		// Subagents alias the parent's backend state and never replace it live.
+		this.#appliedMemoryPolicy = host.getMemoryPolicy();
+		// Subagents alias the parent's backend state; only the inherited opt-out changes it live.
 		if (options.memoryEnabled !== false && this.#memoryAgentDir && this.#memoryTaskDepth === 0) {
 			const value = memorySettingsValue();
 			this.#observedSettings = value.get(host.settings);
@@ -122,6 +132,7 @@ export class SessionMemory {
 	 * reported by their handler; callers inspect the settled runtime themselves.
 	 */
 	async settle(): Promise<void> {
+		await this.syncMemoryPolicy();
 		let drained: Promise<void> | undefined;
 		for (;;) {
 			this.#observeSettings();
@@ -147,7 +158,7 @@ export class SessionMemory {
 			// transition drain orders after this edit.
 			const hook = await this.#enqueueTransition(async () => {
 				if (this.#host.isDisposed()) return undefined;
-				const backend = await resolveMemoryBackend(this.#host.settings);
+				const backend = await resolveMemoryBackend(this.#host.settings, this.#host.isMemoryDisabled());
 				const own = changed.filter(path => path.startsWith(`${backend.id}.`));
 				if (own.length === 0) return undefined;
 				if (backend.applySettings) return { backend, own };
@@ -227,8 +238,22 @@ export class SessionMemory {
 		return true;
 	}
 
+	/** Reconcile transcript and parent policy changes before sending any new model context. */
+	async syncMemoryPolicy(): Promise<void> {
+		if (!this.#enabled) return;
+		const policy = this.#host.getMemoryPolicy();
+		if (
+			this.#appliedMemoryPolicy.disabled !== policy.disabled ||
+			this.#appliedMemoryPolicy.revision !== policy.revision
+		) {
+			await this.applyMemoryBackend({ retainMnemopi: false });
+		}
+	}
+
 	/** Resets transcript-scoped memory counters and removes a promoted prompt. */
-	async resetContextForNewTranscript(): Promise<void> {
+	async resetContextForNewTranscript({ resetTracking = true } = {}): Promise<void> {
+		await this.syncMemoryPolicy();
+		if (!resetTracking || this.#host.isMemoryDisabled()) return;
 		const hadPromotedMemoryPrompt = this.#baseSystemPromptBeforeMemoryPromotion !== undefined;
 		const resetHindsight = this.#resetHindsightConversationTrackingIfHindsight();
 		const resetMnemopi = this.#resetMnemopiConversationTrackingIfMnemopi();
@@ -324,6 +349,7 @@ export class SessionMemory {
 
 	async #applyMemoryBackend(retainMnemopi: boolean): Promise<void> {
 		if (this.#host.isDisposed()) return;
+		const policy = this.#host.getMemoryPolicy();
 		const cwd = this.#host.cwd();
 		// A cwd move (or its rollback) may reach here before the rebind does:
 		// drain the outgoing state without capturing the transcript under a stale scope.
@@ -331,20 +357,23 @@ export class SessionMemory {
 		try {
 			await this.#disposeMemoryBackendState(true, retain);
 			this.#runtimeCwd = cwd;
-			if (this.#memoryAgentDir && this.#memoryTaskDepth === 0 && !this.#host.isDisposed()) {
-				const backend = await resolveMemoryBackend(this.#host.settings);
+			if (this.#memoryAgentDir && !this.#host.isDisposed()) {
+				const backend = await resolveMemoryBackend(this.#host.settings, policy.disabled);
 				await backend.start({
 					session: this.#host.memoryBackendSession(),
 					settings: this.#host.settings,
 					modelRegistry: this.#host.modelRegistry,
 					agentDir: this.#memoryAgentDir,
 					taskDepth: this.#memoryTaskDepth,
+					...this.#parentMemory?.(),
 				});
 			}
 			if (this.#host.isDisposed()) return;
 			await this.#refreshMemoryTools();
 			if (this.#host.isDisposed()) return;
 			await this.#host.refreshBaseSystemPrompt();
+			this.#appliedMemoryPolicy = policy;
+			this.#host.agent.appendOnlyContext?.invalidateForModelChange();
 		} catch (error) {
 			await this.#disposeMemoryBackendState(false);
 			if (!this.#host.isDisposed()) {
@@ -359,7 +388,7 @@ export class SessionMemory {
 	}
 
 	async #refreshMemoryTools(): Promise<void> {
-		const tools = (await this.#createMemoryTools?.()) ?? [];
+		const tools = this.#host.isMemoryDisabled() ? [] : ((await this.#createMemoryTools?.()) ?? []);
 		await this.#replaceMemoryTools(tools);
 	}
 

@@ -274,6 +274,39 @@ it("labels every SQLite statement across scoped session memory flows", async () 
 	expect(violations).toEqual([]);
 });
 
+it("retains eligible turns exactly once across a disabled interval and a resume", async () => {
+	const entries = [
+		{ type: "message", message: { role: "user", content: "eligible turn 1" } },
+		{ type: "message", memoryExcluded: true, message: { role: "user", content: "private turn 2" } },
+		{ type: "message", message: { role: "user", content: "eligible turn 3" } },
+		{ type: "message", memoryExcluded: true, message: { role: "user", content: "private turn 4" } },
+		{ type: "message", message: { role: "user", content: "eligible turn 5" } },
+	];
+	let available = 2;
+	state = registerMnemopiState(() => entries.slice(0, available));
+	await state.maybeRetainOnAgentEnd([]);
+	expect(state.lastRetainedTurn).toBe(0);
+
+	available = 3;
+	await state.maybeRetainOnAgentEnd([]);
+	await state.dispose({ consolidate: false });
+
+	state = registerMnemopiState(() => entries);
+	await state.forceRetainCurrentSession();
+	using rows = state.memory.beam.db.prepare<{ content: string; retainedThroughUserTurn: number }, [string]>(`
+		SELECT content, json_extract(metadata_json, '$.retained_through_user_turn') AS retainedThroughUserTurn
+		FROM working_memory
+		WHERE source = 'coding-agent-transcript' AND json_extract(metadata_json, '$.session_id') = ?
+		ORDER BY rowid
+	`);
+	const retained = rows.all(SESSION_ID);
+	expect(retained.map(row => row.content.match(/(?:eligible|private) turn \d+/g))).toEqual([
+		["eligible turn 1", "eligible turn 3"],
+		["eligible turn 5"],
+	]);
+	expect(retained.map(row => row.retainedThroughUserTurn)).toEqual([2, 3]);
+});
+
 it("labels recall query truncation on every recall path", async () => {
 	const truncate = content.truncateRecallQuery;
 	const phases: (string | undefined)[] = [];

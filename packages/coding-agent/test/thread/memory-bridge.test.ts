@@ -13,6 +13,7 @@ import type { MnemopiBackendConfig } from "../../src/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore, MnemopiSessionState } from "../../src/mnemopi/state";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
+import { bridgeIntegrationOptions } from "../../src/thread/services/integrations";
 import { memoryThreadService } from "../../src/thread/services/memory";
 import type { MemoryProbe } from "../fixtures/memory-bridge-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -150,5 +151,21 @@ describe("memory thread service", () => {
 		} finally {
 			await parent.dispose({ consolidate: false });
 		}
+	});
+
+	it("excludes turns recorded by a live worker while its owning session disables memory", async () => {
+		const { parentMemoryScope } = bridgeIntegrationOptions({
+			cwd: tempDir,
+			agent: { name: "child", description: "Memory check", systemPrompt: "", source: "bundled" },
+			id: "child",
+			index: 0,
+			task: "Check memory policy",
+			parentMemoryScope: parentSession.createSubagentMemoryScope(),
+		});
+		expect(await probe.recordInheritedMemoryTurn("eligible before", parentMemoryScope)).toEqual(["eligible before"]);
+		await parentSession.setMemoryDisabled(true);
+		expect(await probe.recordInheritedMemoryTurn("exclude this")).toEqual(["eligible before"]);
+		await parentSession.setMemoryDisabled(false);
+		expect(await probe.recordInheritedMemoryTurn("eligible after")).toEqual(["eligible before", "eligible after"]);
 	});
 });

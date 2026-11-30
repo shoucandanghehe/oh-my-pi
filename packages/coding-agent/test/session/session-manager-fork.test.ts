@@ -187,6 +187,35 @@ describe("SessionManager.forkFrom", () => {
 		expect(await Bun.file(unrelatedFile).text()).toBe("must not be copied");
 	});
 
+	it("keeps memory eligibility attached to the original entry across context revisions", async () => {
+		const manager = SessionManager.inMemory();
+		const append = (content: string) => manager.appendMessage({ role: "user", content, timestamp: 1 });
+		const eligible = append("eligible before");
+		await manager.setMemoryDisabled(true);
+		const excluded = append("recorded while off");
+		await manager.setMemoryDisabled(false);
+		const current = append("eligible after");
+		const replacements = manager.getBranch().flatMap(entry => {
+			if (entry.type !== "message" || entry.message.role !== "user") return [];
+			return [{ ...entry, memoryExcluded: undefined, message: { ...entry.message, content: "revised context" } }];
+		});
+		await manager.appendContextRevision(replacements);
+
+		expect(
+			manager
+				.getBranch()
+				.filter(entry => entry.type === "message")
+				.map(({ id, memoryExcluded }) => [id, memoryExcluded]),
+		).toEqual([
+			[eligible, undefined],
+			[excluded, true],
+			[current, undefined],
+		]);
+		expect(manager.buildSessionContext().messages).toContainEqual(
+			expect.objectContaining({ role: "user", content: "revised context" }),
+		);
+	});
+
 	it("zeroes inherited cost while preserving token counts only when reset is requested", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-cost-");
 		const spend = { premiumRequests: 1, credits: { cost: 4, committedCost: 4, acuCost: 1 } };

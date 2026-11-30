@@ -2401,8 +2401,10 @@ export class SessionMaintenance {
 		},
 		signal: AbortSignal,
 	): Promise<string | undefined> {
-		const backend = await resolveMemoryBackend(this.#host.settings);
+		const backend = await resolveMemoryBackend(this.#host.settings, this.#host.sessionManager.isMemoryDisabled());
 		if (!backend.preCompactionContext) return undefined;
+		// A compacted prefix can contain off-period text without carrying individual entry flags.
+		if (this.#host.sessionManager.getBranchView().some(entry => entry.memoryExcluded)) return undefined;
 		const messages = preparation.messagesToSummarize.concat(preparation.turnPrefixMessages);
 		try {
 			return await backend.preCompactionContext(

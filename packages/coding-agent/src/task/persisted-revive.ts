@@ -16,6 +16,7 @@ import {
 import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
+import type { SubagentMemoryScope } from "../memory-backend/types";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
@@ -109,6 +110,7 @@ export interface PersistedReviveSpec {
 	 * (a restored agent's, or one spawned before a `/new`), else {@link root}'s.
 	 */
 	readonly rootSessionId: string;
+	readonly parentMemoryScope: SubagentMemoryScope;
 	readonly costGate: CostGateApi;
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
@@ -210,6 +212,8 @@ export function createPersistedSubagentReviverFactory(
 		return async expectedRef => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
+			const rootSessionId = expectedRef.history?.rootSessionId ?? root.sessionManager.getSessionId();
+			const memory = root.createSubagentMemoryScope(rootSessionId);
 			const spec: PersistedReviveSpec = {
 				id: ref.id,
 				displayName: ref.displayName,
@@ -219,7 +223,8 @@ export function createPersistedSubagentReviverFactory(
 				root,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
-				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
+				rootSessionId,
+				parentMemoryScope: { policy: rpcSync(memory.policy), states: rpcSync(memory.states) },
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
@@ -453,6 +458,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			asyncJobManager: spec.asyncJobManager,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
+			parentMemoryScope: spec.parentMemoryScope,
 			oauthAccountPools,
 			// A per-call model is held to the operator's current grants, not the transcript's,
 			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
@@ -480,7 +486,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
-			systemPrompt: () => [...init.systemPrompt],
+			systemPrompt: defaultPrompt => {
+				const policy = reopened.getMemoryPolicy();
+				return policy.disabled || policy.revision > 0 ? defaultPrompt : [...init.systemPrompt];
+			},
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,
 			preloadedPreparedExtensions: spec.preparedExtensions,

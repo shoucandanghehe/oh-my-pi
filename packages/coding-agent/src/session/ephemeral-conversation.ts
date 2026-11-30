@@ -189,11 +189,11 @@ function seedBtwConversation(
 	anchorLeafId?: string | null,
 ): void {
 	const afterEntryId = manager.getLeafId();
-	const append = (message: AgentMessage): void => {
+	const append = (message: AgentMessage, memoryExcluded?: true): void => {
 		// Frozen summaries are materialized messages, not child compaction operations.
-		manager.appendMaterializedContextMessage(structuredClone(message));
+		manager.appendMaterializedContextMessage(structuredClone(message), memoryExcluded);
 	};
-	for (const message of checkpoint.baseMessages) append(message);
+	for (const message of checkpoint.baseMessages) append(message, true);
 	manager.appendCustomEntry(CONTEXT_TYPE, { sideSessionId: checkpoint.sideSessionId, afterEntryId, anchorLeafId });
 	for (const turn of checkpoint.turns) {
 		for (const message of turn.prefixMessages ?? []) append(message);

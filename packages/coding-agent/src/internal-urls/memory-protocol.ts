@@ -216,12 +216,19 @@ function findCallerSession(context: ResolveContext): AgentSessionHandle | undefi
 
 function resolveMemoryCaller(context?: ResolveContext): MemoryCallerBinding {
 	if (!context) return { session: undefined, backend: undefined, legacy: true };
+	if (context.session?.sessionManager?.isMemoryDisabled?.()) {
+		return { session: undefined, backend: "off", legacy: false };
+	}
 	const session = findCallerSession(context);
 	// The caller's own session owns the backend decision: not every tool threads
 	// its settings blob, and a same-cwd peer's backend is not an answer. The
 	// caller runs on its session's home thread, so a match is the local object.
 	if (session && isLocalAgentSession(session)) {
-		return { session, backend: cfgMemoryBackend.get(session.settings), legacy: false };
+		return {
+			session,
+			backend: session.sessionManager.isMemoryDisabled() ? "off" : cfgMemoryBackend.get(session.settings),
+			legacy: false,
+		};
 	}
 	if (session) return { session, backend: memoryBackendFromContext(context), legacy: false };
 	if (context.sessionFile !== undefined || context.sessionId !== undefined) {

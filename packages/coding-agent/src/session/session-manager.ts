@@ -97,6 +97,7 @@ import {
 	type PersistedSessionInit,
 	type SessionInitEntry,
 	type SessionMessageEntry,
+	type SessionMemoryPolicy,
 	type SessionOrigin,
 	type SessionTitleSource,
 	type SessionSpend,
@@ -1169,6 +1170,8 @@ export class SessionManager {
 	#bodyRevision = 0;
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
+	#memoryPolicyRevision = 0;
+	#inheritedMemoryPolicy?: () => SessionMemoryPolicy;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
 	#entries: SessionEntry[] = [];
@@ -2522,6 +2525,15 @@ export class SessionManager {
 		if (this.#released) {
 			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
 			return;
+		}
+		if (
+			(entry.type === "message" ||
+				entry.type === "custom_message" ||
+				entry.type === "compaction" ||
+				entry.type === "branch_summary") &&
+			this.isMemoryDisabled()
+		) {
+			entry.memoryExcluded = true;
 		}
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
@@ -4056,8 +4068,8 @@ export class SessionManager {
 	 * Import a frozen, already-materialized message. Summary messages already
 	 * carry their replay metadata and must not enact a second context rewrite.
 	 */
-	appendMaterializedContextMessage(message: AgentMessage): string {
-		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
+	appendMaterializedContextMessage(message: AgentMessage, memoryExcluded?: true): string {
+		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message, memoryExcluded };
 		this.#recordEntry(entry);
 		return entry.id;
 	}
@@ -4519,6 +4531,39 @@ export class SessionManager {
 
 	getHeader(): SessionHeader | null {
 		return this.#header;
+	}
+
+	getMemoryPolicy(): SessionMemoryPolicy {
+		const inherited = this.#inheritedMemoryPolicy?.();
+		return {
+			disabled: this.#header.memoryDisabled === true || inherited?.disabled === true,
+			revision: this.#memoryPolicyRevision + (inherited?.revision ?? 0),
+		};
+	}
+
+	isMemoryDisabled(): boolean {
+		return this.getMemoryPolicy().disabled;
+	}
+
+	setInheritedMemoryPolicy(policy: () => SessionMemoryPolicy): void {
+		this.#inheritedMemoryPolicy = policy;
+	}
+
+	async setMemoryDisabled(disabled: boolean): Promise<void> {
+		const previous = this.#header.memoryDisabled;
+		if ((previous === true) === disabled) return;
+		this.#header.memoryDisabled = disabled ? true : undefined;
+		this.#memoryPolicyRevision++;
+		if (!this.#persist || !this.#sessionFile) return;
+		this.#rewriteRequired = true;
+		try {
+			await this.ensureOnDisk();
+		} catch (error) {
+			this.#header.memoryDisabled = previous;
+			this.#memoryPolicyRevision++;
+			this.#rewriteRequired = true;
+			throw error;
+		}
 	}
 
 	static getInheritedProviderPromptCacheKey(header: SessionHeader | undefined): string | undefined {

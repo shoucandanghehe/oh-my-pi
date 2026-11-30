@@ -1100,8 +1100,27 @@ export class CommandController {
 	async handleMemoryCommand(text: string): Promise<void> {
 		const argumentText = text.slice(7).trim();
 		const action = argumentText.split(/\s+/, 1)[0]?.toLowerCase() || "view";
+		if (action === "off" || action === "on") {
+			try {
+				await this.ctx.session.setMemoryDisabled(action === "off");
+				this.ctx.showStatus(
+					action === "off"
+						? "Memory disabled for this session."
+						: this.ctx.sessionManager.isMemoryDisabled()
+							? "Memory is disabled by the owning session."
+							: "This session uses the configured memory backend.",
+				);
+			} catch (error) {
+				this.ctx.showError(`Memory ${action} failed: ${error instanceof Error ? error.message : String(error)}`);
+			}
+			return;
+		}
 		const agentDir = this.ctx.settings.getAgentDir();
-		const backend = await resolveMemoryBackend(this.ctx.settings);
+		const backend = await resolveMemoryBackend(this.ctx.settings, this.ctx.sessionManager.isMemoryDisabled());
+		if (backend.id === "off") {
+			this.ctx.showStatus("Memory is off for this session.");
+			return;
+		}
 
 		if (action === "view") {
 			const payload = await backend.buildDeveloperInstructions(
@@ -1186,7 +1205,7 @@ export class CommandController {
 			return;
 		}
 
-		this.ctx.showError("Usage: /memory <view|stats|diagnose|clear|reset|enqueue|rebuild|queue|sync|mm ...>");
+		this.ctx.showError("Usage: /memory <off|on|view|stats|diagnose|clear|reset|enqueue|rebuild|queue|sync|mm ...>");
 	}
 
 	async #handleMentalModelsSubcommand(argumentText: string): Promise<void> {

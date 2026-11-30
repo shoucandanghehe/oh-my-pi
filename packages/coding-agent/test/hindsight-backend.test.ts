@@ -28,6 +28,7 @@ import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 interface FakeSessionDeps {
 	sessionId: string;
 	cwd?: string;
+	memoryDisabled?: boolean;
 	entries?: Array<{ role: "user" | "assistant"; text: string }>;
 	settings?: Settings;
 }
@@ -82,6 +83,8 @@ function makeFakeSession(deps: FakeSessionDeps) {
 		memoryEnabled: true,
 		settings: deps.settings ?? Settings.isolated(),
 		sessionManager: {
+			getMemoryPolicy: () => ({ disabled: deps.memoryDisabled === true, revision: deps.memoryDisabled ? 1 : 0 }),
+			isMemoryDisabled: () => deps.memoryDisabled === true,
 			getEntries,
 			getBranch: getEntries,
 			appendCustomEntry: () => "",
@@ -486,6 +489,45 @@ describe("hindsightBackend live bank routing (#1902)", () => {
 		await Bun.sleep(0);
 		expect(retainSpy).toHaveBeenCalledTimes(1);
 		expect(retainSpy.mock.calls[0][0]).toBe("live-Minigames-proj");
+	});
+
+	it("does not reinstall a backend when memory is switched off during a routing rebuild", async () => {
+		const settings = Settings.isolated({
+			"memory.backend": "hindsight",
+			"hindsight.apiUrl": "http://localhost:8888",
+			"hindsight.mentalModelsEnabled": false,
+		});
+		cfgHindsightBankId.override(settings, "source");
+		cfgHindsightScoping.override(settings, "global");
+		const deps: FakeSessionDeps = { sessionId: "s-off-during-rebuild", settings };
+		const session = makeFakeSession(deps);
+		await hindsightBackend.start({
+			session: session as never,
+			settings,
+			modelRegistry: {} as never,
+			agentDir: "/tmp",
+			taskDepth: 0,
+		});
+		const initial = session.getHindsightSessionState()!;
+		const flushing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const flush = vi.spyOn(initial, "flushRetainQueue").mockImplementation(() => {
+			flushing.resolve();
+			return release.promise;
+		});
+		cfgHindsightBankId.override(settings, "destination");
+		const rebuild = hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
+		await Promise.race([flushing.promise, rebuild]);
+		expect(flush).toHaveBeenCalledTimes(1);
+
+		deps.memoryDisabled = true;
+		session.setHindsightSessionState(undefined);
+		initial.dispose();
+		release.resolve();
+		await rebuild;
+
+		expect(session.getHindsightSessionState()).toBeUndefined();
+		expect(session.listenerCount()).toBe(0);
 	});
 
 	it.each([undefined, 6144])("creates the bank before seeding with generation budget override %s", async maxTokens => {
