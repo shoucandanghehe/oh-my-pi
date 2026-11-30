@@ -149,6 +149,7 @@ async function spawnAndPark() {
 					getArtifactManager: () => undefined,
 					getSessionId: () => "root-session",
 				},
+				createSubagentMemoryScope: () => ({ policy: () => ({ disabled: false, revision: 0 }), states: () => ({}) }),
 				effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 				preparedExtensions,
 			} as unknown as AgentSession;

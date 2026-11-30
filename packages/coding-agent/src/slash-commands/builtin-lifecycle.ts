@@ -417,7 +417,26 @@ async function resolvePinTarget(
 async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	const { session, settings, cwd } = runtime;
 	const verb = (command.args.trim().split(/\s+/)[0] ?? "").toLowerCase() || "view";
-	const backend = await resolveMemoryBackend(settings);
+	if (verb === "off" || verb === "on") {
+		try {
+			await session.setMemoryDisabled(verb === "off");
+		} catch (error) {
+			return usage(error instanceof Error ? error.message : String(error), runtime);
+		}
+		await runtime.output(
+			verb === "off"
+				? "Memory disabled for this session."
+				: session.sessionManager.isMemoryDisabled()
+					? "Memory is disabled by the owning session."
+					: "This session uses the configured memory backend.",
+		);
+		return;
+	}
+	const backend = await resolveMemoryBackend(settings, session.sessionManager.isMemoryDisabled());
+	if (backend.id === "off") {
+		await runtime.output("Memory is off for this session.");
+		return;
+	}
 	const agentDir = settings.getAgentDir();
 	switch (verb) {
 		case "view": {
@@ -455,7 +474,7 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 				runtime,
 			);
 		default:
-			return usage("Usage: /memory <view|stats|diagnose|clear|reset|enqueue|rebuild|queue|sync>", runtime);
+			return usage("Usage: /memory <off|on|view|stats|diagnose|clear|reset|enqueue|rebuild|queue|sync>", runtime);
 	}
 }
 
@@ -755,6 +774,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		acpDescription: "Manage memory",
 		acpInputHint: "<subcommand>",
 		subcommands: subcommands({
+			off: "Disable memory for this session, including on resume",
+			on: "Resume using the configured memory backend",
 			view: "Show current memory injection payload",
 			stats: "Show memory backend statistics",
 			diagnose: "Run memory backend diagnostics",

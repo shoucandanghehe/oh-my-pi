@@ -176,7 +176,7 @@ export class TanCommandController {
 		const thinkingLevel = session.configuredThinkingLevel();
 		const systemPrompt = [...session.systemPrompt];
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
-		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
+		const parentMemoryScope = session.createSubagentMemoryScope();
 		const toolNames = session.getEnabledToolNames();
 		const activeToolNames = session.getActiveToolNames();
 		const mountedToolNames = session.getMountedToolCommandNames();
@@ -286,7 +286,10 @@ export class TanCommandController {
 								sessionManager: cloneManager,
 								model,
 								thinkingLevel,
-								systemPrompt,
+								systemPrompt: defaultPrompt => {
+									const policy = cloneManager.getMemoryPolicy();
+									return policy.disabled || policy.revision > 0 ? defaultPrompt : systemPrompt;
+								},
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
@@ -322,7 +325,7 @@ export class TanCommandController {
 								preloadedExtensionPaths: parentExtensionPaths?.length ? [...parentExtensionPaths] : undefined,
 								extensionRoots: () => parentExtensionRoots,
 								localProtocolOptions,
-								parentMnemopiSessionState,
+								parentMemoryScope,
 							});
 							clone = created.session;
 							await clone.setActiveToolPresentation(toolNames, mountedToolNames);

@@ -81,12 +81,14 @@ export class LearnTool implements AgentTool<LearnSchema> {
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): LearnTool | null {
+		if (session.sessionManager?.isMemoryDisabled?.()) return null;
 		if (!cfgAutolearnEnabled.get(session.settings)) return null;
 		const stores = cfgMemoryBackend.get(session.settings) === "local" || hasRecallBackend(session);
 		return stores ? new LearnTool(session) : null;
 	}
 
 	async execute(toolCallId: string, params: LearnParams): Promise<AgentToolResult> {
+		if (this.session.sessionManager?.isMemoryDisabled?.()) throw new Error("Memory is off for this session.");
 		const memoryMessage = await this.#storeLesson(toolCallId, params);
 		const skill = params.skill;
 		if (!skill) return textResult(`${memoryMessage}.`, { skill: null });

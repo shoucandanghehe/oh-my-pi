@@ -54,7 +54,7 @@ describe("HindsightSessionState mental-model freeze", () => {
 					return () => listeners.delete(fn);
 				},
 				refreshBaseSystemPrompt: async () => {},
-				sessionManager: { getEntries: () => [] },
+				sessionManager: { getEntries: () => [], isMemoryDisabled: () => false },
 			} as never,
 			banksSet: new Set(),
 			lastRetainedTurn: 0,
@@ -121,6 +121,8 @@ describe("SessionMemory mental-model boundary reload", () => {
 			settings: Settings.isolated({ "memory.backend": "hindsight" }),
 			modelRegistry: {},
 			isDisposed: () => false,
+			isMemoryDisabled: () => false,
+			getMemoryPolicy: () => ({ disabled: false, revision: 0 }),
 			memoryBackendSession: () => ({}),
 			getHindsightSessionState: () => state,
 			setHindsightSessionState: () => {},

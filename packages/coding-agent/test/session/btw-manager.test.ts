@@ -5,6 +5,7 @@ import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { BtwManager } from "@oh-my-pi/pi-coding-agent/session/btw-manager";
 import { BtwSessionStore } from "@oh-my-pi/pi-coding-agent/session/btw-session-store";
@@ -97,6 +98,11 @@ it("reopens two independent child journals with their own drafts, frozen snapsho
 		const child = await manager.session(first);
 		expect(child).not.toBe(main);
 		await manager.prompt(first, "follow-up question");
+		expect(
+			extractMessages(child.sessionManager.getEntries())
+				.filter(message => message.role === "user")
+				.map(message => message.content),
+		).toEqual(["first question", "follow-up question"]);
 		expect(manager.thread(first)?.turns.map(turn => turn.replyText)).toEqual([
 			"reply:first question",
 			"reply:follow-up question",

@@ -902,6 +902,10 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 						getArtifactManager: () => undefined,
 						getSessionId: () => "live-session",
 					},
+					createSubagentMemoryScope: () => ({
+						policy: () => ({ disabled: true, revision: 0 }),
+						states: () => ({}),
+					}),
 					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 				} as unknown as AgentSession;
 				const reviver = await createPersistedSubagentReviverFactory({

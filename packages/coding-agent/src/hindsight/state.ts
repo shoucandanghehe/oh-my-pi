@@ -637,7 +637,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * delivered from the outbox on the next start.
 	 */
 	async #retainIfDue(kind: "auto" | "remaining"): Promise<void> {
-		if (!this.config.autoRetain) return;
+		if (!this.config.autoRetain || this.session.sessionManager.isMemoryDisabled()) return;
 		const signal = kind === "remaining" ? this.#remainingSignal : undefined;
 		// Cheap gate first: most turn ends are not retain turns, so skip text extraction.
 		const manager = this.session.sessionManager;
@@ -921,6 +921,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// a yielded pause is the model finishing its turn while such work keeps the run
 			// open. Non-yielded pauses continue the model's own work (retry, compaction).
 			if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
+				if (this.session.sessionManager.isMemoryDisabled()) return;
 				void this.#requestRetain("auto");
 				// Drain any queued tool-initiated retain calls now that the turn
 				// is settled. The queue is also debounced/size-bounded, but

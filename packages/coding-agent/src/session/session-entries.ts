@@ -117,6 +117,8 @@ export interface SessionHeader {
 	providerPromptCacheKey?: string;
 	/** Local-only Task candidate, gated by the actual request model's cache policy; omitted from shares and HTML. */
 	taskPromptCacheKey?: string;
+	/** This conversation paused its built-in memory backend. */
+	memoryDisabled?: true;
 	/**
 	 * Last entry a fork copied from its parent with the inherited spend reset (`forkFrom` with
 	 * `resetInheritedCost`). Model calls at or before it, in file order, are the parent's: billing
@@ -175,6 +177,11 @@ export function parseSessionForkTrigger(value: unknown): SessionForkTrigger | un
 	return SESSION_FORK_TRIGGERS.find(trigger => trigger === value);
 }
 
+export interface SessionMemoryPolicy {
+	readonly disabled: boolean;
+	readonly revision: number;
+}
+
 export interface NewSessionOptions {
 	parentSession?: string;
 	/** What created the session from `parentSession`; defaults to `linked`. Ignored without `parentSession`. */
@@ -203,6 +210,8 @@ export interface SessionEntryBase {
 	id: string;
 	parentId: string | null;
 	timestamp: string;
+	/** Recorded while memory was disabled; never use this entry as a memory source. */
+	memoryExcluded?: true;
 	/**
 	 * omp build that wrote this entry, set on every entry this session's process authors. Copies
 	 * (forks, branches, collab replicas) keep the original writer. Absent on older entries.
@@ -614,6 +623,7 @@ export function replayContextRevisions(path: readonly SessionEntry[]): SessionEn
 					timestamp: target.timestamp,
 					runtime: target.runtime,
 					activeLeafId: target.activeLeafId,
+					memoryExcluded: target.memoryExcluded,
 				};
 				rawContextEntries.set(projected[targetIndex], rawSessionEntry(target));
 			}

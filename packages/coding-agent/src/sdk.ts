@@ -208,6 +208,7 @@ import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
+import type { SubagentMemoryScope } from "./memory-backend/types";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
@@ -1047,6 +1048,7 @@ export interface CreateAgentSessionOptions {
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	/** Parent Mnemopi state: subagents alias it; a top-level fork (`/tan`) inherits its delivered recall. */
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
+	parentMemoryScope?: SubagentMemoryScope;
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
@@ -1825,6 +1827,7 @@ export interface AutoLearnCaptureRunnerOptions {
 	onCaptureStopped?: (stop: AutoLearnCaptureStop) => void;
 	/** Resolves the capture tools per run, so live `autolearn.enabled` / backend changes apply. */
 	captureTools: () => AgentTool[];
+	captureMessages?: () => AgentMessage[] | undefined;
 	createAgent: (options: AgentOptions) => Agent;
 	/** The cache key the primary loop sends for `model`; falls back to the source agent's key, then its session id. */
 	primaryPromptCacheKey?: (model: Model) => string | undefined;
@@ -1880,7 +1883,7 @@ export function createAutoLearnCaptureRunner(
 		const sourceThinkingLevel = source.thinkingLevel;
 		const sourceDisableReasoning = source.disableReasoning;
 		const sourceTools = [...source.tools];
-		const sourceMessages = [...source.messages];
+		const sourceMessages = options.captureMessages?.() ?? [...source.messages];
 		const sourceSentToolDefinitions = options.sourceAgent.copySentToolDefinitions();
 		const capturePromptCacheKey =
 			options.primaryPromptCacheKey?.(sourceModel) ??
@@ -2399,6 +2402,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	if (path.resolve(agentDir) !== path.resolve(getAgentDir())) {
 		sessionManager.setRecapJournalPath(getHistoryDbPath(agentDir));
 	}
+	if (options.parentMemoryScope) sessionManager.setInheritedMemoryPolicy(options.parentMemoryScope.policy);
 	const configuredDirs = options.additionalDirectories
 		? options.additionalDirectories
 		: cfgWorkspaceAdditionalDirectories.get(settings);
@@ -2993,6 +2997,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
 			getAgentId: () => resolvedAgentId,
 			getAgentSession: () => session,
+			createSubagentMemoryScope: () => session.createSubagentMemoryScope(),
 			getPromptCacheKey: () => {
 				if (!session) return undefined;
 				const model = session.agent.state.model;
@@ -4822,7 +4827,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					setActiveRules(nextActiveRules);
 				}
 			}
-			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
+			const memoryBackend = restrictToolNames
+				? undefined
+				: await resolveMemoryBackend(settings, sessionManager.isMemoryDisabled());
 			const memoryInstructions = memoryBackend
 				? await memoryBackend.buildDeveloperInstructions(
 						agentDir,
@@ -6026,11 +6033,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			memoryEnabled: !restrictToolNames,
 			memoryAgentDir: agentDir,
 			memoryTaskDepth: taskDepth,
+			parentMemoryScope: options.parentMemoryScope,
 			createMemoryTools: restrictToolNames
 				? undefined
 				: async () => {
 						const tools = await Promise.all(
-							MEMORY_BACKEND_TOOL_NAMES.map(name => BUILTIN_TOOLS[name](toolSession)),
+							MEMORY_BACKEND_TOOL_NAMES.filter(
+								name => name !== "learn" || taskDepth === 0 || explicitlyRequestedToolNames?.includes(name),
+							).map(name => BUILTIN_TOOLS[name](toolSession)),
 						);
 						return tools.filter((tool): tool is AgentTool => tool !== null);
 					},
@@ -6792,15 +6802,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		const startMemoryBackend = async () => {
-			const memoryBackend = await resolveMemoryBackend(settings);
+			const memoryBackend = await resolveMemoryBackend(settings, sessionManager.isMemoryDisabled());
 			await memoryBackend.start({
 				session,
 				settings,
 				modelRegistry,
 				agentDir,
 				taskDepth,
-				parentHindsightSessionState: options.parentHindsightSessionState,
-				parentMnemopiSessionState: options.parentMnemopiSessionState,
+				...(options.parentMemoryScope
+					? options.parentMemoryScope.states()
+					: {
+							parentHindsightSessionState: options.parentHindsightSessionState,
+							parentMnemopiSessionState: options.parentMnemopiSessionState,
+						}),
 			});
 		};
 		// Skill mutations the auto-learn capture reports, batched into one notice per run: the capture
@@ -6826,6 +6840,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				(["manage_skill", "learn"] as const)
 					.map(name => session.getToolByName(name))
 					.filter((tool): tool is AgentTool => tool !== undefined),
+			captureMessages: () => {
+				const branch = sessionManager.getBranchView();
+				const excluded = branch.findLastIndex(entry => entry.memoryExcluded);
+				if (excluded < 0) return undefined;
+				// A compacted snapshot can carry off-period text. Capture only the current,
+				// eligible turn directly from the journal when the transcript has mixed policy.
+				const user = branch.findLastIndex(entry => entry.type === "message" && entry.message.role === "user");
+				return branch
+					.slice(Math.max(excluded + 1, user))
+					.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+			},
 			onPayload,
 			onResponse,
 			// A stopped capture spent requests nobody saw; say why it ended.

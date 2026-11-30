@@ -119,6 +119,7 @@ export function findPersistedRecall(
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
 		if (entry.type === "reset_boundary") return undefined;
+		if (entry.memoryExcluded) continue;
 		if (entry.type === "message") {
 			turnFollowed = true;
 		} else if (entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE) {
