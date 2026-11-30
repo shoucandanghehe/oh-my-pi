@@ -52,10 +52,12 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemoryRetainTool | null {
+		if (session.sessionManager?.isMemoryDisabled?.()) return null;
 		return hasRecallBackend(session) ? new MemoryRetainTool(session) : null;
 	}
 
 	async execute(toolCallId: string, params: MemoryRetainParams): Promise<AgentToolResult<MemoryRetainDetails>> {
+		if (this.session.sessionManager?.isMemoryDisabled?.()) throw new Error("Memory is off for this session.");
 		const { items } = params;
 		const count = items.length;
 		const anyGlobal = items.some(item => item.scope === "global");

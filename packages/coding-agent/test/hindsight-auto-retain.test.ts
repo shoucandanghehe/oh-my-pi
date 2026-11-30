@@ -109,12 +109,14 @@ beforeEach(() => {
 /** `priorTurns`: turns the transcript holds before the state starts tracking (a resumed session). */
 function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: HindsightSessionState, priorTurns = 0) {
 	const entries: unknown[] = [];
+	let memoryDisabled = false;
 	let turn = 0;
-	const addTurn = () => {
+	const addTurn = (memoryExcluded?: true) => {
 		turn++;
-		entries.push({ type: "message", message: { role: "user", content: `question ${turn}` } });
+		entries.push({ type: "message", memoryExcluded, message: { role: "user", content: `question ${turn}` } });
 		entries.push({
 			type: "message",
+			memoryExcluded,
 			message: { role: "assistant", content: [{ type: "text", text: `answer ${turn}` }] },
 		});
 	};
@@ -124,7 +126,7 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 	const notices: string[] = [];
 	const notified = Promise.withResolvers<void>();
 	const session = {
-		sessionManager: { getEntries: () => entries },
+		sessionManager: { getEntries: () => entries, isMemoryDisabled: () => memoryDisabled },
 		subscribe(listener: (event: AgentSessionEvent) => void) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
@@ -153,6 +155,9 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 		client,
 		state,
 		flush,
+		setMemoryDisabled(disabled: boolean) {
+			memoryDisabled = disabled;
+		},
 		addTurn,
 		notices,
 		notified: notified.promise,
@@ -228,6 +233,41 @@ describe("Hindsight auto-retain triggers", () => {
 		h.emit(agentEnd);
 		await settle();
 		expect(h.client.calls).toHaveLength(1);
+	});
+
+	it("retains only eligible history without advancing the cadence for off turns", async () => {
+		const h = makeHarness({ retainEveryNTurns: 2 });
+		h.addTurn();
+		h.emit(agentEnd);
+		await settle();
+
+		h.setMemoryDisabled(true);
+		h.addTurn(true);
+		h.emit(agentEnd);
+		expect(h.flush).toHaveBeenCalledTimes(1);
+		await h.state.retainRemainingTurns();
+		expect(h.client.calls).toHaveLength(0);
+
+		h.setMemoryDisabled(false);
+		h.emit(agentEnd);
+		await settle();
+		expect(h.client.calls).toHaveLength(0);
+
+		h.addTurn();
+		h.emit(agentEnd);
+		await settle();
+		expect(h.client.calls).toHaveLength(1);
+		const transcript = h.client.calls[0].transcript;
+		expect(transcript).toContain("question 1");
+		expect(transcript).toContain("answer 1");
+		expect(transcript).not.toContain("question 2");
+		expect(transcript).not.toContain("answer 2");
+		expect(transcript).toContain("question 3");
+		expect(transcript).toContain("answer 3");
+
+		await h.state.forceRetainCurrentSession();
+		expect(h.client.calls[1].transcript).toBe(transcript);
+		expect(h.state.lastRetainedTurn).toBe(2);
 	});
 
 	it("coalesces triggers during an in-flight retain into one follow-up carrying the latest turn", async () => {

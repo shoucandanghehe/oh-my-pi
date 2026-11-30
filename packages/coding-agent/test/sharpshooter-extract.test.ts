@@ -8,6 +8,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	buildSharpshooterEnvelope,
 	flushSharpshooterExtraction,
@@ -25,6 +26,16 @@ function message(role: "user" | "assistant", content: unknown): AgentMessage {
 
 const noToolReply = () => createAssistantMessage("No tool call.");
 
+function journalEntries(messages: readonly AgentMessage[]): SessionMessageEntry[] {
+	return messages.map((message, index) => ({
+		type: "message",
+		id: `entry-${index}`,
+		parentId: index === 0 ? null : `entry-${index - 1}`,
+		timestamp: new Date(message.timestamp).toISOString(),
+		message,
+	}));
+}
+
 function extractionDependencies(
 	cwd: string,
 	prompt: string,
@@ -39,11 +50,16 @@ function extractionDependencies(
 		getAvailable: () => [model],
 		resolver: () => async () => "test-key",
 	} as unknown as ModelRegistry;
+	const messages = [message("user", prompt)];
 	const session = {
 		isDisposed: false,
-		messages: [message("user", prompt)],
+		messages,
 		sessionId,
-		sessionManager: { getCwd: () => cwd },
+		sessionManager: {
+			getCwd: () => cwd,
+			getBranchView: () => journalEntries(messages),
+			isMemoryDisabled: () => false,
+		},
 	} as unknown as AgentSession;
 	return { modelRegistry, session, settings };
 }
@@ -68,7 +84,7 @@ describe("buildSharpshooterEnvelope", () => {
 			message("user", [{ type: "text", text: "Keep the cyan status indicator exactly as designed." }]),
 		];
 
-		const envelope = buildSharpshooterEnvelope(messages);
+		const envelope = buildSharpshooterEnvelope(journalEntries(messages));
 
 		expect(envelope?.prompt).toBe("Keep the cyan status indicator exactly as designed.");
 		expect(envelope?.previousHuman).toHaveLength(400);
@@ -82,13 +98,39 @@ describe("buildSharpshooterEnvelope", () => {
 
 	it("returns no referent fields when none are available and undefined without a user prompt", () => {
 		expect(
-			buildSharpshooterEnvelope([
-				message("user", [{ type: "text", text: "This prompt has no prior conversation." }]),
-			]),
+			buildSharpshooterEnvelope(
+				journalEntries([message("user", [{ type: "text", text: "This prompt has no prior conversation." }])]),
+			),
 		).toEqual({ prompt: "This prompt has no prior conversation." });
 		expect(
-			buildSharpshooterEnvelope([message("assistant", [{ type: "text", text: "No user yet" }])]),
+			buildSharpshooterEnvelope(journalEntries([message("assistant", [{ type: "text", text: "No user yet" }])])),
 		).toBeUndefined();
+	});
+
+	it("does not extract an excluded startup prompt or use excluded context for a new prompt", () => {
+		const entries = journalEntries([
+			message("user", "Prior eligible request."),
+			message("assistant", [{ type: "text", text: "Prior eligible reply." }]),
+			message("assistant", [{ type: "text", text: "Excluded reply." }]),
+			message("user", "Excluded request."),
+		]);
+		entries[2].memoryExcluded = true;
+		entries[3].memoryExcluded = true;
+		expect(buildSharpshooterEnvelope(entries)).toBeUndefined();
+
+		const current = message("user", "New eligible request.");
+		expect(buildSharpshooterEnvelope(entries, current)).toEqual({
+			prompt: "New eligible request.",
+			previousHuman: "Prior eligible request.",
+			assistantContext: "Prior eligible reply.",
+		});
+		const reset = {
+			type: "reset_boundary",
+			id: "reset",
+			parentId: entries[3].id,
+			timestamp: entries[3].timestamp,
+		} as const;
+		expect(buildSharpshooterEnvelope([...entries, reset], current)).toEqual({ prompt: "New eligible request." });
 	});
 });
 
