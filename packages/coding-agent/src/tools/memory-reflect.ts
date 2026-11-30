@@ -31,10 +31,12 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemoryReflectTool | null {
+		if (session.sessionManager?.isMemoryDisabled?.()) return null;
 		return hasRecallBackend(session) ? new MemoryReflectTool(session) : null;
 	}
 
 	async execute(_id: string, params: MemoryReflectParams, signal?: AbortSignal): Promise<AgentToolResult> {
+		if (this.session.sessionManager?.isMemoryDisabled?.()) throw new Error("Memory is off for this session.");
 		return untilAborted(signal, async () => {
 			const text = await this.#reflect(params);
 			return { content: [{ type: "text", text }], details: {} };

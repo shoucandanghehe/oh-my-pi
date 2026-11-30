@@ -54,7 +54,7 @@ describe("HindsightSessionState mental-model freeze", () => {
 					return () => listeners.delete(fn);
 				},
 				proposeHeadRefresh: async () => {},
-				sessionManager: { getEntries: () => [] },
+				sessionManager: { getEntries: () => [], isMemoryDisabled: () => false },
 			} as never,
 			banksSet: new Set(),
 			lastRetainedTurn: 0,
@@ -114,13 +114,15 @@ describe("SessionMemory mental-model boundary reload", () => {
 			published.push(state.mentalModelsSnippet);
 		};
 		stateSession.proposeHeadRefresh = publishBoundary;
-		state.mentalModelsSnippet = OLD;
+		state.mentalModelsSnapshot = { block: OLD };
 		state.mentalModelsLoadedAt = Date.now();
 		const host = {
 			agent: { sessionId: "next-session" },
 			settings: Settings.isolated({ "memory.backend": "hindsight" }),
 			modelRegistry: {},
 			isDisposed: () => false,
+			isMemoryDisabled: () => false,
+			getMemoryPolicy: () => ({ disabled: false, revision: 0 }),
 			memoryBackendSession: () => ({}),
 			getHindsightSessionState: () => state,
 			setHindsightSessionState: () => {},

@@ -129,6 +129,7 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
  * worker-hosted `runSubprocess`; returns a shallow copy (other fields are untouched).
  *
  * - `extensionRoots`: called synchronously by the child → `rpcSync`.
+ * - `parentMemoryScope`: live session policy and backend aliases → `rpcSync`.
  * - `customTools`: {@link toWorkerCustomTool} views.
  * - `parentTelemetry`: `toWorkerTelemetryConfig` (captures the active span as the child's parent, so
  *   call this inside the parent's `execute_tool task` context).
@@ -141,6 +142,8 @@ export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOpti
 	const bridged: ExecutorOptions = { ...options };
 	const extensionRoots = options.extensionRoots;
 	if (extensionRoots) bridged.extensionRoots = rpcSync(() => extensionRoots());
+	const memory = options.parentMemoryScope;
+	if (memory) bridged.parentMemoryScope = { policy: rpcSync(memory.policy), states: rpcSync(memory.states) };
 	if (options.customTools) bridged.customTools = options.customTools.map(tool => toWorkerCustomTool(tool));
 	if (options.parentTelemetry) bridged.parentTelemetry = toWorkerTelemetryConfig(options.parentTelemetry);
 	return bridged;

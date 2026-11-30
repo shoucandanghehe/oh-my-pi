@@ -832,7 +832,7 @@ function extractPersistableMessages(payload: string): AgentMessage[] {
 	for (const row of rows) {
 		if (!row || typeof row !== "object") continue;
 		const entry = row as Record<string, unknown>;
-		if (entry.type !== "message") continue;
+		if (entry.type !== "message" || entry.memoryExcluded === true) continue;
 		const maybeMessage = entry.message;
 		if (!maybeMessage || typeof maybeMessage !== "object") continue;
 		const message = maybeMessage as AgentMessage;
@@ -972,6 +972,7 @@ async function runStage1Job(options: {
 			Math.floor(modelMaxTokens * config.rolloutPayloadPercent),
 		);
 		const truncatedItems = await buildStage1RolloutItems(claim.rolloutPath, budgetTokens);
+		if (!truncatedItems || truncatedItems === "[]") return { kind: "no_output" };
 		const inputPrompt = prompt.render(stageOneInputTemplate, {
 			thread_id: claim.threadId,
 			response_items_json: truncatedItems,

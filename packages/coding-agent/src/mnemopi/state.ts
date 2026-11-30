@@ -947,6 +947,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		this.unsubscribe?.();
 		this.unsubscribe = this.session.subscribe((event: AgentSessionEvent) => {
 			if (event.type === "agent_start") {
+				if (this.session.sessionManager.isMemoryDisabled()) return;
 				void this.maybeRecallOnAgentStart().catch(error => {
 					this.#logLifecycleFailure(
 						"agent_start recall",
@@ -955,6 +956,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					);
 				});
 			} else if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
+				if (this.session.sessionManager.isMemoryDisabled()) return;
 				// The run's `agent_end` waits until no job, child agent or peer can resume it;
 				// a yielded pause ends the model's turn while such work keeps the run open.
 				void this.maybeRetainOnAgentEnd(event.messages).catch(error => {

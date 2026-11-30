@@ -32,10 +32,12 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemoryRecallTool | null {
+		if (session.sessionManager?.isMemoryDisabled?.()) return null;
 		return hasRecallBackend(session) ? new MemoryRecallTool(session) : null;
 	}
 
 	async execute(_id: string, params: MemoryRecallParams, signal?: AbortSignal): Promise<AgentToolResult> {
+		if (this.session.sessionManager?.isMemoryDisabled?.()) throw new Error("Memory is off for this session.");
 		return untilAborted(signal, async () => {
 			const found = await this.#recall(params.query);
 			if (!found)

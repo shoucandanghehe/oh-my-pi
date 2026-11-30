@@ -214,6 +214,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 			getSessionId: () => "root-session",
 			getStorage: () => new FileSessionStorage(),
 		},
+		createSubagentMemoryScope: () => ({ policy: () => ({ disabled: false, revision: 0 }), states: () => ({}) }),
 		sessionFile: path.join(cwd, "parent.jsonl"),
 		get effectiveExtensionRoots() {
 			return owner.extensionRoots?.() ?? MERGE_ROOTS;

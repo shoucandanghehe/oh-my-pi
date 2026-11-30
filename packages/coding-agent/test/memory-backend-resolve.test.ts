@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createMemoryRuntimeContext, resolveMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 describe("resolveMemoryBackend", () => {
 	beforeEach(() => {
@@ -34,7 +35,7 @@ describe("resolveMemoryBackend", () => {
 		const memory = createMemoryRuntimeContext({
 			agentDir: "/tmp/agent",
 			cwd: "/tmp/project",
-			session: { settings } as never,
+			session: { settings, sessionManager: SessionManager.inMemory("/tmp/project") } as never,
 		});
 
 		await expect(memory.status()).resolves.toMatchObject({
