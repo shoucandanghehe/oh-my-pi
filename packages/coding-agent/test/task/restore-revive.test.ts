@@ -188,6 +188,7 @@ async function restoreInterruptedChild(
 	});
 	const session = {
 		sessionManager: active,
+		createSubagentMemoryScope: () => ({ policy: () => active.getMemoryPolicy(), states: () => ({}) }),
 		asyncJobManager: workspace.manager,
 		hasPausedAgents: () => false,
 		settings,

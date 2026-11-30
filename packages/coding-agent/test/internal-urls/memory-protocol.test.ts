@@ -54,7 +54,12 @@ function localSettings() {
 
 function registerLocal(cwd: string, id: string) {
 	registerSession(id, {
-		sessionManager: { getCwd: () => cwd, getArtifactsDir: () => null, getSessionId: () => id },
+		sessionManager: {
+			getCwd: () => cwd,
+			getArtifactsDir: () => null,
+			getSessionId: () => id,
+			isMemoryDisabled: () => false,
+		},
 		settings: localSettings(),
 	} as unknown as AgentSession);
 }
@@ -109,6 +114,23 @@ describe("MemoryProtocolHandler", () => {
 		await expect(router.resolve("memory://root", { settings })).rejects.toThrow("Unknown protocol: memory://");
 	});
 
+	it("blocks a session opt-out without blocking a peer using the same memory root", async () => {
+		await withMemoryFixture(async ({ cwd, memoryRoot }) => {
+			await Bun.write(path.join(memoryRoot, "memory_summary.md"), "shared summary");
+			const manager = SessionManager.inMemory(cwd);
+			const settings = localSettings();
+			registerSession(manager.getSessionId(), { sessionManager: manager, settings } as AgentSession);
+			const router = InternalUrlRouter.instance();
+			const context = { sessionId: manager.getSessionId(), cwd, settings };
+			await expect(router.resolve("memory://root", context)).resolves.toMatchObject({ content: "shared summary" });
+			await manager.setMemoryDisabled(true);
+			await expect(router.resolve("memory://root", context)).rejects.toThrow("Unknown protocol: memory://");
+			await expect(router.resolve("memory://root", { ...context, sessionId: "test-main" })).resolves.toMatchObject({
+				content: "shared summary",
+			});
+		});
+	});
+
 	it("reads memory through the calling session's configured registry", async () => {
 		await withMemoryFixture(async ({ cwd, memoryRoot }) => {
 			await Bun.write(path.join(memoryRoot, "memory_summary.md"), "custom registry summary");
@@ -119,7 +141,11 @@ describe("MemoryProtocolHandler", () => {
 				displayName: "custom-session",
 				kind: "main",
 				session: {
-					sessionManager: { getCwd: () => cwd, getSessionId: () => "custom-session" },
+					sessionManager: {
+						getCwd: () => cwd,
+						getSessionId: () => "custom-session",
+						isMemoryDisabled: () => false,
+					},
 					settings,
 				} as unknown as AgentSession,
 				sessionFile: null,
@@ -383,7 +409,13 @@ interface MnemopiFixture {
 function mnemopiSession(id: string, cwd: string): AgentSession {
 	return {
 		sessionId: id,
-		sessionManager: { getEntries: () => [], getCwd: () => cwd, getArtifactsDir: () => null, getSessionId: () => id },
+		sessionManager: {
+			getEntries: () => [],
+			getCwd: () => cwd,
+			getArtifactsDir: () => null,
+			getSessionId: () => id,
+			isMemoryDisabled: () => false,
+		},
 		emitNotice: () => {},
 		getHindsightSessionState: () => undefined,
 		settings: Settings.isolated({ "memory.backend": "mnemopi" }),
@@ -403,7 +435,12 @@ function hindsightChild(cwd: string, id: string) {
 	const sessionFile = path.join(cwd, `${id}.jsonl`);
 	const session = {
 		sessionFile,
-		sessionManager: { getCwd: () => cwd, getArtifactsDir: () => null, getSessionId: () => id },
+		sessionManager: {
+			getCwd: () => cwd,
+			getArtifactsDir: () => null,
+			getSessionId: () => id,
+			isMemoryDisabled: () => false,
+		},
 		settings: Settings.isolated({ "memory.backend": "hindsight" }),
 	} as unknown as AgentSession;
 	AgentRegistry.global().register({

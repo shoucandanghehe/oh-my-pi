@@ -13,6 +13,7 @@ import extractSystemTemplate from "../prompts/memories/sharpshooter-extract-syst
 import type { AgentSession } from "../session/agent-session";
 import { customMessageContentText } from "../session/checkpoint-entries";
 import { journalCompletion } from "../session/model-usage-journal";
+import type { SessionEntry } from "../session/session-entries";
 import { appendSharpshooterDelta } from "./queue";
 import type { SharpshooterDelta, SharpshooterDeltaKind, SharpshooterDeltaSource, SharpshooterFriction } from "./types";
 
@@ -111,30 +112,23 @@ function cleanEnvelopeContext(text: string, maxChars: number): string | undefine
 	return cleaned.slice(0, maxChars);
 }
 
-/** Build the extraction prompt and its bounded referent context from a transcript snapshot. */
+/** Build the extraction prompt and its bounded referent context from the active journal branch. */
 export function buildSharpshooterEnvelope(
-	messages: AgentMessage[],
+	entries: readonly SessionEntry[],
 	current?: AgentMessage,
 ): SharpshooterEnvelope | undefined {
-	// The triggering message may not be in `messages` yet (message_start fires
-	// before the session transcript appends), so scan strictly before it when
-	// present and treat the whole snapshot as history otherwise.
-	let currentUserIndex = messages.length;
-	if (current) {
-		const index = messages.lastIndexOf(current);
-		if (index >= 0) currentUserIndex = index;
-	} else {
-		currentUserIndex = -1;
-		for (let index = messages.length - 1; index >= 0; index--) {
-			if (messages[index]?.role === "user") {
-				currentUserIndex = index;
-				break;
-			}
-		}
-		if (currentUserIndex < 0) return undefined;
-	}
+	// A newly admitted user message may not have a row yet (message_start precedes
+	// persistence). Startup catch-up, by contrast, uses only a journaled prompt.
+	const currentUserIndex = entries.findLastIndex(
+		entry =>
+			entry.type === "reset_boundary" ||
+			(entry.type === "message" && (current ? entry.message === current : entry.message.role === "user")),
+	);
+	const candidate = entries[currentUserIndex];
+	const currentEntry = candidate?.type === "message" ? candidate : undefined;
+	if (currentEntry?.memoryExcluded) return undefined;
 
-	const currentMessage = current ?? messages[currentUserIndex];
+	const currentMessage = currentEntry?.message ?? current;
 	if (currentMessage?.role !== "user") return undefined;
 	const currentPrompt = visibleMessageText(currentMessage).trim();
 	if (!currentPrompt) return undefined;
@@ -143,9 +137,12 @@ export function buildSharpshooterEnvelope(
 	let assistantContext: string | undefined;
 	let foundPreviousHuman = false;
 	let foundAssistantContext = false;
-	for (let index = currentUserIndex - 1; index >= 0; index--) {
-		const message = messages[index];
-		if (!message) continue;
+	const contextEnd = currentEntry ? currentUserIndex : entries.length;
+	for (let index = contextEnd - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (entry.type === "reset_boundary") break;
+		if (entry.type !== "message" || entry.memoryExcluded) continue;
+		const message = entry.message;
 		if (!foundPreviousHuman && message.role === "user") {
 			foundPreviousHuman = true;
 			previousHuman = cleanEnvelopeContext(visibleMessageText(message), 400);
@@ -206,8 +203,14 @@ export function maybeStartSharpshooterExtraction(options: {
 }): void {
 	try {
 		const { session } = options;
-		if (session.isDisposed || (session as ExtractionHost)[kExtractionInFlight]) return;
-		const envelope = buildSharpshooterEnvelope(session.messages, options.message);
+		if (
+			session.isDisposed ||
+			session.sessionManager.isMemoryDisabled() ||
+			(session as ExtractionHost)[kExtractionInFlight]
+		) {
+			return;
+		}
+		const envelope = buildSharpshooterEnvelope(session.sessionManager.getBranchView(), options.message);
 		if (!envelope) return;
 		const trimmedPrompt = envelope.prompt.trim();
 		if (trimmedPrompt.startsWith("/")) return;

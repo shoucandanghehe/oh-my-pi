@@ -92,7 +92,8 @@ async function installMnemopiState(
 	session: AgentSession,
 	config: MnemopiBackendConfig,
 	inherited?: MnemopiSessionStateApi,
-): Promise<MnemopiSessionState> {
+): Promise<MnemopiSessionState | undefined> {
+	if (session.sessionManager.isMemoryDisabled()) return undefined;
 	const state = new MnemopiSessionState({
 		sessionId: session.sessionId,
 		config,
@@ -110,6 +111,7 @@ async function installMnemopiState(
 	const previous = setMnemopiSessionState(session, state);
 	await previous?.dispose();
 	try {
+		if (getMnemopiSessionState(session) !== state || session.sessionManager.isMemoryDisabled()) return undefined;
 		state.attachSessionListeners();
 		// Promote age-eligible working memory to episodic before the session's
 		// first write can TTL-trim unconsolidated retain/learn rows (#10770).
@@ -128,7 +130,7 @@ export const mnemopiBackend: MemoryBackend = {
 	async start(options: MemoryBackendStartOptions): Promise<void> {
 		const { session, settings, agentDir, modelRegistry } = options;
 		const sessionId = session.sessionId;
-		if (!sessionId) return;
+		if (!sessionId || session.sessionManager.isMemoryDisabled()) return;
 
 		if (options.taskDepth > 0) {
 			const parent = getMnemopiSessionStateFromParent(options);

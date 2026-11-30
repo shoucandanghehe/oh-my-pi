@@ -11,7 +11,6 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as taskExecutor from "@oh-my-pi/pi-coding-agent/task/executor";
 import { followMCPTools } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
@@ -308,20 +307,8 @@ describe("subagent session MCP tools follow the shared manager", () => {
 			session: null,
 			sessionFile,
 		});
-		const parentStub = {
-			sessionManager: {
-				getCwd: () => dir.path(),
-				getArtifactManager: () => undefined,
-				getSessionId: () => "root-session",
-				getStorage: () => new FileSessionStorage(),
-			},
-			sessionFile: dir.join("parent.jsonl"),
-			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
-			allowRestrictedExtensionTools: false,
-			getSessionAgents: () => [],
-		} as unknown as AgentSession;
 		const factory = createPersistedSubagentReviverFactory({
-			session: parentStub,
+			session: await spawnChild("ReviveParent"),
 			authStorage,
 			modelRegistry: new ModelRegistry(authStorage),
 			settings: Settings.isolated(),

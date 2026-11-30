@@ -17,6 +17,7 @@ import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
+import type { SubagentMemoryScope } from "../memory-backend/types";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
@@ -121,6 +122,7 @@ export interface PersistedReviveSpec {
 	readonly rootSessionId: string;
 	/** Owner of the revived ref ({@link AgentRef.ownerKey}); none when it was restored from disk. */
 	readonly ownerKey: string | undefined;
+	readonly parentMemoryScope: SubagentMemoryScope;
 	readonly costGate: CostGateApi;
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
@@ -225,6 +227,8 @@ export function createPersistedSubagentReviverFactory(
 		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
+			const rootSessionId = expectedRef.history?.rootSessionId ?? root.sessionManager.getSessionId();
+			const memory = root.createSubagentMemoryScope(rootSessionId);
 			const spec: PersistedReviveSpec = {
 				id: ref.id,
 				displayName: ref.displayName,
@@ -237,8 +241,9 @@ export function createPersistedSubagentReviverFactory(
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
-				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
+				rootSessionId,
 				ownerKey: expectedRef.ownerKey,
+				parentMemoryScope: { policy: rpcSync(memory.policy), states: rpcSync(memory.states) },
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
@@ -532,6 +537,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
 			ownerKey: spec.ownerKey,
+			parentMemoryScope: spec.parentMemoryScope,
 			oauthAccountPools,
 			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.
@@ -562,7 +568,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			inheritContext: parent => ({
 				skills: init.skills && parent.skills && selectNarrowedSkills(parent.skills, init.skills, init.hiddenSkills),
 			}),
-			systemPrompt: () => [...init.systemPrompt],
+			systemPrompt: defaultPrompt => {
+				const policy = reopened.getMemoryPolicy();
+				return policy.disabled || policy.revision > 0 ? defaultPrompt : [...init.systemPrompt];
+			},
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,

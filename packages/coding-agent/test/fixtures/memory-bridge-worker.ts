@@ -6,6 +6,8 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { hindsightBackend } from "../../src/hindsight/backend";
 import type { HindsightSessionStateApi } from "../../src/hindsight/state";
+import { extractMessages } from "../../src/hindsight/transcript";
+import type { SubagentMemoryScope } from "../../src/memory-backend/types";
 import { mnemopiBackend } from "../../src/mnemopi/backend";
 import type { MnemopiSessionStateApi } from "../../src/mnemopi/state";
 import { AgentSession } from "../../src/session/agent-session";
@@ -46,6 +48,7 @@ export interface MemoryProbe {
 	hindsightChild(parent: HindsightSessionStateApi, fact: string, query: string): Promise<HindsightChildReport>;
 	mnemopiChild(parent: MnemopiSessionStateApi, fact: string): Promise<MnemopiChildReport>;
 	mnemopiForget(id: string): Promise<string>;
+	recordInheritedMemoryTurn(content: string, scope?: SubagentMemoryScope): Promise<string[]>;
 }
 
 /** Test-only boot globals next to the services' own. */
@@ -72,7 +75,13 @@ function childSession(settings: Settings): AgentSession {
 
 function buildProbe(): MemoryProbe {
 	let mnemopiChild: AgentSession | undefined;
+	const inheritedMemoryJournal = SessionManager.inMemory();
 	return {
+		recordInheritedMemoryTurn: async (content, scope) => {
+			if (scope) inheritedMemoryJournal.setInheritedMemoryPolicy(scope.policy);
+			inheritedMemoryJournal.appendMessage({ role: "user", content, timestamp: Date.now() });
+			return extractMessages(inheritedMemoryJournal.getEntries()).map(message => message.content);
+		},
 		hindsightChild: async (parent, fact, query) => {
 			await using outboxDir = await TempDir.create("memory-bridge-outbox-");
 			const settings = Settings.isolated({

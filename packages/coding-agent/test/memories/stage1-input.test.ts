@@ -30,13 +30,13 @@ function referenceItems(raw: string, tokenLimit: number): string {
 	return `${text.slice(0, head)}\n\n...[truncated]...\n\n${text.slice(-(maxChars - head))}`;
 }
 
-function messageLine(index: number, body: string): string {
+function messageLine(index: number, body: string, memoryExcluded?: true): string {
 	const role = index % 3 === 0 ? "user" : index % 3 === 1 ? "assistant" : "toolResult";
 	const message =
 		role === "toolResult"
 			? { role, toolName: index % 2 ? "bash" : "edit", content: [{ type: "text", text: body }] }
 			: { role, content: [{ type: "text", text: body }] };
-	return JSON.stringify({ type: "message", id: `m${index}`, message });
+	return JSON.stringify({ type: "message", id: `m${index}`, message, memoryExcluded });
 }
 
 describe("buildStage1RolloutItems", () => {
@@ -77,6 +77,31 @@ describe("buildStage1RolloutItems", () => {
 		// One record larger than a whole window.
 		lines.splice(lines.length - 3, 0, messageLine(3, "y".repeat(1_500_000)));
 		await expectParity(`${lines.join("\n")}\n`, [1, 4000, 100_000, 10_000_000]);
+	});
+
+	it("filters excluded rows before budgeting either end of a mixed rollout", async () => {
+		const filePath = path.join(tempDir, "excluded.jsonl");
+		const eligible = [
+			messageLine(3, "Retain this conversation opener."),
+			messageLine(4, "Public continuation. ".repeat(100)),
+			messageLine(6, "Retain this conversation ending."),
+		];
+		const excluded = [
+			messageLine(0, "Private conversation opener.", true),
+			messageLine(1, "Private context spanning rollout windows. ".repeat(30_000), true),
+			messageLine(5, "Private tool result.", true),
+		];
+		const withExclusions = [excluded[0], eligible[0], excluded[1], eligible[1], eligible[2], excluded[2]];
+		await Bun.write(filePath, withExclusions.join("\n"));
+
+		for (const tokenLimit of [100, 10_000]) {
+			expect(await buildStage1RolloutItems(filePath, tokenLimit)).toBe(
+				referenceItems(eligible.join("\n"), tokenLimit),
+			);
+		}
+
+		await Bun.write(filePath, excluded.join("\n"));
+		expect(await buildStage1RolloutItems(filePath, 100)).toBe("[]");
 	});
 
 	it("excludes signed and redacted reasoning from the stage-1 extraction payload", async () => {

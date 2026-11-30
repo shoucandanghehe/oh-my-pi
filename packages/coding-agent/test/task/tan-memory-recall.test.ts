@@ -14,6 +14,7 @@ import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSessionStream, openMockSession, runTanJob } from "../helpers/Ucodingagen10";
 
@@ -25,10 +26,11 @@ afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
 });
 
-function createParent(dir: TempDir, auth: AuthStorage, settings: Settings) {
+function createParent(dir: TempDir, auth: AuthStorage, settings: Settings, toolNames: string[] = []) {
 	return openMockSession(dir, auth, {
 		settings,
-		sessionManager: SessionManager.create(dir.path(), dir.join("parent")),
+		sessionManager: SessionManager.create(dir.path(), dir.join("parent"), undefined, { suppressBreadcrumb: true }),
+		toolNames,
 	});
 }
 
@@ -157,6 +159,107 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 			await parent.dispose();
 		}
 	} finally {
+		auth.close();
+	}
+});
+
+it("keeps memory off on resume, restores it with /memory on, and never replays excluded turns to Hindsight retention", async () => {
+	using dir = TempDir.createSync("@omp-session-memory-off-");
+	const auth = await AuthStorage.create(dir.join("auth.db"));
+	auth.keys.setRuntime("muse-code", "test-key");
+	const retained: string[] = [];
+	const systemPrompts: string[] = [];
+	mockSessionStream("Test reply.", (_model, context) => {
+		systemPrompts.push((context.systemPrompt ?? []).join("\n"));
+	});
+	const fetchMock: typeof fetch = Object.assign(
+		async (input: string | URL | Request, init?: RequestInit) => {
+			if (!String(input).startsWith("http://hindsight.test/")) throw new Error(`Unexpected request: ${input}`);
+			if (String(input).endsWith("/memories") && init?.method === "POST") {
+				const { items }: { items: { content: string }[] } = JSON.parse(String(init.body));
+				retained.push(...items.map(item => item.content));
+			}
+			return Response.json({});
+		},
+		{ preconnect: globalThis.fetch.preconnect },
+	);
+	vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+	const settings = Settings.isolated({
+		"marketplace.autoUpdate": "off",
+		"compaction.enabled": false,
+		"memory.backend": "hindsight",
+		"hindsight.apiUrl": "http://hindsight.test",
+		"hindsight.autoRecall": false,
+		"hindsight.autoRetain": false,
+		"hindsight.mentalModelsEnabled": false,
+	});
+	let session: AgentSession | undefined;
+	let child: AgentSession | undefined;
+	try {
+		const current = (session = await createParent(dir, auth, settings, ["recall", "retain"]));
+		await current.applyMemoryBackend();
+		const runCommand = (command: string) =>
+			executeAcpBuiltinSlashCommand(command, {
+				session: current,
+				sessionManager: current.sessionManager,
+				settings,
+				cwd: dir.path(),
+				output: () => {},
+				refreshCommands: () => {},
+				reloadPlugins: async () => {},
+			});
+		const instructions = "This agent has long-term memory.";
+		await current.prompt("eligible-before-off");
+		expect(systemPrompts.at(-1)).toContain(instructions);
+		const originalFile = current.sessionFile!;
+		const staleRetain = current.getToolByName("retain")!;
+		child = await openMockSession(dir, auth, {
+			settings: settings.overlay({ "autolearn.enabled": true }),
+			sessionManager: SessionManager.inMemory(dir.path()),
+			agentId: "memory-test-child",
+			taskDepth: 1,
+			parentMemoryScope: current.createSubagentMemoryScope(),
+			toolNames: ["recall"],
+		});
+		await child.prompt("child eligible before");
+		expect(systemPrompts.at(-1)).toContain(instructions);
+		await runCommand("/memory off");
+		expect(current.getToolByName("retain")).toBeUndefined();
+		await expect(staleRetain.execute("stale-retain", { items: [{ content: "blocked write" }] })).rejects.toThrow(
+			"Memory is off for this session.",
+		);
+		await current.prompt("excluded-before-resume");
+		expect(systemPrompts.at(-1)).not.toContain(instructions);
+		await child.prompt("child excluded while parent memory is off");
+		expect(systemPrompts.at(-1)).not.toContain(instructions);
+		expect(child.getToolByName("recall")).toBeUndefined();
+
+		await current.newSession();
+		await current.prompt("independent-session");
+		expect(systemPrompts.at(-1)).toContain(instructions);
+		await current.switchSession(originalFile);
+		await current.prompt("excluded-after-resume");
+		expect(systemPrompts.at(-1)).not.toContain(instructions);
+		expect(current.getToolByName("recall")).toBeUndefined();
+		await runCommand("/memory enqueue");
+		expect(retained).toEqual([]);
+
+		await runCommand("/memory on");
+		await current.prompt("eligible-after-on");
+		expect(systemPrompts.at(-1)).toContain(instructions);
+		expect(current.getToolByName("recall")).toBeDefined();
+		await child.prompt("child eligible again");
+		expect(systemPrompts.at(-1)).toContain(instructions);
+		expect(child.getToolByName("recall")).toBeDefined();
+		expect(child.getToolByName("learn")).toBeUndefined();
+		await runCommand("/memory enqueue");
+		expect(retained.join("\n")).toContain("eligible-before-off");
+		expect(retained.join("\n")).toContain("eligible-after-on");
+		expect(retained.join("\n")).not.toContain("excluded-");
+		expect(retained.join("\n")).not.toContain("independent-session");
+	} finally {
+		await child?.dispose();
+		await session?.dispose();
 		auth.close();
 	}
 });

@@ -6,7 +6,7 @@ import type { MemoryBackend } from "./types";
 import { cfgMemoryBackend } from "./settings";
 
 /**
- * Pick the active memory backend for a Settings instance.
+ * Pick the active memory backend, honoring a session's opt-out before its configured backend.
  *
  * Selection rules (single source of truth — every memory consumer routes
  * through this):
@@ -16,10 +16,10 @@ import { cfgMemoryBackend } from "./settings";
  *   - `memory.backend === "local"`      → local rollout summary pipeline
  *   - everything else                   → no-op
  *
- * `memories.enabled` remains accepted only as a legacy migration input. Once
- * a config is loaded, `memory.backend` is the sole runtime selector.
+ * `memories.enabled` remains accepted only as a legacy migration input.
  */
-export async function resolveMemoryBackend(settings: Settings): Promise<MemoryBackend> {
+export async function resolveMemoryBackend(settings: Settings, disabled = false): Promise<MemoryBackend> {
+	if (disabled) return offBackend;
 	const id = cfgMemoryBackend.get(settings);
 	if (id === "hindsight") return (await import("../hindsight/backend")).hindsightBackend;
 	if (id === "mnemopi") return (await import("../mnemopi/backend")).mnemopiBackend;

@@ -285,6 +285,33 @@ it("labels the SQLite statements diagnostics and legacy-bank discovery run on th
 	expect(violations).toEqual([]);
 });
 
+it("retains eligible turns exactly once across a disabled interval and a resume", async () => {
+	const entries = [
+		{ type: "message", message: { role: "user", content: "eligible turn 1" } },
+		{ type: "message", memoryExcluded: true, message: { role: "user", content: "private turn 2" } },
+		{ type: "message", message: { role: "user", content: "eligible turn 3" } },
+		{ type: "message", memoryExcluded: true, message: { role: "user", content: "private turn 4" } },
+		{ type: "message", message: { role: "user", content: "eligible turn 5" } },
+	];
+	let available = 2;
+	state = registerMnemopiState(() => entries.slice(0, available));
+	await state.maybeRetainOnAgentEnd([]);
+	expect(state.lastRetainedTurn).toBe(0);
+
+	available = 3;
+	await state.maybeRetainOnAgentEnd([]);
+	await state.dispose({ consolidate: false });
+
+	state = registerMnemopiState(() => entries);
+	await state.forceRetainCurrentSession();
+	const retained = await state.memory.retentionCursorRows(SESSION_ID);
+	expect(retained.map(row => row.content.match(/(?:eligible|private) turn \d+/g))).toEqual([
+		["eligible turn 1", "eligible turn 3"],
+		["eligible turn 5"],
+	]);
+	expect(retained.map(row => row.retainedThroughUserTurn)).toEqual([2, 3]);
+});
+
 it("labels recall query truncation on every recall path", async () => {
 	const truncate = content.truncateRecallQuery;
 	const phases: (string | undefined)[] = [];

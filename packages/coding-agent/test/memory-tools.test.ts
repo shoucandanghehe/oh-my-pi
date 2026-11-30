@@ -118,7 +118,7 @@ function registerState(opts: RegisterStateOptions = {}): HindsightSessionState {
 		config: { ...loadHindsightConfig(Settings.isolated()), scoping: "global", globalScope: false, ...opts.config },
 		session: {
 			sessionId: TEST_SESSION_ID,
-			sessionManager: { getEntries: () => [] } as never,
+			sessionManager: { getEntries: () => [], isMemoryDisabled: () => false } as never,
 			emitNotice: opts.emitNotice ?? (() => {}),
 			getHindsightSessionState: () => registeredState,
 		} as never,
@@ -200,6 +200,7 @@ function hostSession(options: HostSessionOptions = {}): never {
 			getBranch: entries,
 			appendCustomEntry: () => "",
 			getCwd: () => options.cwd ?? "/tmp",
+			isMemoryDisabled: () => false,
 		},
 		emitNotice: () => {},
 		getHindsightSessionState: () => undefined,

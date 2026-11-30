@@ -48,13 +48,14 @@ describe("sharpshooter memory backend", () => {
 		using dir = TempDir.createSync("omp-sharpshooter-acp-");
 		const cwd = dir.path();
 		const settings = Settings.isolated({ "memory.backend": "sharpshooter" });
-		const session = { settings } as AgentSession;
+		const sessionManager = { isMemoryDisabled: () => false } as SessionManager;
+		const session = { settings, sessionManager } as AgentSession;
 		const output: string[] = [];
 		const queuePreview = spyOn(sharpshooterBackend, "queuePreview").mockResolvedValue("Pending delta");
 		const enqueue = spyOn(sharpshooterBackend, "enqueue").mockResolvedValue(undefined);
 		const runtime = {
 			session,
-			sessionManager: {} as SessionManager,
+			sessionManager,
 			settings,
 			cwd,
 			output: (text: string) => {

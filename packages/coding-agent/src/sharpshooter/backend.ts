@@ -80,6 +80,7 @@ export const sharpshooterBackend: MemoryBackend = {
 	start(options): void {
 		if (options.taskDepth > 0) return;
 		const { session, settings, modelRegistry, agentDir } = options;
+		if (session.sessionManager.isMemoryDisabled()) return;
 		try {
 			releaseSharpshooterSession(session);
 			const disposeScheduler = startSharpshooterScheduler({
@@ -101,8 +102,10 @@ export const sharpshooterBackend: MemoryBackend = {
 				});
 				// Backend startup can race the first turn's events (print mode
 				// submits while resolveMemoryBackend is still importing us).
-				// Catch up when the newest transcript message is already a user prompt.
-				if (session.messages.at(-1)?.role === "user") {
+				// Catch up only when the newest user prompt is already journaled.
+				const latest = session.messages.at(-1);
+				const journaled = session.sessionManager.getBranchView().findLast(entry => entry.type === "message");
+				if (latest?.role === "user" && journaled?.message === latest) {
 					maybeStartSharpshooterExtraction({ session, settings, modelRegistry, agentDir });
 				}
 				(session as SharpshooterAgentSession)[kSharpshooterSessionResources] = {

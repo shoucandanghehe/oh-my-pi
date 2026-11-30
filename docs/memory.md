@@ -19,6 +19,12 @@ memory:
 
 ## Usage
 
+### Disable memory for one session
+
+Run `/memory off` between turns to disable the built-in memory backend for the current session and its subagents. This stops memory injection, recall, and writes; requests already sent may finish. The session still saves its conversation and reads project rules as usual.
+
+The opt-out follows the session when resumed. Other sessions, including `/new`, keep using their configured backend. `/memory on` returns this session to its configured backend; automatic retention skips messages recorded while memory was off.
+
 ### What gets injected
 
 At session start, if a consolidated summary or manually captured lesson exists for the current project, it is injected into the system prompt as a **Memory Guidance** block. The summary and lessons share `memories.summaryInjectionTokenLimit`.

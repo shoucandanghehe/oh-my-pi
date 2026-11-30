@@ -12,6 +12,7 @@ import type { Settings } from "../config/settings";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionMemoryPolicy } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 
 export type MemoryBackendId = "off" | "local" | "hindsight" | "mnemopi" | "sharpshooter";
@@ -83,14 +84,22 @@ export interface MemoryRuntimeContext {
 	save(input: string | MemoryBackendSaveInput): Promise<MemoryBackendSaveResult>;
 }
 
-export interface MemoryBackendStartOptions {
+export interface MemoryBackendParent {
+	parentHindsightSessionState?: HindsightSessionStateApi;
+	parentMnemopiSessionState?: MnemopiSessionStateApi;
+}
+
+export interface SubagentMemoryScope {
+	policy(): SessionMemoryPolicy;
+	states(): MemoryBackendParent;
+}
+
+export interface MemoryBackendStartOptions extends MemoryBackendParent {
 	session: AgentSession;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	agentDir: string;
 	taskDepth: number;
-	parentHindsightSessionState?: HindsightSessionStateApi;
-	parentMnemopiSessionState?: MnemopiSessionStateApi;
 }
 
 /** A successful recall, including an empty result, staged until user-turn delivery. */

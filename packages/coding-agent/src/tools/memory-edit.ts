@@ -31,10 +31,12 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemoryEditTool | null {
+		if (session.sessionManager?.isMemoryDisabled?.()) return null;
 		return cfgMemoryBackend.get(session.settings) === "mnemopi" ? new MemoryEditTool(session) : null;
 	}
 
 	async execute(_id: string, params: MemoryEditParams): Promise<AgentToolResult> {
+		if (this.session.sessionManager?.isMemoryDisabled?.()) throw new Error("Memory is off for this session.");
 		const state = requireMnemopi(this.session);
 		const { op, id, content, importance } = params;
 		if (op === "update" && content === undefined && importance === undefined) {
