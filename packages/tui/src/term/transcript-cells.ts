@@ -1,3 +1,4 @@
+import type { TextRow } from "../text/width";
 /** A painted transcript row as clipboard/search text; offsets are UTF-16, columns are terminal cells. */
 import { holdsImage } from "../driver/images/anchor";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
@@ -93,4 +94,17 @@ export function styleTranscriptCells(row: string, start: number, end: number, st
 		else out += token.text.slice(0, from) + style(token.text.slice(from, to)) + sgr.open() + token.text.slice(to);
 	}
 	return out;
+}
+
+/** Select logical text, not paint padding. Only an unannotated row selected to its end loses trailing blanks. */
+export function selectedText(raw: string, fact: TextRow | undefined, start = 0, end = Infinity): string {
+	if (!fact && start === 0 && end === Infinity) return plainTranscriptText(raw).trimEnd();
+	const { text, cells } = transcriptLine(raw);
+	const from = Math.max(start, fact?.start ?? 0);
+	const to = Math.min(end, fact?.end ?? Infinity);
+	if (from >= to) return "";
+	const left = cells.find(cell => cell.col + cell.width > from)?.start ?? text.length;
+	const right = cells.findLast(cell => cell.col < to)?.end ?? 0;
+	const selected = text.slice(left, right);
+	return !fact && right === text.length ? selected.trimEnd() : selected;
 }

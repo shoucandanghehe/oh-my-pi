@@ -4,8 +4,9 @@ import { withImageGutter } from "../driver/images/viewport";
 import { coveredCells } from "../driver/output/ansi";
 import type { UiNode } from "../node";
 import type { Theme } from "../theme/contract";
+import type { TextRow } from "../text/width";
 import type { SelectionMotion } from "./backend";
-import { plainTranscriptText, styleTranscriptCells, transcriptLine } from "./transcript-cells";
+import { plainTranscriptText, selectedText, styleTranscriptCells, transcriptLine } from "./transcript-cells";
 import type { TranscriptDocument } from "./transcript-document";
 import { TranscriptWheel } from "./transcript-wheel";
 
@@ -22,6 +23,7 @@ interface PointerWindow {
 interface PointerHost {
 	available(): boolean;
 	document(): TranscriptDocument;
+	textRow(node: UiNode, row: number): TextRow | undefined;
 	scroll(delta: number): void;
 	scrollTo(offset: number): void;
 	now(): number;
@@ -213,20 +215,22 @@ export class TranscriptPointer {
 		const doc = this.host.document();
 		const bounds = this.#bounds(doc);
 		if (!bounds) return false;
-		const lines: string[] = [];
+		const chunks: string[] = [];
 		for (let row = bounds.first; row <= bounds.last; row++) {
-			const raw = doc.line(row);
-			if (row !== bounds.first && row !== bounds.last) {
-				lines.push(plainTranscriptText(raw).trimEnd());
-				continue;
-			}
-			const { text, cells } = transcriptLine(raw);
-			const left =
-				row === bounds.first ? (cells.find(cell => cell.col + cell.width > bounds.start)?.start ?? text.length) : 0;
-			const right = row === bounds.last ? (cells.findLast(cell => cell.col < bounds.end)?.end ?? 0) : text.length;
-			lines.push(text.slice(left, right).trimEnd());
+			const entry = doc.at(row);
+			const index = entry ? row - entry.top - entry.lead : -1;
+			const fact = entry && index >= 0 ? this.host.textRow(entry.node, index) : undefined;
+			if (row !== bounds.first) chunks.push(fact?.join ?? "\n");
+			chunks.push(
+				selectedText(
+					doc.line(row),
+					fact,
+					row === bounds.first ? bounds.start : 0,
+					row === bounds.last ? bounds.end : Infinity,
+				),
+			);
 		}
-		const text = lines.join("\n");
+		const text = chunks.join("");
 		if (!text) return false;
 		this.host.copy(text);
 		return true;

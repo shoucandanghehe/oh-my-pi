@@ -1537,6 +1537,7 @@ export class TermBackend {
 				this.#surface.layer() === this.#hitLayer &&
 				this.#searchable(),
 			document: () => this.#index!.read(),
+			textRow: (node, row) => this.#paint(node, this.#index!.width).textRows?.[row],
 			scroll: delta => this.scroll(delta),
 			scrollTo: offset => this.#seek(offset),
 			now: options.clock ?? (() => performance.now()),

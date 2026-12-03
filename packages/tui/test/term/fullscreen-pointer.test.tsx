@@ -63,6 +63,48 @@ describe("fullscreen transcript pointer", () => {
 		expect(copied.at(-1)).toBe("👩‍💻Z\n中é");
 	});
 
+	it("rejoins a wrapped Markdown link without copying the list indent or quote gutter", () => {
+		const url = "https://example.test/very-long-path.txt";
+		copied = [];
+		term = createTestTerminal(
+			() => ({
+				main: (
+					<col>
+						<md text={`> - \`${url}\`  \n>   last line`} />
+					</col>
+				),
+				dock: <rows lines={["draft"]} />,
+			}),
+			{ columns: 24, rows: 10, screen: () => "fullscreen", copySelection: text => copied.push(text) },
+		);
+		const screen = term.screen();
+		const first = screen.findIndex(row => row.includes("https://"));
+		const last = screen.findIndex(row => row.includes("last line"));
+		expect(first).toBeGreaterThanOrEqual(0);
+		expect(last - first).toBeGreaterThan(1);
+		mouse("press", first, screen[first]!.indexOf("https://"));
+		mouse("drag", last, screen[last]!.indexOf("last line") + "last line".length - 1);
+		mouse("release", last, screen[last]!.indexOf("last line") + "last line".length - 1, "none");
+		expect(copied).toEqual([`${url}\nlast line`]);
+	});
+
+	it("preserves spaces at soft breaks and real newlines in wrapped text", () => {
+		copied = [];
+		term = createTestTerminal(
+			() => ({
+				main: <text text={"alpha beta  gamma delta\nsecond line"} />,
+				dock: <rows lines={["draft"]} />,
+			}),
+			{ columns: 13, rows: 8, screen: () => "fullscreen", copySelection: text => copied.push(text) },
+		);
+		const last = term.screen().findIndex(row => row.includes("second line"));
+		expect(last).toBeGreaterThan(1);
+		mouse("press", 0, 0);
+		mouse("drag", last, 10);
+		mouse("release", last, 10, "none");
+		expect(copied).toEqual(["alpha beta  gamma delta\nsecond line"]);
+	});
+
 	it("treats repeated clicks on a path as word then row, and a timed-out single click as no selection", () => {
 		mount(["see src/a-b.ts now"]);
 		click(0, 6);

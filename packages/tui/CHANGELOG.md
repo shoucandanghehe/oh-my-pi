@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fullscreen transcript selection copies wrapped text as logical lines without Markdown quote gutters or continuation padding ([#7879](https://github.com/can1357/oh-my-pi/issues/7879)).
 - Fixed the mouse wheel not scrolling full-screen pages without mouse reporting (`/changelog`, `/tools` and other long reports) in iTerm2, which only sends wheel arrow keys on the alternate screen once the app enables alternate scroll (DEC 1007)
 
 ## [19.4.2] - 2026-12-03
