@@ -50,6 +50,7 @@ interface BtwThreadOptions {
 	key: string;
 	title: string;
 	titleExplicit?: boolean;
+	mainQuestion?: string;
 	createdAt: number;
 	anchorLeafId: string | null;
 	model: BtwThreadModelRef;
@@ -67,6 +68,7 @@ export class BtwThread {
 	readonly key: string;
 	#title: string;
 	readonly titleExplicit: boolean;
+	readonly mainQuestion: string | undefined;
 	readonly createdAt: number;
 	readonly #creationAnchorLeafId: string | null;
 	readonly model: BtwThreadModelRef;
@@ -85,6 +87,7 @@ export class BtwThread {
 		this.key = options.key;
 		this.#title = options.title;
 		this.titleExplicit = options.titleExplicit ?? false;
+		this.mainQuestion = options.mainQuestion;
 		this.createdAt = options.createdAt;
 		this.#creationAnchorLeafId = options.anchorLeafId;
 		this.model = options.model;
@@ -113,6 +116,11 @@ export class BtwThread {
 
 	get turns() {
 		return this.conversation.turns;
+	}
+
+	/** Only completed turns enter the journal projection; a blank reply doesn't supersede a useful answer. */
+	get copyText(): string | undefined {
+		return this.turns.findLast(turn => turn.replyText.trim())?.replyText;
 	}
 
 	get unread(): number {
@@ -212,7 +220,13 @@ export class BtwManager {
 	 * Create a durable child thread directly, journaling it before any turn runs.
 	 * The first prompt is driven by the caller via {@link prompt}.
 	 */
-	createChild(input: string, anchorLeafId: string | null, model: BtwThreadModelRef, title?: string): string {
+	createChild(
+		input: string,
+		anchorLeafId: string | null,
+		model: BtwThreadModelRef,
+		options?: { title?: string; showInMain?: boolean },
+	): string {
+		const title = options?.title;
 		const key = this.#nextKey();
 		const threadTitle =
 			title ||
@@ -226,6 +240,7 @@ export class BtwManager {
 			title: threadTitle,
 			titleExplicit: Boolean(title),
 			createdAt: this.#now(),
+			mainQuestion: options?.showInMain ? input : undefined,
 			anchorLeafId,
 			model,
 			conversation: this.#createConversation(model, undefined, {
@@ -652,6 +667,7 @@ export class BtwManager {
 			key: thread.key,
 			title: thread.title,
 			...(thread.titleExplicit ? { titleExplicit: true } : {}),
+			...(thread.mainQuestion === undefined ? {} : { mainQuestion: thread.mainQuestion }),
 			createdAt: thread.createdAt,
 			anchorLeafId: thread.anchorLeafId,
 			model: thread.model,
@@ -683,6 +699,7 @@ export class BtwManager {
 			key: restored.key,
 			title: restored.title,
 			titleExplicit: restored.titleExplicit,
+			mainQuestion: restored.mainQuestion,
 			createdAt: restored.createdAt,
 			anchorLeafId: restored.anchorLeafId,
 			model: restored.model,

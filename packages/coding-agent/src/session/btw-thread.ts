@@ -32,6 +32,7 @@ export type BtwThreadEvent =
 			op: "create";
 			title: string;
 			titleExplicit?: boolean;
+			mainQuestion?: string;
 			createdAt: number;
 			anchorLeafId: string | null;
 			model: BtwThreadModelRef;
@@ -48,6 +49,8 @@ export interface RestoredBtwThread {
 	title: string;
 	/** User-supplied headings must survive restoration without automatic renaming. */
 	titleExplicit?: boolean;
+	/** Original `/btw` question for threads shown in Main's transcript. */
+	mainQuestion?: string;
 	createdAt: number;
 	anchorLeafId: string | null;
 	model: BtwThreadModelRef;

@@ -132,6 +132,11 @@ function noteHead(note: UiNode): UiNode | undefined {
 		);
 }
 
+function menuOf(node: UiNode): string[] {
+	const menu = propsOf<{ actions?: { menu?: readonly TspMenuEntry[] } }>(node).actions?.menu ?? [];
+	return menu.flatMap(entry => (typeof entry === "object" && "id" in entry ? [entry.id] : []));
+}
+
 /** Whether `block` holds a side card (`aside` or `/btw`). */
 export function isNoteBlock(block: TranscriptBlock): boolean {
 	return cardNode(block.node) !== undefined;
@@ -157,9 +162,7 @@ function noteView(getRoot: () => UiNode | undefined, block?: TranscriptBlock): N
 			return head !== undefined && (clickOf(head) === "btw-expand" || roleOf(head) === "omp.btw.aside.folded");
 		},
 		get menu() {
-			const menu =
-				propsOf<{ actions?: { menu?: readonly TspMenuEntry[] } }>(noteHead(current())!).actions?.menu ?? [];
-			return menu.flatMap(entry => (typeof entry === "object" && "id" in entry ? [entry.id] : []));
+			return menuOf(noteHead(current())!);
 		},
 		get outside() {
 			return propsOf<{ actions?: { outside?: string } }>(current()).actions?.outside;

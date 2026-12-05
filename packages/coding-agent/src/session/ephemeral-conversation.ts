@@ -210,13 +210,19 @@ function seedBtwConversation(
 }
 
 function replyText(messages: readonly AgentMessage[]): string {
-	return messages
-		.filter((message): message is AssistantMessage => message.role === "assistant")
-		.flatMap(message => message.content)
-		.filter(block => block.type === "text")
-		.map(block => block.text)
-		.join("")
-		.trim();
+	return (
+		messages
+			// A retry may finish the same user turn. Keep failed attempts in the transcript, not in its answer.
+			.filter(
+				(message): message is AssistantMessage =>
+					message.role === "assistant" && message.stopReason !== "aborted" && message.stopReason !== "error",
+			)
+			.flatMap(message => message.content)
+			.filter(block => block.type === "text")
+			.map(block => block.text)
+			.join("")
+			.trim()
+	);
 }
 /** Child-only display transcript with the standard compaction and tree semantics. */
 export function projectBtwMessages(manager: SessionManager, session?: AgentSession): AgentMessage[] {
@@ -243,6 +249,12 @@ export function projectBtwMessages(manager: SessionManager, session?: AgentSessi
 	return cache.messages;
 }
 
+export function isCompletedBtwReply(message: AssistantMessage): boolean {
+	return (
+		(message.stopReason === "stop" || message.stopReason === "length") && message.stopDetails?.type !== "pause_turn"
+	);
+}
+
 /** Compatibility projection of the selected standard session branch, never a second journal. */
 export function projectBtwConversation(manager: SessionManager): EphemeralConversationCheckpoint {
 	const cache = projectionCache(manager);
@@ -265,12 +277,7 @@ export function projectBtwConversation(manager: SessionManager): EphemeralConver
 		trailingMessages = input ? [...prefixes, input, ...messages] : [...prefixes];
 		const last = messages.findLastIndex(message => message.role === "assistant");
 		const assistantMessage = messages[last];
-		if (
-			input &&
-			assistantMessage?.role === "assistant" &&
-			(assistantMessage.stopReason === "stop" || assistantMessage.stopReason === "length") &&
-			assistantMessage.stopDetails?.type !== "pause_turn"
-		) {
+		if (input && assistantMessage?.role === "assistant" && isCompletedBtwReply(assistantMessage)) {
 			const content =
 				typeof input.content === "string" ? [{ type: "text" as const, text: input.content }] : input.content;
 			const images = content.filter((part): part is ImageContent => part.type === "image");
@@ -294,10 +301,7 @@ export function projectBtwConversation(manager: SessionManager): EphemeralConver
 			finish();
 			if (input) {
 				const lastAssistant = messages.findLastIndex(
-					previous =>
-						previous.role === "assistant" &&
-						(previous.stopReason === "stop" || previous.stopReason === "length") &&
-						previous.stopDetails?.type !== "pause_turn",
+					previous => previous.role === "assistant" && isCompletedBtwReply(previous),
 				);
 				prefixes = lastAssistant < 0 ? [...prefixes, input, ...messages] : messages.slice(lastAssistant + 1);
 			}

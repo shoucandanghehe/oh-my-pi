@@ -36,11 +36,14 @@ export function getBtwTurnKey(record: BtwHistoryRecord, turnIndex = record.follo
 	return `${record.id}:${turnIndex}`;
 }
 
-/** Copy the most recent nonblank answer from turn `firstTurn` on, preserving its original whitespace. */
+/** Copy the most recent completed nonblank answer from `firstTurn` on, preserving its whitespace. */
 export function getBtwCopyText(record: BtwHistoryRecord, firstTurn = 0): string | undefined {
-	return getBtwTurns(record)
-		.slice(firstTurn)
-		.findLast(turn => turn.answer.trim())?.answer;
+	const turns = getBtwTurns(record);
+	for (let index = turns.length - 1; index >= firstTurn; index--) {
+		const turn = turns[index]!;
+		if (turn.status === "complete" && turn.answer.trim()) return turn.answer;
+	}
+	return undefined;
 }
 
 /**
