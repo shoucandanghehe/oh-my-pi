@@ -21,7 +21,7 @@ import { BtwAnswerBody, topicSpans } from "./btw-answer";
 export interface BtwNoteProps {
 	readonly record: Accessor<BtwHistoryRecord>;
 	readonly folded: Accessor<boolean>;
-	/** The note the composer's follow-ups go to. */
+	/** Enables routing the Main composer to this note and reports whether it is selected. */
 	readonly active?: Accessor<boolean>;
 	/** Bumped when the host's answers (menu, inject states) changed. */
 	readonly revision?: Accessor<number>;
@@ -67,6 +67,7 @@ const NOTE_ACTIONS: ReadonlySet<string> = new Set<BtwNoteAction>([
 	"btw-branch",
 	"btw-stop",
 	"btw-history",
+	"btw-open-thread",
 ]);
 
 export function BtwNote(props: BtwNoteProps): JSXNode {
@@ -114,7 +115,13 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 					actions={active ? { menu, hold: menu, outside: "btw-blur" } : { menu, hold: menu }}
 					onAction={run}
 				>
-					<row key="head" role="omp.btw.note.head" align="start" gap="sm" actions={{ click: "btw-focus" }}>
+					<row
+						key="head"
+						role="omp.btw.note.head"
+						align="start"
+						gap="sm"
+						actions={props.active ? { click: "btw-focus" } : undefined}
+					>
 						<text role="omp.btw.note.tag" spans={[{ s: "accent", t: "btw" }]} />
 						<md role="omp.btw.note.question" text={topic} />
 						<row role="omp.btw.note.tools" align="center" gap="xs">

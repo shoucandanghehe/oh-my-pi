@@ -429,6 +429,8 @@ test("BTW previews another thread without selecting or dismissing it, then opens
 test("native BTW card menus offer applicable actions and target the right-clicked thread", async () => {
 	const cwd = process.cwd();
 	const { running, done, failed } = threadFixtures(cwd);
+	done.conversation.sessionManager.appendMessage({ role: "user", content: "Blank reply", timestamp: 5 });
+	done.conversation.sessionManager.appendMessage(createAssistantMessage("  "));
 	using ui = await mount(cwd, [done, running, failed], true);
 	const [errorCard, replyingCard, finishedCard] = trayCards(ui.doc.tree("dock"));
 	function menu(card: TspNode) {

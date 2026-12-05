@@ -335,7 +335,10 @@ than a byte-for-byte native provider transcript.
   panel is restored rather than leaving it hidden in the background.
 - Completed, cancelled, and failed panels close with `Esc`; their history stays
   saved. There is no hide-and-continue action or separate `x` cancellation key.
-- `c` copies the completed inline answer, or the selected topic's latest nonempty answer.
+- `c` copies the completed inline answer. In history, `c` copies the selected
+  topic's latest completed nonblank answer, as do **Copy answer** on a note or
+  thread and `Alt+C` in the thread pane. Partial answers stay visible but are
+  skipped, including failed, cancelled and interrupted replies.
 - With `btw.inject` on (`/settings` → Interaction → "/btw Steering Inject"), a side
   question that asks for a steering, correction, or instruction prompt for the main session
   gets one in a single `<inject>…</inject>` block (the prompt shows the exact form). The

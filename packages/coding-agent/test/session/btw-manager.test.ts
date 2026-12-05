@@ -81,7 +81,7 @@ it("reopens two independent child journals with their own drafts, frozen snapsho
 		generateTitle.mockRestore();
 		const secondMain = { role: "user", content: "Main snapshot two", timestamp: 3 } as const;
 		main.agent.replaceMessages([initial, createAssistantMessage("Main response"), secondMain]);
-		const second = manager.createChild("another question", "main-anchor-2", modelRef, "Second");
+		const second = manager.createChild("another question", "main-anchor-2", modelRef, { title: "Second" });
 		const mainMessages = structuredClone(main.messages);
 		await manager.prompt(second, "another question");
 		manager.setDraft(first, "draft for first");

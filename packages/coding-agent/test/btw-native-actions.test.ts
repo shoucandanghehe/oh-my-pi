@@ -157,6 +157,24 @@ test("BTW transcript copies individual prompts, answers and errors and retries t
 	}
 });
 
+test("an interrupted BTW reply has no per-message Copy answer action", async () => {
+	const thread = topic("stopped", [
+		{
+			input: "Question",
+			timestamp: 1,
+			replyText: "Incomplete text",
+			assistantMessage: { ...createAssistantMessage("Incomplete text"), stopReason: "aborted" },
+		},
+	]);
+	const ui = await mount([thread]);
+	try {
+		expect(JSON.stringify(ui.doc.shape("main"))).toContain("Incomplete text");
+		expect(ui.action("copy-answer")).toBeUndefined();
+	} finally {
+		ui.close();
+	}
+});
+
 test("BTW displays the saved rich prompt and copies its readable text", async () => {
 	const thread = topic("rich prompt");
 	thread.conversation.sessionManager.appendMessage({

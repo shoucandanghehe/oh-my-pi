@@ -49,7 +49,7 @@ import { PanePaste, pastePaneImagePaths } from "../../../modes/view-model/prompt
 import { NativePaneScroll } from "../../../modes/view-model/prompt/native-pane-scroll";
 import type { AgentSession } from "../../../session/agent-session";
 import type { BtwThread } from "../../../session/btw-manager";
-import { projectBtwMessages } from "../../../session/ephemeral-conversation";
+import { isCompletedBtwReply, projectBtwMessages } from "../../../session/ephemeral-conversation";
 import { readAgentsPaused } from "../../../session/exit-diagnostics";
 import {
 	type CompactionQueuedMessage,
@@ -1373,7 +1373,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			...(thread.phase === "running" || thread.conversation.session?.isCompacting
 				? [{ id: "stop", label: "Stop" }]
 				: []),
-			...(thread.turns.at(-1)?.replyText ? [{ id: "copy", label: "Copy answer" }] : []),
+			...(thread.copyText ? [{ id: "copy", label: "Copy answer" }] : []),
 			...(this.options.canPromote(thread.key) ? [{ id: "promote", label: "Promote" }] : []),
 			{ id: "delete", label: "Delete thread", danger: true },
 		];
@@ -1681,7 +1681,11 @@ function ThreadMessage(props: {
 			tools={props.tools}
 			display={props.display}
 			onAction={props.onAction}
-			allowAction={act => act === "copy-answer" || act === "copy-error" || (act === "retry" && props.canRetry())}
+			allowAction={act =>
+				(act === "copy-answer" && isCompletedBtwReply(message)) ||
+				act === "copy-error" ||
+				(act === "retry" && props.canRetry())
+			}
 			hideThinking={props.options.hideThinking}
 			proseOnlyThinking={props.options.proseOnlyThinking()}
 		/>

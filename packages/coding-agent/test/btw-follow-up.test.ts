@@ -657,11 +657,11 @@ describe("BTW follow-up lifecycle", () => {
 		};
 		h.last().resolve(result);
 		await h.settle();
-		expect(await h.copyFromHistory()).toHaveBeenCalledWith("Latest complete answer");
 
 		expect(await h.controller.startFollowUp(root.id, "Failing continuation")).toBe(true);
 		h.last().args.onTextDelta?.("Partial failing answer");
 		await h.fail(new Error("Provider disconnected"));
+		expect(await h.copyFromHistory()).toHaveBeenCalledWith("Latest complete answer");
 		const saved = (await records(h.manager))[0]!;
 		expect(getBtwTurns(saved).map(turn => [turn.answer, turn.status, turn.error])).toEqual([
 			["Original answer", "complete", undefined],

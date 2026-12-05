@@ -1,5 +1,9 @@
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import type { BtwThread } from "../../../session/btw-manager";
+import type { RestoredBtwThread } from "../../../session/btw-thread";
+import { projectBtwConversation } from "../../../session/ephemeral-conversation";
 import type { TspMenuEntry } from "@oh-my-pi/pi-wire";
-import { type BtwHistoryRecord } from "../../../session/btw-history-model";
+import type { BtwHistoryRecord, BtwHistoryTurn } from "../../../session/btw-history-model";
 import { type BtwInjectState } from "./btw-inject";
 
 /** What a press on a note asks of its controller; also the ids of its menu entries. */
@@ -12,7 +16,8 @@ export type BtwNoteAction =
 	| "btw-inject"
 	| "btw-branch"
 	| "btw-stop"
-	| "btw-history";
+	| "btw-history"
+	| "btw-open-thread";
 
 /** The controller behind a note: its menu, its `<inject>` blocks, and what its presses do. */
 export interface BtwNoteHost {
@@ -22,4 +27,65 @@ export interface BtwNoteHost {
 	injectState(record: BtwHistoryRecord, turnIndex: number): BtwInjectState | undefined;
 	/** A click on the note's head, its folded line or its tools, or a chosen menu entry. */
 	run(record: BtwHistoryRecord, action: BtwNoteAction): void;
+}
+
+/** Render thread history from its selected branch, plus the in-flight reply if there is one. */
+export function projectBtwThreadNote(thread: BtwThread | RestoredBtwThread): BtwHistoryRecord | undefined {
+	if (thread.mainQuestion === undefined) return undefined;
+	const live = "conversation" in thread ? thread : undefined;
+	const checkpoint = "conversation" in thread ? projectBtwConversation(thread.conversation.sessionManager) : thread;
+	const turns: BtwHistoryTurn[] = checkpoint.turns.map(turn => ({
+		question: turn.input,
+		answer: turn.replyText,
+		status: "complete",
+		createdAt: turn.timestamp,
+		updatedAt: turn.assistantMessage.timestamp,
+	}));
+	const request = live?.request;
+	const messages = checkpoint.trailingMessages ?? [];
+	const input = messages.findLast(message => message.role === "user");
+	const running =
+		thread.phase === "running" &&
+		request !== undefined &&
+		(!request.userMessage || request.userMessage.timestamp !== turns.at(-1)?.createdAt);
+	if (running || input || turns.length === 0 || thread.error !== undefined) {
+		const replies = running
+			? [...request.messages, ...(request.streamMessage ? [request.streamMessage] : [])]
+			: messages;
+		const last = replies.findLast(message => message.role === "assistant");
+		const createdAt =
+			(running ? (request.userMessage?.timestamp ?? request.timestamp) : input?.timestamp) ?? thread.createdAt;
+		turns.push({
+			question: running
+				? request.input
+				: !input
+					? thread.mainQuestion
+					: typeof input.content === "string"
+						? input.content
+						: joinTextContent(input.content, ""),
+			answer: replies
+				.filter(message => message.role === "assistant")
+				.map(message => joinTextContent(message.content, ""))
+				.join(""),
+			status: running
+				? "running"
+				: thread.error !== undefined
+					? "error"
+					: last?.stopReason === "aborted" || !input
+						? "cancelled"
+						: "interrupted",
+			error: running ? undefined : thread.error,
+			createdAt,
+			updatedAt: last?.timestamp ?? createdAt,
+		});
+	}
+	const [first, ...followUps] = turns;
+	return {
+		...first!,
+		id: thread.key,
+		leafId: thread.anchorLeafId,
+		question: thread.mainQuestion,
+		title: thread.titleExplicit ? thread.title : undefined,
+		followUps,
+	};
 }
