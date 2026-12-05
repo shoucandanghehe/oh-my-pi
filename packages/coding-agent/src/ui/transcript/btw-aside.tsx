@@ -291,6 +291,7 @@ const NOTE_ACTIONS: Readonly<Record<BtwNoteAction, true>> = {
 	"btw-branch": true,
 	"btw-stop": true,
 	"btw-history": true,
+	"btw-open-thread": true,
 };
 
 /**
@@ -516,6 +517,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 					const menu = props.host.menu(record, folded);
 					const turns = getBtwTurns(record);
 					const latest = getBtwLatestTurn(record);
+					const activity = latest.status === "running" && props.host.toolActivity?.(record);
 					const latestIndex = turns.length - 1;
 					const latestMeta = metaMap?.get(latestIndex);
 					const firstMeta = metaMap?.get(0);
@@ -568,16 +570,29 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 						folded,
 						foldedSummary,
 						foldedStatus,
-						headClick: native ? "btw-focus" : undefined,
+						headClick: native && props.active ? "btw-focus" : undefined,
 						headStatus,
 						headTools: [
-							!active && !line.running && tool("reply", "corner-down-right", "Follow up in this thread"),
+							props.active &&
+								!active &&
+								!line.running &&
+								tool("reply", "corner-down-right", "Follow up in this thread"),
 							props.host.canSteer(record) && tool("steer", "send", "Steer with this"),
 							getBtwCopyText(record) !== undefined && tool("copy", "copy", "Copy answer"),
 						],
 						body: folded
 							? undefined
 							: [
+									activity && (
+										<text
+											key="tools"
+											role="omp.btw.note.activity"
+											lines={1}
+											truncate="end"
+											tone="muted"
+											text={activity}
+										/>
+									),
 									...turns.map((turn, index) => {
 										const meta = metaMap?.get(index);
 										const inject = props.host.injectState(record, index);

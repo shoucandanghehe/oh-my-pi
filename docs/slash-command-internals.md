@@ -297,8 +297,9 @@ The interrupt key (Esc by default), Enter, Space, or Ctrl+C resumes; Ctrl+C does
 `/btw <question>` asks an independent side question about the transcript being
 viewed: the focused subagent's session when one is focused, otherwise the main
 session. It uses that session's active model and context, including partial
-streaming assistant text. Bare `/btw` opens that view's history, with the newest
-question selected.
+streaming assistant text. In Main's durable workspace, bare `/btw` opens the
+thread pane. Without a workspace, in a focused subagent or as a guest, it opens
+the current view's history with the newest question selected.
 
 In the interactive composer, one leading `?` followed by question text is a
 shortcut for `/btw <question>`. A bare `?` or a draft starting with consecutive
@@ -335,7 +336,10 @@ than a byte-for-byte native provider transcript.
   panel is restored rather than leaving it hidden in the background.
 - Completed, cancelled, and failed panels close with `Esc`; their history stays
   saved. There is no hide-and-continue action or separate `x` cancellation key.
-- `c` copies the completed inline answer, or the selected topic's latest nonempty answer.
+- `c` copies the completed inline answer. In history, `c` copies the selected
+  topic's latest completed nonblank answer, as do **Copy answer** on a note or
+  thread and `Alt+C` in the thread pane. Partial answers stay visible but are
+  skipped, including failed, cancelled and interrupted replies.
 - With `btw.inject` on (`/settings` → Interaction → "/btw Steering Inject"), a side
   question that asks for a steering, correction, or instruction prompt for the main session
   gets one in a single `<inject>…</inject>` block (the prompt shows the exact form). The
@@ -378,10 +382,10 @@ than a byte-for-byte native provider transcript.
   details. `Right` focuses details, `Left` returns to history.
 - Focused details support scrolling, `Page Up`/`Page Down`, and `Home`/`End`.
   Narrow terminals show one pane at a time.
-- In Tern, the answer is a note in the transcript, after what was on screen when it was
-  asked, instead of the inline panel; it is display-only, never a session message. Clicking
-  the note's head or its Follow up tool points the composer at it (role `omp.editor.btw`, a
-  `btw` chip, the note ringed):
+- In Tern, a side answer appears in a transcript note after what was on screen
+  when it was asked. The note is not a session message. In the history-only
+  view, clicking the note's head or its **Follow up** tool points the composer
+  at it (role `omp.editor.btw`, a `btw` chip, the note ringed):
   plain drafts go to its topic as follow-ups, which answer in the same note, while `/`
   commands and `!`/`$` shell drafts run as usual. `Esc`, the chip, or another click on the
   note points the composer back at the chat without cancelling a running answer. Its `×`
@@ -393,8 +397,14 @@ than a byte-for-byte native provider transcript.
   copy answer, copy conversation (every question and answer), branch, stop, opening it in
   history, and fold. After a transcript rebuild or resume, the notes asked on the shown branch come back
   folded, each before the first message newer than it.
-- New questions and follow-ups are refused while any BTW request is running.
-  There is no implicit cancellation or queue.
+- In Main's durable workspace, each `/btw <question>` starts a separate thread.
+  The previous answer keeps running. Tern shows each note's active tools on
+  one line until the calls finish. Use **Open thread** to continue a question
+  or the answer's copy control to copy it. In the BTW tray, open a card's
+  details and use **Delete thread** to remove that topic without switching to it.
+  ANSI shows the newest quick answer inline; earlier answers remain available in the thread pane.
+- The history-only view accepts one question or follow-up at a time. A second
+  submission is refused without cancelling the first or queuing the second.
 - A refused follow-up submission keeps the draft for retry; repeated Enter while
   submission is pending cannot create duplicate requests.
 
