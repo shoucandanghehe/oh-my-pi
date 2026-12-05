@@ -42,6 +42,7 @@ import { bubbleEvent, keypathOf, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { TspMenuProps, TspSegProps } from "@oh-my-pi/pi-wire";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { useSessionHarness } from "../../helpers/agent-session-8";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 import {
 	btwShellMembers,
@@ -56,6 +57,7 @@ import {
 import { keyEvent } from "../../helpers/input-harness";
 import { createModeTerminal } from "../../helpers/mode-terminal";
 import { nativeShell } from "../../helpers/native-shell";
+import { waitFor } from "../../helpers/t-coding-agen-34";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
 interface TurnResult {
@@ -229,7 +231,8 @@ afterEach(async () => {
 	for (const controller of controllers.splice(0)) await controller.dispose();
 });
 
-describe("BtwController under Tern", () => {
+describe("BtwController in Tern and durable workspaces", () => {
+	const harness = useSessionHarness();
 	// A native start repaints whatever still listens for it, settings readers included.
 	beforeAll(async () => {
 		await Settings.init({ inMemory: true });
@@ -259,6 +262,205 @@ describe("BtwController under Tern", () => {
 		ui.type("\x1b[27u");
 		expect(ctx.shell.overlays.open()).toBe(false);
 		expect(ctx.shell.focused()).toBe(before);
+	});
+
+	it.each(["Tern", "ANSI"])(
+		"keeps consecutive %s quick questions independent when the second finishes first",
+		async renderer => {
+			const sessionManager = SessionManager.create(harness.cwd, harness.cwd, undefined, {
+				suppressBreadcrumb: true,
+			});
+			sessionManager.appendMessage({ role: "user", content: "Main anchor", timestamp: 1 });
+			const release = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				responses: [
+					async () => {
+						await release.promise;
+						return { content: ["First answer"] };
+					},
+					{ content: ["Second answer"] },
+				],
+			});
+			const { session } = harness.create({
+				sessionManager,
+				settings: { "title.generator": "tiny" },
+				config: { sideStreamFn: mock.stream },
+			});
+			vi.spyOn(AgentSession.prototype, "generateTitle").mockResolvedValue(null);
+			const ctx = { ...makeCtx(session), sessionManager };
+			const released = vi.spyOn(ctx.terminalActivity, "release");
+			await using _ui = renderer === "Tern" ? await nativeShell(ctx.shell) : undefined;
+			const controller = new BtwController(ctx, { open: async () => false, close() {} });
+			try {
+				expect(await controller.start("First question")).toBe(true);
+				await waitFor(() => mock.calls.length === 1);
+				expect(await controller.start(imageQuestion, [picture])).toBe(true);
+				await waitFor(() =>
+					renderer === "Tern"
+						? notesIn(ctx.shell).some(note => note.text().includes("Second answer"))
+						: inlineText(ctx.shell).includes("Second answer"),
+				);
+				const question = _ui ? notesIn(ctx.shell)[1]!.text() : inlineText(ctx.shell);
+				expect(question).toMatch(/Explain .*#1 please/);
+				expect(question).not.toContain("paste.png");
+				if (_ui) expect(_ui.node("image").p.alt).toBe("#1");
+				expect(mock.calls[0]!.options?.signal?.aborted).toBe(false);
+				release.resolve();
+				await waitFor(() => released.mock.calls.length === 2);
+				if (renderer === "Tern") {
+					const notes = notesIn(ctx.shell);
+					expect(notes).toHaveLength(2);
+					expect(notes[0]!.text()).toContain("First answer");
+					expect(notes[1]!.text()).toContain("Second answer");
+				} else {
+					expect(inlineText(ctx.shell)).toContain("Second answer");
+					expect(inlineText(ctx.shell)).not.toContain("First answer");
+				}
+			} finally {
+				release.resolve();
+				await controller.dispose();
+			}
+			const saved = await BtwSessionStore.readRecords(sessionManager.getArtifactsDir()!, harness.cwd);
+			expect(saved.map(record => record.turns.map(turn => [turn.input, turn.replyText]))).toEqual([
+				[["First question", "First answer"]],
+				[[imageQuestion, "Second answer"]],
+			]);
+		},
+	);
+
+	it("streams a durable quick answer in Main and reopens its saved thread from the card without taking the Main composer", async () => {
+		using temp = TempDir.createSync("@pi-btw-thread-note-");
+		const cwd = temp.path();
+		const auth = createInMemoryAuthStorage();
+		const registry = new ModelRegistry(auth, path.join(cwd, "models.yml"));
+		auth.keys.setRuntime("anthropic", "test-key");
+		const releaseReply = Promise.withResolvers<void>();
+		const lookup: AgentTool = {
+			name: "web_search",
+			label: "Search",
+			description: "Search the fixture",
+			approval: "read",
+			parameters: type({ query: "string" }),
+			async execute() {
+				await releaseReply.promise;
+				return { content: [{ type: "text", text: "Lookup done" }] };
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "lookup", name: lookup.name, arguments: { query: "topic" } }] },
+				{ content: ["The original side answer"] },
+				{ content: ["The same topic continued"] },
+			],
+		});
+		const sessionManager = SessionManager.create(cwd, cwd, undefined, { suppressBreadcrumb: true });
+		sessionManager.appendMessage({ role: "user", content: "Main anchor", timestamp: 1 });
+		const main = new AgentSession({
+			agent: new Agent({
+				initialState: { model: registry.find("anthropic", "claude-sonnet-4-5")!, tools: [lookup] },
+			}),
+			toolRegistry: new Map([[lookup.name, lookup]]),
+			builtInToolNames: new Set([lookup.name]),
+			sessionManager,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"title.generator": "tiny",
+			}),
+			modelRegistry: registry,
+			sideStreamFn: mock.stream,
+		});
+		vi.spyOn(AgentSession.prototype, "generateTitle").mockResolvedValue(null);
+		const ctx = { ...makeCtx(main), sessionManager };
+		await using _ui = await nativeShell(ctx.shell);
+		let mounted: NativeWorkspaceSurface | undefined;
+		const adapter: BtwWorkspaceAdapter = {
+			async open(create) {
+				mounted ??= create(
+					() => adapter.close(),
+					() => 24,
+					() => 100,
+					() => true,
+				);
+				return true;
+			},
+			close() {
+				const view = mounted;
+				mounted = undefined;
+				view?.dispose?.();
+				view?.surface.dispose();
+			},
+		};
+		let controller = new BtwController(ctx, adapter);
+		try {
+			expect(await controller.start("First side question?")).toBe(true);
+			expect(inlineText(ctx.shell)).toBe("");
+			const note = noteIn(ctx.shell);
+			expect(note.menu).toContain("btw-stop");
+			expect(note.clicks("btw-focus")).toEqual([]);
+			note.press("btw-fold");
+			note.press("btw-expand");
+			expect(controller.isFocused()).toBe(false);
+			expect(controller.handlesOpenThreadKey()).toBe(false);
+			expect(controller.handleEscape()).toBe(false);
+
+			await waitFor(() => note.text().includes("WEB_SEARCH"));
+			releaseReply.resolve();
+			await waitFor(() => note.text().includes("The original side answer") && !note.menu.includes("btw-stop"));
+			expect(note.text()).not.toContain("WEB_SEARCH");
+			await controller.dispose();
+			ctx.shell.transcript.clear();
+			const store = await BtwSessionStore.open(sessionManager.getArtifactsDir()!, cwd);
+			try {
+				const journal = store.getSessionManager(store.getRecords()[0]!.key);
+				journal.appendMessage({ role: "user", content: "An empty reply", timestamp: Date.now() });
+				journal.appendMessage(assistantMessage("Cancelled fragment", { stopReason: "aborted" }));
+				journal.appendMessage(assistantMessage("  "));
+				await store.flush();
+			} finally {
+				await store.close();
+			}
+
+			controller = new BtwController(ctx, adapter);
+			await controller.placeNotes();
+			const saved = noteIn(ctx.shell);
+			expect(saved.folded).toBe(true);
+			saved.press("btw-expand");
+			expect(saved.text()).toContain("The original side answer");
+			expect(controller.isFocused()).toBe(false);
+			expect(saved.menu).toContain("btw-open-thread");
+			saved.press("btw-open-thread");
+			await waitFor(
+				() => mounted?.surface.main().some(node => nodeText(node).includes("The original side answer")) === true,
+			);
+			expect(mock.calls).toHaveLength(2);
+			expect(saved.text()).toContain("An empty reply");
+			expect(mounted!.surface.main().some(node => nodeText(node).includes("Cancelled fragment"))).toBe(true);
+			const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
+			expect(mounted!.onKey!(keyEvent("alt+c"))).toBe(true);
+			expect(copy).toHaveBeenCalledWith("The original side answer");
+			await drain();
+			saved.press("btw-copy");
+			expect(copy).toHaveBeenNthCalledWith(2, "The original side answer");
+			const followUp = "Follow up from the pane";
+			mounted!.surface.focused()?.handlers.onSend?.(followUp, { type: "send", key: "", text: followUp });
+			await waitFor(() => saved.text().includes("The same topic continued") && !saved.menu.includes("btw-stop"));
+			// A durable thread can be copied, but does not take Main's composer or bypass its handoff flow.
+			expect(saved.clicks("btw-reply")).toEqual([]);
+			expect(saved.clicks("btw-steer")).toEqual([]);
+			expect(saved.menu).not.toContain("btw-steer");
+			expect(saved.menu).toContain("btw-copy-conversation");
+			saved.press("btw-copy-conversation");
+			expect(copy.mock.calls[2]?.[0]).toContain("The original side answer");
+			expect(copy.mock.calls[2]?.[0]).toContain("The same topic continued");
+			expect(sessionManager.getBranch().filter(entry => entry.type === "message")).toHaveLength(1);
+			expect(mock.calls).toHaveLength(3);
+		} finally {
+			releaseReply.resolve();
+			await controller.dispose();
+			await main.dispose();
+			auth.close();
+		}
 	});
 });
 
@@ -300,7 +502,7 @@ describe("BtwController", () => {
 		const { pending, turn } = held();
 		const { controller } = await ask({ turn, question: "First?" });
 		await controller.start("");
-		await controller.start("Second?");
+		expect(await controller.start("Second?")).toBe(false);
 
 		expect(turn).toHaveBeenCalledTimes(1);
 		expect(turn.mock.calls[0]?.[0].signal?.aborted).toBe(false);
@@ -448,6 +650,8 @@ describe("BtwController", () => {
 		const note = noteIn(ctx.shell);
 		turn.mock.calls[0]?.[0].onTextDelta?.("Because streaming.");
 		expect(note.text()).toContain("Because streaming.");
+		expect(note.menu).not.toContain("btw-copy");
+		expect(note.clicks("btw-copy")).toEqual([]);
 
 		expect(controller.hasActiveRequest()).toBe(false);
 		// Only the head takes the click: one in the answer (reading, selecting) leaves the composer alone.
@@ -538,6 +742,23 @@ describe("BtwController", () => {
 		await drain();
 		expect(prompt).toHaveBeenCalledTimes(2);
 		expect(prompt.mock.calls[1]?.[0]).toContain("Q: Why?\n\nA: Because.\n\nQ: And then?\n\nA: Because.");
+	});
+
+	it("copies a Tern note's preceding answer while a follow-up streams", async () => {
+		const { pending, turn } = held();
+		turn.mockResolvedValueOnce(reply("Finished answer"));
+		const { ctx, controller } = await ask({ native: true, turn });
+		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
+		const note = noteIn(ctx.shell);
+		note.press("btw-focus");
+		expect(await controller.submitFollowUp("More?")).toBe(true);
+		turn.mock.calls[1]![0].onTextDelta?.("Incomplete text");
+		expect(note.text()).toContain("Incomplete text");
+		expect(note.menu).toContain("btw-copy");
+		note.press("btw-copy");
+		expect(copy).toHaveBeenCalledWith("Finished answer");
+		pending.resolve(reply("Next answer"));
+		await drain();
 	});
 
 	it("in Tern branches a completed answer from its note's menu, leaving plain b to the composer", async () => {

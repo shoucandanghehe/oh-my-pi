@@ -6,7 +6,7 @@ import type { TranscriptBlock } from "../../ui/shell";
 import type { InteractiveModeContext } from "../types";
 import type { BtwNoteAction, BtwNoteHost } from "../view-model/overlays/btw-note";
 
-export type BtwNoteCommand = Exclude<BtwNoteAction, "btw-focus" | "btw-blur" | "btw-expand" | "btw-fold">;
+export type BtwNoteCommand = Exclude<BtwNoteAction, "btw-focus" | "btw-blur" | "btw-expand" | "btw-reply" | "btw-fold">;
 
 interface NoteCommands extends Omit<BtwNoteHost, "run"> {
 	run(record: BtwHistoryRecord, action: BtwNoteCommand): void;
@@ -32,20 +32,23 @@ export class BtwTranscriptNotes {
 			"present" | "shell" | "transcriptBlocks" | "assistantImagesVisible"
 		>,
 		commands: NoteCommands,
+		private readonly focusComposer = true,
 	) {
 		this.#host = {
 			...commands,
 			run: (record, action) => {
 				switch (action) {
 					case "btw-focus":
+						if (!this.focusComposer) break;
 						this.#focus.set(this.#focus.peek() === record.id ? undefined : record.id);
 						break;
 					case "btw-blur":
 						if (this.#focus.peek() === record.id) this.clearFocus();
 						break;
+					case "btw-reply":
 					case "btw-expand":
 						this.#notes.get(record.id)?.folded.set(false);
-						this.#focus.set(record.id);
+						if (this.focusComposer) this.#focus.set(record.id);
 						break;
 					case "btw-fold":
 						this.#notes.get(record.id)?.folded.set(true);
@@ -64,6 +67,7 @@ export class BtwTranscriptNotes {
 
 	clear(): void {
 		this.clearFocus();
+		for (const note of this.#notes.values()) if (note.block) this.view.shell.transcript.remove(note.block);
 		this.#notes.clear();
 	}
 
@@ -77,6 +81,18 @@ export class BtwTranscriptNotes {
 
 	update(record: BtwHistoryRecord): void {
 		this.#notes.get(record.id)?.record.set(record);
+	}
+
+	/** Refresh mounted notes, dropping a card when its thread is deleted. */
+	sync(readRecord: (id: string) => BtwHistoryRecord | undefined): void {
+		for (const [id, note] of this.#notes) {
+			const record = readRecord(id);
+			if (record) note.record.set(record);
+			else {
+				if (note.block) this.view.shell.transcript.remove(note.block);
+				this.#notes.delete(id);
+			}
+		}
 	}
 
 	/** Redraw when the commands or inject status change without a new record. */
@@ -140,7 +156,7 @@ export class BtwTranscriptNotes {
 					record: note.record,
 					showImages: () => this.view.assistantImagesVisible,
 					folded: note.folded,
-					active: () => this.#focus() === id,
+					active: this.focusComposer ? () => this.#focus() === id : undefined,
 					revision: note.revision,
 					host: this.#host,
 				}),

@@ -254,19 +254,23 @@ describe("BtwHistoryStore", () => {
 		await store.upsert({ ...topic, followUps: [{ ...followUp, status: "complete" }] });
 	});
 
-	it("copies the last nonblank answer without stripping its whitespace", () => {
+	it("copies only the latest completed nonblank answer without stripping its whitespace", () => {
 		const topic = record("copy", {
 			answer: "  Root answer\n",
 			followUps: [
 				turn("Answered", "\n Follow-up answer \n"),
-				turn("Unanswered", " \t\n", "cancelled", 5),
-				turn("Still running", "", "running", 7),
+				turn("Empty", " \t\n", "complete", 5),
+				turn("Stopped", "Cancelled fragment", "cancelled", 7),
+				turn("Disconnected", "Interrupted fragment", "interrupted", 9),
+				turn("Failed", "Failed fragment", "error", 11),
+				turn("Still running", "Streaming fragment", "running", 13),
 			],
 		});
 		const unanswered = topic.followUps!.slice(1);
 		expect(getBtwCopyText(topic)).toBe("\n Follow-up answer \n");
 		expect(getBtwCopyText({ ...topic, followUps: unanswered })).toBe("  Root answer\n");
 		expect(getBtwCopyText({ ...topic, answer: "\t", followUps: unanswered })).toBeUndefined();
+		expect(getBtwCopyText({ ...topic, status: "cancelled", followUps: unanswered })).toBeUndefined();
 	});
 
 	it("surfaces malformed records without replacing any saved bytes", async () => {
