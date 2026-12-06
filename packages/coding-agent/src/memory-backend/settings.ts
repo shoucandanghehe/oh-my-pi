@@ -38,3 +38,9 @@ export const cfgMemoryBackend = register({
 		],
 	},
 });
+
+export const cfgMemoryDisabledModels = register({
+	id: "memory.disabledModels",
+	type: "array",
+	default: [] as readonly string[],
+});

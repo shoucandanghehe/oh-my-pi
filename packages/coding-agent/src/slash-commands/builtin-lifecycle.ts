@@ -427,7 +427,7 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 			verb === "off"
 				? "Memory disabled for this session."
 				: session.sessionManager.isMemoryDisabled()
-					? "Memory is disabled by the owning session."
+					? "Memory remains off under the current session policy."
 					: "This session uses the configured memory backend.",
 		);
 		return;

@@ -1126,7 +1126,7 @@ export class CommandController {
 					action === "off"
 						? "Memory disabled for this session."
 						: this.ctx.sessionManager.isMemoryDisabled()
-							? "Memory is disabled by the owning session."
+							? "Memory remains off under the current session policy."
 							: "This session uses the configured memory backend.",
 				);
 			} catch (error) {

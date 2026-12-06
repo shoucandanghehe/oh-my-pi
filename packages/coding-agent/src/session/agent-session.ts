@@ -16313,6 +16313,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #reconcileModelDependentState(model: Model): Promise<void> {
 		// Re-evaluate append-only context mode — provider or setting may have changed
 		this.#syncAppendOnlyContext(model);
+		if (this.sessionManager.isMemoryDisabled()) this.#abortAutolearnCapture();
+		await this.#memory.syncMemoryPolicy();
 
 		try {
 			await this.#maintenance.renderArchiveForModel();

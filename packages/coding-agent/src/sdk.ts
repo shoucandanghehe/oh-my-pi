@@ -206,7 +206,7 @@ import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
-import { cfgMemoryBackend } from "./memory-backend/settings";
+import { cfgMemoryBackend, cfgMemoryDisabledModels } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { SubagentMemoryScope } from "./memory-backend/types";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
@@ -4197,6 +4197,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
+		// Startup and live model selection share the transcript policy used by recall and retention.
+		sessionManager.setModelMemoryPolicy(() => {
+			const activeModel = agent ? agent.state.model : model;
+			return (
+				activeModel !== undefined && cfgMemoryDisabledModels.get(settings).includes(formatModelString(activeModel))
+			);
+		});
+
 		// A first-turn user tail has no assistant metadata to copy. Once startup
 		// has selected its final model, use that model to terminate the
 		// interrupted turn before the live agent consumes the restored context.
@@ -4390,6 +4398,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// All built-in tools are active (conditional tools like git/ask return null from factory if disabled)
 		const builtInRegistryToolNames = toolSession.toolCommands?.builtInNames ?? new Set(toolRegistry.keys());
+		// The built-in roster was built before the startup model finished resolving.
+		if (sessionManager.isMemoryDisabled()) {
+			for (const name of MEMORY_BACKEND_TOOL_NAMES) {
+				toolRegistry.delete(name);
+				builtInRegistryToolNames.delete(name);
+				toolSession.toolCommands?.mountedNames.delete(name);
+			}
+		}
 		// Capture the native built-in implementations before extension re-registration replaces registry
 		// entries and before the ExtensionToolWrapper pass below, so `ctx.invokeTool` reaches the
 		// unwrapped native execute (inheriting the caller's already-granted approval, not re-gating).
