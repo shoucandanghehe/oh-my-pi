@@ -16,7 +16,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { mockSessionStream, openMockSession, runTanJob } from "../helpers/Ucodingagen10";
+import { luna, mockSessionStream, muse, openMockSession, runTanJob } from "../helpers/Ucodingagen10";
 
 const MEMORY = "The deploy host is alpha-7.";
 
@@ -31,6 +31,18 @@ function createParent(dir: TempDir, auth: AuthStorage, settings: Settings, toolN
 		settings,
 		sessionManager: SessionManager.create(dir.path(), dir.join("parent"), undefined, { suppressBreadcrumb: true }),
 		toolNames,
+	});
+}
+
+function runCommand(session: AgentSession, command: string) {
+	return executeAcpBuiltinSlashCommand(command, {
+		session,
+		sessionManager: session.sessionManager,
+		settings: session.settings,
+		cwd: session.sessionManager.getCwd(),
+		output: () => {},
+		refreshCommands: () => {},
+		reloadPlugins: async () => {},
 	});
 }
 
@@ -198,16 +210,6 @@ it("keeps memory off on resume, restores it with /memory on, and never replays e
 	try {
 		const current = (session = await createParent(dir, auth, settings, ["recall", "retain"]));
 		await current.applyMemoryBackend();
-		const runCommand = (command: string) =>
-			executeAcpBuiltinSlashCommand(command, {
-				session: current,
-				sessionManager: current.sessionManager,
-				settings,
-				cwd: dir.path(),
-				output: () => {},
-				refreshCommands: () => {},
-				reloadPlugins: async () => {},
-			});
 		const instructions = "This agent has long-term memory.";
 		await current.prompt("eligible-before-off");
 		expect(systemPrompts.at(-1)).toContain(instructions);
@@ -223,7 +225,7 @@ it("keeps memory off on resume, restores it with /memory on, and never replays e
 		});
 		await child.prompt("child eligible before");
 		expect(systemPrompts.at(-1)).toContain(instructions);
-		await runCommand("/memory off");
+		await runCommand(current, "/memory off");
 		expect(current.getToolByName("retain")).toBeUndefined();
 		await expect(staleRetain.execute("stale-retain", { items: [{ content: "blocked write" }] })).rejects.toThrow(
 			"Memory is off for this session.",
@@ -241,10 +243,10 @@ it("keeps memory off on resume, restores it with /memory on, and never replays e
 		await current.prompt("excluded-after-resume");
 		expect(systemPrompts.at(-1)).not.toContain(instructions);
 		expect(current.getToolByName("recall")).toBeUndefined();
-		await runCommand("/memory enqueue");
+		await runCommand(current, "/memory enqueue");
 		expect(retained).toEqual([]);
 
-		await runCommand("/memory on");
+		await runCommand(current, "/memory on");
 		await current.prompt("eligible-after-on");
 		expect(systemPrompts.at(-1)).toContain(instructions);
 		expect(current.getToolByName("recall")).toBeDefined();
@@ -252,13 +254,118 @@ it("keeps memory off on resume, restores it with /memory on, and never replays e
 		expect(systemPrompts.at(-1)).toContain(instructions);
 		expect(child.getToolByName("recall")).toBeDefined();
 		expect(child.getToolByName("learn")).toBeUndefined();
-		await runCommand("/memory enqueue");
+		await runCommand(current, "/memory enqueue");
 		expect(retained.join("\n")).toContain("eligible-before-off");
 		expect(retained.join("\n")).toContain("eligible-after-on");
 		expect(retained.join("\n")).not.toContain("excluded-");
 		expect(retained.join("\n")).not.toContain("independent-session");
 	} finally {
 		await child?.dispose();
+		await session?.dispose();
+		auth.close();
+	}
+});
+
+it("pauses memory for a configured model on launch, switch, and resume without backfilling those turns", async () => {
+	using dir = TempDir.createSync("@omp-model-memory-off-");
+	const auth = await AuthStorage.create(dir.join("auth.db"));
+	auth.keys.setRuntime(muse.provider, "test-key");
+	auth.keys.setRuntime(luna.provider, "test-key");
+	const offModel = `${luna.provider}/${luna.id}`;
+	const onModel = `${muse.provider}/${muse.id}`;
+	const configPath = dir.join("memory.yml");
+	await Bun.write(configPath, Bun.YAML.stringify({ memory: { backend: "hindsight", disabledModels: [offModel] } }));
+	const settings = await Settings.loadIsolated({
+		inMemory: true,
+		cwd: dir.path(),
+		agentDir: dir.path(),
+		configFiles: [configPath],
+		overrides: {
+			"marketplace.autoUpdate": "off",
+			"compaction.enabled": false,
+			"hindsight.apiUrl": "http://hindsight.test",
+			"hindsight.autoRecall": true,
+			"hindsight.autoRetain": false,
+			"hindsight.mentalModelsEnabled": false,
+		},
+	});
+	const recallQueries: string[] = [];
+	const retained: string[] = [];
+	const fetchMock: typeof fetch = Object.assign(
+		async (input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input);
+			if (!url.startsWith("http://hindsight.test/")) throw new Error(`Unexpected request: ${url}`);
+			if (url.endsWith("/memories/recall")) {
+				const { query }: { query: string } = JSON.parse(String(init?.body));
+				recallQueries.push(query);
+				return Response.json({ results: [{ text: MEMORY, type: "world" }] });
+			}
+			if (url.endsWith("/memories") && init?.method === "POST") {
+				const { items }: { items: { content: string }[] } = JSON.parse(String(init.body));
+				retained.push(...items.map(item => item.content));
+			}
+			return Response.json({});
+		},
+		{ preconnect: globalThis.fetch.preconnect },
+	);
+	vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+	const requests: { model: string; hasMemory: boolean; hasRecall: boolean }[] = [];
+	mockSessionStream("Test reply.", (model, context) => {
+		requests.push({
+			model: `${model.provider}/${model.id}`,
+			hasMemory: (context.systemPrompt ?? []).join("\n").includes(MEMORY),
+			hasRecall: context.tools?.some(tool => tool.name === "recall") === true,
+		});
+	});
+	let session: AgentSession | undefined;
+	try {
+		const current = (session = await openMockSession(dir, auth, {
+			model: luna,
+			settings,
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions"), undefined, {
+				suppressBreadcrumb: true,
+			}),
+			toolNames: ["recall", "retain"],
+		}));
+		await current.prompt("excluded-at-launch");
+		expect(requests.at(-1)).toEqual({ model: offModel, hasMemory: false, hasRecall: false });
+		expect(recallQueries).toEqual([]);
+
+		await runCommand(current, `/model ${onModel}`);
+		await current.prompt("eligible-after-switching-away");
+		expect(requests.at(-1)).toEqual({ model: onModel, hasMemory: true, hasRecall: true });
+		expect(recallQueries).toEqual([expect.stringContaining("eligible-after-switching-away")]);
+		expect(recallQueries[0]).not.toContain("excluded-at-launch");
+
+		await runCommand(current, `/model ${offModel}`);
+		await current.prompt("excluded-after-switch");
+		expect(requests.at(-1)).toEqual({ model: offModel, hasMemory: false, hasRecall: false });
+		const file = current.sessionFile!;
+		await current.dispose();
+		session = undefined;
+
+		const resumed = (session = await openMockSession(dir, auth, {
+			model: undefined,
+			settings,
+			sessionManager: await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true }),
+			toolNames: ["recall", "retain"],
+		}));
+		await resumed.prompt("excluded-after-resume");
+		expect(requests.at(-1)).toEqual({ model: offModel, hasMemory: false, hasRecall: false });
+
+		await runCommand(resumed, "/memory off");
+		await runCommand(resumed, `/model ${onModel}`);
+		await resumed.prompt("excluded-by-manual-off");
+		expect(requests.at(-1)).toEqual({ model: onModel, hasMemory: false, hasRecall: false });
+
+		await runCommand(resumed, "/memory on");
+		await resumed.prompt("eligible-after-manual-on");
+		expect(requests.at(-1)).toEqual({ model: onModel, hasMemory: true, hasRecall: true });
+		await runCommand(resumed, "/memory enqueue");
+		expect(retained.join("\n")).toContain("eligible-after-switching-away");
+		expect(retained.join("\n")).toContain("eligible-after-manual-on");
+		expect(retained.join("\n")).not.toContain("excluded-");
+	} finally {
 		await session?.dispose();
 		auth.close();
 	}

@@ -23,7 +23,19 @@ memory:
 
 Run `/memory off` between turns to disable the built-in memory backend for the current session and its subagents. This stops memory injection, recall, and writes; requests already sent may finish. The session still saves its conversation and reads project rules as usual.
 
-The opt-out follows the session when resumed. Other sessions, including `/new`, keep using their configured backend. `/memory on` returns this session to its configured backend; automatic retention skips messages recorded while memory was off.
+The opt-out follows the session when resumed. `/memory on` clears the manual opt-out. Automatic retention skips messages recorded while memory was off.
+
+### Disable memory for selected models
+
+List exact `provider/model` IDs in `config.yml`:
+
+```yaml
+memory:
+   disabledModels:
+      - openai-codex/gpt-6-luna
+```
+
+OMP pauses built-in memory while the session uses a listed model, including at launch and on resume. Switching to an unlisted model restores the configured backend unless the session was also paused with `/memory off`. Turns recorded while paused stay out of automatic retention. Normal conversation history still goes to the selected model.
 
 ### What gets injected
 

@@ -1403,6 +1403,8 @@ export class SessionManager {
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#memoryPolicyRevision = 0;
+	#isMemoryDisabledForModel?: () => boolean;
+	#modelMemoryDisabled = false;
 	#inheritedMemoryPolicy?: () => SessionMemoryPolicy;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
@@ -5624,9 +5626,14 @@ export class SessionManager {
 	}
 
 	getMemoryPolicy(): SessionMemoryPolicy {
+		const modelDisabled = this.#isMemoryDisabledForModel?.() === true;
+		if (this.#modelMemoryDisabled !== modelDisabled) {
+			this.#modelMemoryDisabled = modelDisabled;
+			this.#memoryPolicyRevision++;
+		}
 		const inherited = this.#inheritedMemoryPolicy?.();
 		return {
-			disabled: this.#header.memoryDisabled === true || inherited?.disabled === true,
+			disabled: this.#header.memoryDisabled === true || modelDisabled || inherited?.disabled === true,
 			revision: this.#memoryPolicyRevision + (inherited?.revision ?? 0),
 		};
 	}
@@ -5637,6 +5644,10 @@ export class SessionManager {
 
 	setInheritedMemoryPolicy(policy: () => SessionMemoryPolicy): void {
 		this.#inheritedMemoryPolicy = policy;
+	}
+
+	setModelMemoryPolicy(isDisabled: () => boolean): void {
+		this.#isMemoryDisabledForModel = isDisabled;
 	}
 
 	async setMemoryDisabled(disabled: boolean): Promise<void> {
