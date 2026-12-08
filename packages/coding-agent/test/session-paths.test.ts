@@ -4,8 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	computeDefaultSessionDir,
-	computeDefaultSessionDirAsync,
 	hasPositiveMovedProjectEvidence,
+	projectSessionDirs,
 	readCwdIdentity,
 	sessionDirForCwd,
 	writeTerminalBreadcrumb,
@@ -72,74 +72,37 @@ afterEach(() => {
 	for (const dir of cleanup.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-describe("legacy session directory migration", () => {
-	test("concurrent startup lookups await one home sweep, including merges in other buckets", async () => {
+describe("legacy session directory coexistence", () => {
+	test("leaves existing projects' buckets in place on startup", () => {
 		const sessionsRoot = makeTempDir("omp-session-root-");
 		const cwd = makeTempDir("omp-session-cwd-");
-		const oldDir = legacySessionDir(sessionsRoot, path.join(os.homedir(), "other-project"));
-		const newDir = path.join(sessionsRoot, "-other-project");
+		const oldDir = legacySessionDir(sessionsRoot, cwd);
+		const unrelated = legacySessionDir(sessionsRoot, path.join(os.homedir(), "other-project"));
 		writeFile(path.join(oldDir, "saved.jsonl"), "saved\n");
-		writeFile(path.join(newDir, "active.jsonl"), "active\n");
-		const storage = new FileSessionStorage();
-		const read = vi.spyOn(fs.promises, "readdir");
-		const syncRead = vi.spyOn(fs, "readdirSync");
-		await Promise.all(
-			[cwd, path.join(cwd, "nested")].map(async project => {
-				const dir = await computeDefaultSessionDirAsync(project, storage, sessionsRoot);
-				expect(fs.statSync(dir).isDirectory()).toBe(true);
-				expect(readText(path.join(newDir, "saved.jsonl"))).toBe("saved\n");
-			}),
-		);
-		expect(read.mock.calls.filter(([dir]) => dir === sessionsRoot)).toHaveLength(1);
-		expect(read.mock.calls.some(([dir]) => dir === oldDir)).toBe(true);
-		expect(syncRead).not.toHaveBeenCalled();
-		expect(fs.existsSync(oldDir)).toBe(false);
-		expect(readText(path.join(newDir, "active.jsonl"))).toBe("active\n");
+		writeFile(path.join(unrelated, "active.jsonl"), "active\n");
+		const dir = computeDefaultSessionDir(cwd, new FileSessionStorage(), sessionsRoot);
+		expect(fs.readdirSync(dir)).toEqual([]);
+		expect(readText(path.join(oldDir, "saved.jsonl"))).toBe("saved\n");
+		expect(readText(path.join(unrelated, "active.jsonl"))).toBe("active\n");
+		expect(projectSessionDirs(cwd, dir)).toContain(oldDir);
 	});
 
-	test("a synchronous factory can complete an in-flight startup migration", async () => {
-		const root = makeTempDir("omp-session-root-");
-		const cwd = path.join(os.homedir(), "legacy-project");
-		const legacy = legacySessionDir(root, cwd);
-		writeFile(path.join(legacy, "saved.jsonl"), "saved\n");
-		const storage = new FileSessionStorage();
-		const pending = computeDefaultSessionDirAsync(cwd, storage, root);
-		const dir = computeDefaultSessionDir(cwd, storage, root);
-		expect(readText(path.join(dir, "saved.jsonl"))).toBe("saved\n");
-		expect(await pending).toBe(dir);
-		expect(fs.existsSync(legacy)).toBe(false);
+	test("keeps hashed home-scoped sessions discoverable when the temp root is inside home", () => {
+		const root = makeTempDir("omp-shadowed-home-");
+		const home = path.join(root, "home");
+		const tempRoot = path.join(home, "tmp");
+		const cwd = path.join(tempRoot, "project");
+		const sessionsRoot = path.join(root, "sessions");
+		fs.mkdirSync(cwd, { recursive: true });
+		mockHomeAndTemp(home, tempRoot);
+		const digest = Bun.SHA256.hash(resolveEquivalentPath(cwd).replaceAll("\\", "/"), "hex");
+		const oldDir = path.join(sessionsRoot, `home-project-${digest}`);
+		writeFile(path.join(oldDir, "saved.jsonl"), "legacy\n");
+		const active = computeDefaultSessionDir(cwd, new FileSessionStorage(), sessionsRoot);
+		expect(path.basename(active)).toStartWith("-tmp-project~");
+		expect(projectSessionDirs(cwd, active)).toContain(oldDir);
+		expect(readText(path.join(oldDir, "saved.jsonl"))).toBe("legacy\n");
 	});
-
-	test.each([false, true])(
-		"recovers hashed home-scoped sessions when the temp root is inside home (collision: %s)",
-		async withCollision => {
-			const root = makeTempDir("omp-shadowed-home-");
-			const home = path.join(root, "home");
-			const tempRoot = path.join(home, "tmp");
-			const cwd = path.join(tempRoot, "project");
-			const sessionsRoot = path.join(root, "sessions");
-			fs.mkdirSync(cwd, { recursive: true });
-			const digest = Bun.SHA256.hash(resolveEquivalentPath(path.resolve(cwd)).replaceAll("\\", "/"), "hex");
-			const oldDir = path.join(sessionsRoot, `home-project-${digest}`);
-			const canonicalDir = path.join(sessionsRoot, "-tmp-project");
-			const transcript = Buffer.from('{"type":"session","id":"saved","note":"你好"}\r\n');
-			writeFile(path.join(oldDir, "saved.jsonl"), transcript);
-			if (withCollision) {
-				writeFile(path.join(oldDir, "active.jsonl"), "legacy\n");
-				writeFile(path.join(canonicalDir, "active.jsonl"), "canonical\n");
-			}
-			mockHomeAndTemp(home, tempRoot);
-			const destination = await computeDefaultSessionDirAsync(cwd, new FileSessionStorage(), sessionsRoot);
-			expect(destination).toBe(canonicalDir);
-			expect(fs.readFileSync(path.join(destination, "saved.jsonl"))).toEqual(transcript);
-			if (withCollision) {
-				expect(readText(path.join(oldDir, "active.jsonl"))).toBe("legacy\n");
-				expect(readText(path.join(destination, "active.jsonl"))).toBe("canonical\n");
-			} else {
-				expect(fs.existsSync(oldDir)).toBe(false);
-			}
-		},
-	);
 
 	// Issue #21783: `\\?\` reached the directory name, and Windows refuses `?` in names.
 	test.skipIf(process.platform !== "win32")("files an extended-length cwd under the plain path's directory", () => {
@@ -151,7 +114,7 @@ describe("legacy session directory migration", () => {
 		);
 	});
 
-	test("keeps normal home and temp session directory names", () => {
+	test("keeps home and temp projects in distinct buckets", () => {
 		const root = makeTempDir("omp-session-scopes-");
 		const sessionsRoot = path.join(root, "sessions");
 		const homeCwd = path.join(root, "home", "project");
@@ -159,8 +122,8 @@ describe("legacy session directory migration", () => {
 		for (const dir of [homeCwd, tempCwd]) fs.mkdirSync(dir, { recursive: true });
 		mockHomeAndTemp(path.join(root, "home"), path.join(root, "tmp"));
 		const storage = new FileSessionStorage();
-		expect(computeDefaultSessionDir(homeCwd, storage, sessionsRoot)).toBe(path.join(sessionsRoot, "-project"));
-		expect(computeDefaultSessionDir(tempCwd, storage, sessionsRoot)).toBe(path.join(sessionsRoot, "-tmp-project"));
+		expect(path.basename(computeDefaultSessionDir(homeCwd, storage, sessionsRoot))).toStartWith("-project~");
+		expect(path.basename(computeDefaultSessionDir(tempCwd, storage, sessionsRoot))).toStartWith("-tmp-project~");
 	});
 
 	test("maps a Windows 8.3 temp root alias and its long form to the same bucket", () => {
@@ -178,7 +141,8 @@ describe("legacy session directory migration", () => {
 			p.startsWith(shortTemp) ? longTemp + p.slice(shortTemp.length) : expand(p),
 		);
 		const storage = new FileSessionStorage();
-		const expected = path.join(sessionsRoot, "-tmp-project");
+		mockHomeAndTemp(home, longTemp);
+		const expected = computeDefaultSessionDir(cwd, storage, sessionsRoot);
 		for (const tempRoot of [shortTemp, longTemp]) {
 			mockHomeAndTemp(home, tempRoot);
 			expect(computeDefaultSessionDir(cwd, storage, sessionsRoot)).toBe(expected);

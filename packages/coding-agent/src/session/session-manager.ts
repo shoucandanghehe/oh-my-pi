@@ -127,18 +127,18 @@ import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
 	allProjectsRootFor,
-	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	findSessionContinuation,
 	isEmptySession,
 	listAllSessions,
 	listAllSessionsForPicker,
-	listSessions,
+	listProjectSessions,
 	listSessionsForPicker,
 	movesConversation,
 	parseSessionFileName,
 	type PickerListing,
 	resolveExplicitSessionId,
+	selectSessionCopy,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
@@ -155,8 +155,8 @@ import {
 import { generateId, migrateToCurrentVersion } from "./session-migrations";
 import {
 	computeDefaultSessionDir,
-	computeDefaultSessionDirAsync,
 	hasPositiveMovedProjectEvidence,
+	projectSessionDirs,
 	readTerminalBreadcrumbEntry,
 	resolveManagedSessionRoot,
 	worktreeSessionDirs,
@@ -3334,7 +3334,7 @@ export class SessionManager {
 			headerCwd !== undefined && normalizePathForComparison(headerCwd) !== normalizePathForComparison(this.#cwd);
 		if (headerCwd && movesCwd && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
-			this.#sessionDir = path.dirname(resolvedSessionFile);
+			this.#sessionDir = projectSessionDirs(headerCwd, path.dirname(resolvedSessionFile))[0];
 			this.#fallbackRuntimeOnly = false;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 		} else if (movesCwd) {
@@ -4207,7 +4207,7 @@ export class SessionManager {
 		if (!recordedCwd) return;
 		this.#updateOwner(this.#sessionFile, path.resolve(recordedCwd), this.#additionalDirectories);
 		this.#cwd = path.resolve(recordedCwd);
-		if (this.#sessionFile) this.#sessionDir = path.dirname(this.#sessionFile);
+		if (this.#sessionFile) this.#sessionDir = projectSessionDirs(this.#cwd, path.dirname(this.#sessionFile))[0];
 		this.#fallbackRuntimeOnly = false;
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#notifyLocationListeners();
@@ -5626,13 +5626,13 @@ export class SessionManager {
 		return computeDefaultSessionDir(cwd, storage, getSessionsDir(agentDir));
 	}
 
-	/** Resolve and migrate the default directory without blocking on directory enumeration. */
-	static getDefaultSessionDirAsync(
+	/** Async SDK entry point for resolving the default directory. */
+	static async getDefaultSessionDirAsync(
 		cwd: string,
 		agentDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
 	): Promise<string> {
-		return computeDefaultSessionDirAsync(cwd, storage, getSessionsDir(agentDir));
+		return SessionManager.getDefaultSessionDir(cwd, agentDir, storage);
 	}
 
 	/**
@@ -5893,7 +5893,7 @@ export class SessionManager {
 			sessionDir ??
 			(recordedCwd && !recordedCwdUsable
 				? await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage)
-				: path.dirname(path.resolve(filePath)));
+				: projectSessionDirs(cwd, path.dirname(path.resolve(filePath)))[0]);
 		const manager = new SessionManager(cwd, dir, true, storage, sessionDir === undefined ? [] : undefined);
 		if (sessionDir === undefined) {
 			manager.#launchSessionDir = options?.launchSessionDir ? path.resolve(options.launchSessionDir) : "";
@@ -6028,6 +6028,8 @@ export class SessionManager {
 		const resolvedCwd = path.resolve(cwd);
 		const breadcrumb = await readTerminalBreadcrumbEntry();
 		let chosenSession: string | null | undefined;
+		let listing: Promise<SessionInfo[]> | undefined;
+		const projectSessions = () => (listing ??= listProjectSessions(cwd, dir, storage));
 
 		if (breadcrumb?.fresh && !breadcrumb.exists) {
 			// A lazy fresh-session boundary whose JSONL was never materialized
@@ -6062,7 +6064,7 @@ export class SessionManager {
 				// When an explicit sessionDir is reused across the move, the stale
 				// breadcrumb file may be the newest entry there; prefer a genuine
 				// current-cwd session.
-				let newestInTargetDir = await findMostRecentNonEmptySession(dir, storage);
+				let newestInTargetDir = (await projectSessions()).find(session => !isEmptySession(session))?.path ?? null;
 				const breadcrumbFile = path.resolve(breadcrumb.sessionFile);
 				const breadcrumbCwdMissing = !fs.existsSync(breadcrumbCwd);
 				const newestIsBreadcrumb = newestInTargetDir ? path.resolve(newestInTargetDir) === breadcrumbFile : false;
@@ -6133,10 +6135,24 @@ export class SessionManager {
 		/** The copy of `picked` to resume, or undefined while another omp process writes it. */
 		const resumableCopy = async (picked: string): Promise<string | undefined> => {
 			const fromBreadcrumb = !!breadcrumb && path.resolve(picked) === path.resolve(breadcrumb.sessionFile);
+			let source = picked;
+			if (!fromBreadcrumb) {
+				const sessions = await projectSessions();
+				const id = sessions.find(session => path.resolve(session.path) === path.resolve(picked))?.id;
+				if (id !== undefined) {
+					source =
+						(
+							await selectSessionCopy(
+								sessions.filter(session => session.id === id),
+								storage,
+							)
+						)?.path ?? picked;
+				}
+			}
 			const continuation = fromBreadcrumb
-				? await findSessionContinuation(picked, storage)
-				: await findRecentSessionContinuation(picked, storage);
-			const resumable = continuation?.session.path ?? picked;
+				? await findSessionContinuation(source, storage)
+				: await findRecentSessionContinuation(source, storage);
+			const resumable = continuation?.session.path ?? source;
 			if (storage.isSessionOwnedElsewhere?.(resumable)) {
 				logger.debug("Not continuing a session another omp process writes", { sessionFile: resumable });
 				return undefined;
@@ -6150,7 +6166,7 @@ export class SessionManager {
 		// session nobody else writes. `null` means the directory holds none.
 		if (resumed === undefined && chosenSession !== null) {
 			const skipped = chosenSession ? path.resolve(chosenSession) : undefined;
-			for (const session of await listSessions(dir, storage)) {
+			for (const session of await projectSessions()) {
 				if (isEmptySession(session) || path.resolve(session.path) === skipped) continue;
 				resumed = await resumableCopy(session.path);
 				if (resumed !== undefined) break;
@@ -6186,9 +6202,7 @@ export class SessionManager {
 		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
 	): Promise<SessionInfo[]> {
-		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
-		const sessions = await listSessions(dir, storage);
-		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
+		return sortPinnedFirst(await listProjectSessions(cwd, sessionDir, storage), await loadPinnedSessionIds());
 	}
 
 	/** List all sessions across all project directories, pinned sessions first. */
@@ -6218,7 +6232,7 @@ export class SessionManager {
 			loadPinnedSessionIds(),
 			worktreeScope === "repo" ? worktreeSessionDirs(cwd, dir, { settings }) : [],
 		]);
-		return listSessionsForPicker(dir, storage, pinned, siblingDirs);
+		return listSessionsForPicker(dir, storage, pinned, siblingDirs, cwd);
 	}
 
 	/**
