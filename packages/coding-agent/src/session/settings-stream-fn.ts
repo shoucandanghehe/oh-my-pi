@@ -12,8 +12,11 @@
  */
 import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { type Model, providerHasInFlightLimit, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { resolveAzureResponsesBaseUrl } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
+import { isDirectOpenAIResponsesEndpoint } from "@oh-my-pi/pi-catalog/hosts";
+import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
@@ -23,6 +26,7 @@ import {
 	cfgModelLoopGuardToolCallReminder,
 	cfgModelLoopGuardEnabled,
 	cfgOmitThinking,
+	cfgOpenaiReasoningSummary,
 	cfgThinkingProgressUpdates,
 	cfgProvidersAnthropicServerSideFallback,
 	cfgProvidersAnthropicCacheKeepalive,
@@ -109,6 +113,21 @@ export function createSettingsAwareStreamFn(
 			model.api === "openai-codex-responses" || model.api === "openai-responses"
 				? cfgTextVerbosity.get(settings)
 				: undefined;
+		const omitThinking = cfgOmitThinking.get(settings);
+		let reasoningSummary = streamOptions?.reasoningSummary;
+		const summarySetting = cfgOpenaiReasoningSummary.get(settings);
+		if (reasoningSummary === undefined && summarySetting !== "provider-default") {
+			const endpoint =
+				model.api === "azure-openai-responses"
+					? { api: model.api, provider: model.provider, baseUrl: resolveAzureResponsesBaseUrl(model.baseUrl) }
+					: model;
+			if (
+				isDirectOpenAIResponsesEndpoint(endpoint) ||
+				(model.api === "openai-codex-responses" && isOfficialCodexApiUrl(model.baseUrl))
+			) {
+				reasoningSummary = summarySetting === "none" ? null : summarySetting;
+			}
+		}
 		// "auto" leaves the option unset so provider defaults and the
 		// PI_CACHE_RETENTION env override keep working; anything else is an
 		// explicit per-request retention (long restores 1h Anthropic TTLs and
@@ -188,7 +207,8 @@ export function createSettingsAwareStreamFn(
 				toolCallReminder: cfgModelLoopGuardToolCallReminder.get(settings),
 				...streamOptions?.loopGuard,
 			},
-			hideThinkingSummary: streamOptions?.hideThinkingSummary ?? cfgOmitThinking.get(settings),
+			hideThinkingSummary: streamOptions?.hideThinkingSummary ?? omitThinking,
+			reasoningSummary: omitThinking && reasoningSummary !== undefined ? null : reasoningSummary,
 			thinkingProgressUpdates: streamOptions?.thinkingProgressUpdates ?? cfgThinkingProgressUpdates.get(settings),
 			dumpRefusals: streamOptions?.dumpRefusals ?? cfgProvidersAnthropicDumpRefusals.get(settings),
 			anthropicCacheKeepalive:

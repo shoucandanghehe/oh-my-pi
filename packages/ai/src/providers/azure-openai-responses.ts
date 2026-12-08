@@ -245,25 +245,23 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 	});
 };
 
+/** Resolve the Azure Responses endpoint with the same precedence as request dispatch. */
+export function resolveAzureResponsesBaseUrl(
+	modelBaseUrl: string,
+	options?: Pick<AzureOpenAIResponsesOptions, "azureBaseUrl" | "azureResourceName">,
+): string | undefined {
+	const configuredUrl = options?.azureBaseUrl?.trim() || $env.AZURE_OPENAI_BASE_URL?.trim();
+	if (configuredUrl) return configuredUrl;
+	const resourceName = options?.azureResourceName || $env.AZURE_OPENAI_RESOURCE_NAME;
+	return resourceName ? `https://${resourceName}.openai.azure.com/openai/v1` : modelBaseUrl || undefined;
+}
+
 function resolveAzureConfig(
 	model: Model<"azure-openai-responses">,
 	options?: AzureOpenAIResponsesOptions,
 ): { baseUrl: string; apiVersion: string } {
 	const apiVersion = options?.azureApiVersion || $env.AZURE_OPENAI_API_VERSION || DEFAULT_AZURE_API_VERSION;
-
-	const baseUrl = options?.azureBaseUrl?.trim() || $env.AZURE_OPENAI_BASE_URL?.trim() || undefined;
-	const resourceName = options?.azureResourceName || $env.AZURE_OPENAI_RESOURCE_NAME;
-
-	let resolvedBaseUrl = baseUrl;
-
-	if (!resolvedBaseUrl && resourceName) {
-		resolvedBaseUrl = `https://${resourceName}.openai.azure.com/openai/v1`;
-	}
-
-	if (!resolvedBaseUrl && model.baseUrl) {
-		resolvedBaseUrl = model.baseUrl;
-	}
-
+	const resolvedBaseUrl = resolveAzureResponsesBaseUrl(model.baseUrl, options);
 	if (!resolvedBaseUrl) {
 		throw new AIError.ConfigurationError(
 			"Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.",

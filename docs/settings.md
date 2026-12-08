@@ -598,6 +598,7 @@ Advisors review primary turns on a configurable cadence and can inject advice. E
 ```yaml
 defaultThinkingLevel: high
 hideThinkingBlock: false
+openaiReasoningSummary: provider-default
 thinkingBudgets:
    minimal: 1024
    low: 2048
@@ -608,6 +609,8 @@ thinkingBudgets:
 ```
 
 `thinkingBudgets.<level>` overrides the token budget for the selected thinking level on transports that accept a reasoning token budget (including Anthropic, Google/Gemini, Bedrock Claude, GitLab Duo's Anthropic path, the Anthropic shim, the auth gateway, and budget-mode `cline-pass`). It does not control effort-based OpenAI-compatible requests: `openai-completions` providers such as local llama.cpp and Ollama use their own thinking/effort controls instead, so changing these budgets has no effect on their request bodies. Use `defaultThinkingLevel` or `--thinking` to select an available effort level for those models.
+
+Set `openaiReasoningSummary` in `config.yml` or under `/settings` → Model → Thinking. It applies to supported models on direct OpenAI Responses, Azure OpenAI Responses, and Codex endpoints. `provider-default` preserves existing behavior; `none` omits the summary; `auto`, `concise`, and `detailed` request that level of detail. `omitThinking: true` takes precedence over an explicit summary request. The setting controls the visible summary without changing reasoning effort.
 
 | Key                               | Type    | Default | Values                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | --------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

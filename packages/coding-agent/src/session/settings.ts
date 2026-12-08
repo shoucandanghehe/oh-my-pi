@@ -342,6 +342,30 @@ export const cfgOmitThinking = register({
 	},
 });
 
+export const cfgOpenaiReasoningSummary = register({
+	id: "openaiReasoningSummary",
+	type: "enum",
+	values: ["provider-default", "none", "auto", "concise", "detailed"] as const,
+	default: "provider-default",
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "OpenAI Reasoning Summary",
+		description: "Set summary detail for supported OpenAI Responses, Azure OpenAI, and Codex models",
+		options: [
+			{
+				value: "provider-default",
+				label: "Provider Default",
+				description: "Keep the model's default summary behavior",
+			},
+			{ value: "none", label: "None", description: "Omit the reasoning summary" },
+			{ value: "auto", label: "Auto", description: "Let the model choose summary detail" },
+			{ value: "concise", label: "Concise", description: "Request a short reasoning summary" },
+			{ value: "detailed", label: "Detailed", description: "Request a detailed reasoning summary" },
+		],
+	},
+});
+
 export const cfgThinkingProgressUpdates = register({
 	id: "thinkingProgressUpdates",
 	type: "boolean",

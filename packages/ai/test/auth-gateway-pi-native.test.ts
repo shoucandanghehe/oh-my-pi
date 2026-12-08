@@ -118,6 +118,7 @@ describe("pi-native gateway route", () => {
 		{ name: "statefulResponses false", options: { promptCacheKey: "bench-cache-pair", statefulResponses: false } },
 		// Dropping the flag would silently re-enable thinking on a gateway-routed side turn.
 		{ name: "a forced reasoning-off", options: { reasoning: Effort.Medium, forceReasoningOff: true } },
+		{ name: "an explicit summary omission", options: { reasoning: Effort.High, reasoningSummary: null } },
 	])("delivers $name to the provider stream", async ({ options }) => {
 		await using gw = await startMockGateway({
 			provider: "openrouter",

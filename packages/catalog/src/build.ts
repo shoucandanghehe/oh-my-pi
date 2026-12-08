@@ -10,6 +10,7 @@
 import rules from "./compat/rules.json" with { type: "json" };
 import { resolveDiscoveryApi, resolveModelPolicy } from "./compat/resolve";
 import type { ModelIdentity } from "./compat/types";
+import { isDirectOpenAIResponsesEndpoint } from "./hosts";
 import { resolveEffectiveMediaCapabilities } from "./media-capabilities";
 import { resolveModelTokenizer } from "./model-tokenizer";
 import {
@@ -370,37 +371,6 @@ export function applyCatalogCorrections(
 	const inputModalities = catalog.inputModalities;
 	if (isInputModalities(inputModalities)) {
 		model.input = inputModalities;
-	}
-}
-
-/**
- * Direct first-party OpenAI Responses endpoints (api.openai.com, Azure OpenAI
- * deployments). Gates GA computer-use detection; identity supplies the model
- * generation.
- */
-function isDirectOpenAIResponsesEndpoint(spec: ModelSpec<Api>): boolean {
-	if (spec.api === "openai-responses") {
-		if (spec.provider !== "openai") return false;
-		if (!spec.baseUrl) return true;
-		try {
-			const url = new URL(spec.baseUrl);
-			return url.protocol === "https:" && url.hostname === "api.openai.com";
-		} catch {
-			return false;
-		}
-	}
-	if (spec.api !== "azure-openai-responses" || (spec.provider !== "azure" && spec.provider !== "azure-openai")) {
-		return false;
-	}
-	if (!spec.baseUrl) return true;
-	try {
-		const url = new URL(spec.baseUrl);
-		return (
-			url.protocol === "https:" &&
-			(url.hostname.endsWith(".openai.azure.com") || url.hostname === "models.inference.ai.azure.com")
-		);
-	} catch {
-		return false;
 	}
 }
 

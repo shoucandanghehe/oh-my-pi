@@ -91,7 +91,8 @@ export function parseRequest(body: unknown, _headers?: Headers): PiNativeParsedR
 	if (typeof rawOpts === "object" && rawOpts !== null && !Array.isArray(rawOpts)) {
 		const optsBag = options as Record<string, unknown>;
 		for (const [k, v] of Object.entries(rawOpts)) {
-			if (v === undefined || v === null) continue;
+			// A null reasoning summary is an explicit opt-out.
+			if (v === undefined || (v === null && k !== "reasoningSummary")) continue;
 			// Server-owned and unknown keys are dropped rather than rejected, so
 			// clients can forward `SimpleStreamOptions` from older or newer omp builds.
 			if (!WIRE_OPTION_KEYS.has(k)) continue;

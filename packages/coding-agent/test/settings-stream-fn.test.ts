@@ -3,6 +3,7 @@ import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
@@ -181,6 +182,95 @@ describe("createSettingsAwareStreamFn", () => {
 			expect(send({ textVerbosity: "high" }, model)?.textVerbosity).toBe("high");
 		},
 	);
+
+	describe("OpenAI reasoning summary requests", () => {
+		const responses = getBundledModel("openai", "gpt-5.4")!;
+		const azure: Model = {
+			...getBundledModel("azure", "gpt-5.4")!,
+			provider: "azure-openai",
+			baseUrl: "https://summary-test.openai.azure.com/openai/v1",
+		};
+		const codex = getBundledModel("openai-codex", "gpt-6-sol")!;
+		const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+		const codexAccount = Buffer.from(
+			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "summary-wire" } }),
+		).toString("base64url");
+
+		async function wireReasoning(settings: Settings, model: Model, options?: SimpleStreamOptions): Promise<unknown> {
+			const abort = new AbortController();
+			let body: { reasoning?: unknown } | undefined;
+			const stream = await createSettingsAwareStreamFn(settings)(model, context, {
+				...options,
+				apiKey: model.api === "openai-codex-responses" ? `aaa.${codexAccount}.bbb` : "test-key",
+				preferWebsockets: false,
+				signal: abort.signal,
+				onPayload: payload => {
+					body = payload as { reasoning?: unknown };
+					abort.abort();
+				},
+				fetch: async () => {
+					throw new Error("Unexpected fetch after payload capture");
+				},
+			});
+			const result = await stream.result();
+			if (!body) throw new Error(`Expected ${model.api} payload: ${result.errorMessage}`);
+			return body.reasoning;
+		}
+
+		it.each([
+			[responses, "concise"],
+			[azure, "auto"],
+			[codex, "detailed"],
+		] as const)("sends a summary-only request for $api without inventing effort", async (model, summary) => {
+			const settings = Settings.isolated({ openaiReasoningSummary: summary });
+			expect(await wireReasoning(settings, model)).toEqual({ summary });
+		});
+
+		it("keeps the existing provider default and can omit a summary while preserving effort", async () => {
+			const options: SimpleStreamOptions = { reasoning: Effort.High };
+			expect(await wireReasoning(Settings.isolated(), codex, options)).toEqual({ effort: "high", summary: "auto" });
+			const noSummary = Settings.isolated({ openaiReasoningSummary: "none" });
+			expect(await wireReasoning(noSummary, codex, options)).toEqual({ effort: "high" });
+		});
+
+		it("honors a per-request override but still omits a summary when omitThinking is on", async () => {
+			const requested: SimpleStreamOptions = {
+				reasoning: Effort.High,
+				reasoningSummary: "concise",
+				hideThinkingSummary: false,
+			};
+			const detailed = Settings.isolated({ openaiReasoningSummary: "detailed" });
+			const omitted = Settings.isolated({ openaiReasoningSummary: "detailed", omitThinking: true });
+			expect(await wireReasoning(detailed, responses, requested)).toEqual({ effort: "high", summary: "concise" });
+			expect(await wireReasoning(omitted, responses, requested)).toEqual({ effort: "high" });
+		});
+
+		it("leaves Responses and Codex proxies at their existing summary defaults", async () => {
+			const detailed = Settings.isolated({ openaiReasoningSummary: "detailed" });
+			const openaiProxy = { ...responses, baseUrl: "https://gateway.example/api.openai.com/v1" };
+			const codexProxy = { ...codex, baseUrl: "https://gateway.example/chatgpt.com/backend-api" };
+			expect(await wireReasoning(detailed, openaiProxy)).toBeUndefined();
+			expect(await wireReasoning(detailed, codexProxy)).toBeUndefined();
+		});
+
+		it("uses the effective Azure endpoint when the environment redirects requests to a proxy", async () => {
+			const previous = process.env.AZURE_OPENAI_BASE_URL;
+			process.env.AZURE_OPENAI_BASE_URL = "https://gateway.example/azure";
+			try {
+				const detailed = Settings.isolated({ openaiReasoningSummary: "detailed" });
+				expect(await wireReasoning(detailed, azure)).toBeUndefined();
+			} finally {
+				if (previous === undefined) delete process.env.AZURE_OPENAI_BASE_URL;
+				else process.env.AZURE_OPENAI_BASE_URL = previous;
+			}
+		});
+
+		it("omits the requested summary when Codex compatibility rules disallow it", async () => {
+			const unsupported = { ...codex, compat: { ...codex.compat, supportsReasoningSummary: false } } as Model;
+			const detailed = Settings.isolated({ openaiReasoningSummary: "detailed" });
+			expect(await wireReasoning(detailed, unsupported, { reasoning: Effort.High })).toEqual({ effort: "high" });
+		});
+	});
 
 	it("lowers the output cap so prompt plus output fits the model's context window", () => {
 		// The reported DeepSeek /btw 400: a 666k-token prompt plus the model's

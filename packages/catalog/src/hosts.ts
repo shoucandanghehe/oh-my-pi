@@ -12,6 +12,7 @@
  */
 
 import { $env } from "@oh-my-pi/pi-utils";
+import type { Api } from "./types";
 
 interface HostClassSpec {
 	/** Provider ids that imply this host class regardless of baseUrl. */
@@ -161,6 +162,28 @@ function includesAsciiCaseInsensitive(value: string, lowerNeedle: string): boole
 		if (offset === needleLength) return true;
 	}
 	return false;
+}
+
+/** Direct first-party OpenAI Responses endpoints, rather than compatible proxies. */
+export function isDirectOpenAIResponsesEndpoint(endpoint: { api: Api; provider: string; baseUrl?: string }): boolean {
+	const { api, provider, baseUrl } = endpoint;
+	if (api === "openai-responses") {
+		if (provider !== "openai") return false;
+	} else if (api !== "azure-openai-responses" || (provider !== "azure" && provider !== "azure-openai")) {
+		return false;
+	}
+	if (!baseUrl) return true;
+	try {
+		const url = new URL(baseUrl);
+		return (
+			url.protocol === "https:" &&
+			(api === "openai-responses"
+				? url.hostname === "api.openai.com"
+				: url.hostname.endsWith(".openai.azure.com") || url.hostname === "models.inference.ai.azure.com")
+		);
+	} catch {
+		return false;
+	}
 }
 
 // --- Endpoint-shape predicates (URL path/verb shapes, not vendor hosts) ---
