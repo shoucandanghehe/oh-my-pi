@@ -556,13 +556,13 @@ export async function transformRequestBody(
 		applyCodexResponsesLiteShape(body);
 	}
 
-	const summary = model.compat.supportsReasoningSummary ? options.reasoningSummary : undefined;
-	if (options.reasoningOff || options.reasoningEffort !== undefined || summary || responsesLite) {
+	const summary = model.reasoning && model.compat.supportsReasoningSummary ? options.reasoningSummary : undefined;
+	if (options.reasoningOff || options.reasoningEffort !== undefined || responsesLite || summary != null) {
 		const reasoningConfig: Partial<ReasoningConfig> = options.reasoningOff
 			? { effort: "none" }
 			: options.reasoningEffort !== undefined
 				? getReasoningConfig(model, options.reasoningEffort, options)
-				: summary
+				: summary != null
 					? { summary }
 					: {};
 		body.reasoning = {
@@ -583,7 +583,10 @@ export async function transformRequestBody(
 	} else {
 		delete body.reasoning;
 	}
-	if (!model.compat.supportsReasoningSummary && body.reasoning) {
+	if (
+		body.reasoning &&
+		(!model.compat.supportsReasoningSummary || options.reasoningSummary === null || options.reasoningOff)
+	) {
 		delete body.reasoning.summary;
 	}
 	// Catalog pro aliases (`gpt-5.6-*-pro`): applied after the effort branch so
