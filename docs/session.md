@@ -39,12 +39,12 @@ Does not cover `/tree` UI rendering behavior beyond semantics that affect sessio
 Default file-session location:
 
 ```text
-~/.omp/agent/sessions/<encoded-cwd>/<timestamp>_<sessionId>.jsonl
+~/.omp/agent/sessions/<project-bucket>/<timestamp>_<sessionId>.jsonl
 ```
 
-`<encoded-cwd>` is derived from the canonicalized cwd (so symlink aliases share a bucket): `-<relative>` for directories under home, `-tmp-<relative>` for directories under the temp root, and `--<encoded-absolute>--` for anything else, with path separators replaced by `-`.
+The bucket combines a readable path prefix with a SHA-256 suffix of the canonical working directory. Symlink aliases share a bucket; paths that flatten to the same name do not. Long paths use a short project name with the same hash.
 
-On access, buckets written by the short-lived hashed scheme (`<scope>-<project-basename>-<sha256(canonical-cwd)>`, used in 17.2.5-17.2.8 and reverted in 17.2.9 by #7397) are migrated back into the path-encoded names best-effort, along with older `--<home-encoded>-*--` spellings of home-relative buckets.
+Older buckets stay where they were written. Project lookups also read legacy buckets, using the working directory in each session header to distinguish sessions that share an older bucket.
 
 Blob store location:
 

@@ -22,7 +22,6 @@ import {
 	type SessionStatus,
 	sessionDisplayName,
 } from "../session/session-listing";
-import { sessionDirForCwd } from "../session/session-paths";
 import { localMinute, type TimeWindow } from "../session/time-window";
 import { syncTranscripts } from "../daemon/modules/transcripts";
 import {
@@ -156,9 +155,8 @@ export async function archiveProjects(limit: number, window?: TimeWindow): Promi
 
 /** Newest non-empty sessions of one project (`cwd`) or of every project. */
 export async function archiveSessions(scope: ArchiveScope): Promise<ArchiveView<ArchiveSession[]>> {
-	const sessionDir = scope.cwd ? sessionDirForCwd(scope.cwd) : undefined;
 	const records = await sessionsWithRecaps(
-		await listRecentSessions({ limit: scope.limit, sessionDir, window: scope.window }),
+		await listRecentSessions({ limit: scope.limit, cwd: scope.cwd, window: scope.window }),
 	);
 	const label = scopeLabel(scope);
 	const text = listing(records, `No sessions ${label}.`, `Sessions ${label}, newest first:`, session => [

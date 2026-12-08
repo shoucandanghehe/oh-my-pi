@@ -21,80 +21,6 @@ import { getTerminalId } from "../utils/ttyid";
 import { worktreeFamily } from "../worktree/worktrees";
 import type { SessionStorage } from "./session-storage";
 
-const migratedSessionRoots = new Set<string>();
-const migratingSessionRoots = new Map<string, Promise<void>>();
-
-// The public synchronous SessionManager factories must finish migrations before
-// returning. Use the same migration steps at startup, yielding each directory
-// to read so the async caller need not block the event loop to enumerate it.
-type DirectoryScan<T = void> = Generator<string, T, string[]>;
-
-function runDirectoryScanSync<T>(scan: DirectoryScan<T>): T {
-	let step = scan.next();
-	while (!step.done) {
-		let entries: string[];
-		try {
-			entries = fs.readdirSync(step.value);
-		} catch (error) {
-			step = scan.throw(error);
-			continue;
-		}
-		step = scan.next(entries);
-	}
-	return step.value;
-}
-
-async function runDirectoryScan<T>(scan: DirectoryScan<T>): Promise<T> {
-	let step = scan.next();
-	while (!step.done) {
-		let entries: string[];
-		try {
-			entries = await fs.promises.readdir(step.value);
-		} catch (error) {
-			step = scan.throw(error);
-			continue;
-		}
-		step = scan.next(entries);
-	}
-	return step.value;
-}
-
-/**
- * Merge or rename a legacy session directory into its canonical target.
- * Best effort: callers decide whether migration failures should surface.
- */
-function* migrateSessionDirPath(oldPath: string, newPath: string): DirectoryScan {
-	const existing = fs.statSync(newPath, { throwIfNoEntry: false });
-	if (existing?.isDirectory()) {
-		let files: string[];
-		try {
-			files = yield oldPath;
-		} catch (error) {
-			if (isEnoent(error) && !fs.existsSync(oldPath)) return;
-			throw error;
-		}
-		// A synchronous caller may have completed this merge during the read.
-		if (!fs.existsSync(oldPath)) return;
-		for (const file of files) {
-			const src = path.join(oldPath, file);
-			const dst = path.join(newPath, file);
-			if (fs.existsSync(dst)) {
-				if (fs.existsSync(src)) {
-					logger.warn("Session directory migration collision; preserving legacy entry", { src, dst });
-				}
-				continue;
-			}
-			fs.renameSync(src, dst);
-		}
-		fs.rmdirSync(oldPath);
-		return;
-	}
-	if (existing) {
-		fs.rmSync(newPath, { recursive: true, force: true });
-	}
-	fs.renameSync(oldPath, newPath);
-}
-
 function encodeLegacyAbsoluteSessionDirName(cwd: string): string {
 	// Windows forbids `?` in names: an extended-length prefix must never reach a directory name.
 	const resolvedCwd = path.resolve(stripWindowsExtendedLengthPrefix(cwd));
@@ -107,10 +33,8 @@ function encodeRelativeSessionDirName(prefix: string, relative: string): string 
 }
 
 /**
- * Reconstruct the short-lived hashed session dir name used by 17.2.5-17.2.8
- * (reverted PR #7397): `<scope>-<readable>-<sha256hex>` keyed by the canonical
- * cwd. Kept only so {@link prepareProjectSessionDir} can recover sessions
- * stranded when 17.2.9 restored the legacy names without a reverse migration.
+ * Recognize the short-lived hashed session dir names from 17.2.5–17.2.8.
+ * New buckets normally keep the path spelling used to find old worktrees.
  */
 function encodeHashedSessionDirName(canonicalCwd: string, scope: "home" | "tmp" | "abs"): string {
 	const normalized = canonicalCwd.replaceAll("\\", "/");
@@ -129,6 +53,7 @@ function isRelativeWithin(relative: string): boolean {
 }
 
 interface DefaultSessionDirNames {
+	canonicalDirName: string;
 	encodedDirName: string;
 	hashedDirName: string;
 	/** Home-relative name a temp-root cwd got while home was checked first; migrated forward. */
@@ -167,108 +92,47 @@ function getDefaultSessionDirName(cwd: string): DefaultSessionDirNames {
 		encodedDirName = encodeLegacyAbsoluteSessionDirName(canonicalCwd);
 		scope = "abs";
 	}
+	const hashedDirName = encodeHashedSessionDirName(canonicalCwd, scope);
 	return {
+		// Keep enough of the old name to find worktrees that have since been removed.
+		// A 64-character hash and separator leave 190 bytes for a typical filename.
+		canonicalDirName:
+			Buffer.byteLength(encodedDirName) <= 190 ? `${encodedDirName}~${hashedDirName.slice(-64)}` : hashedDirName,
 		encodedDirName,
-		hashedDirName: encodeHashedSessionDirName(canonicalCwd, scope),
+		hashedDirName,
 		shadowedHomeDirName,
 		shadowedHomeHashedDirName,
 		resolvedCwd,
 	};
 }
 
-/**
- * Migrate old `--<home-encoded>-*--` session dirs to the new `-*` format.
- * Runs once per sessions root on first access, best-effort.
- */
-function* migrateHomeSessionDirs(sessionsRoot: string): DirectoryScan {
-	if (migratedSessionRoots.has(sessionsRoot)) return;
-
-	const home = os.homedir();
-	const homeEncoded = home.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
-	const oldPrefix = `--${homeEncoded}-`;
-	const oldExact = `--${homeEncoded}--`;
-
-	let entries: string[];
-	try {
-		entries = yield sessionsRoot;
-	} catch {
-		migratedSessionRoots.add(sessionsRoot);
-		return;
-	}
-
-	for (const entry of entries) {
-		let remainder: string;
-		if (entry === oldExact) {
-			remainder = "";
-		} else if (entry.startsWith(oldPrefix) && entry.endsWith("--")) {
-			remainder = entry.slice(oldPrefix.length, -2);
-		} else {
-			continue;
-		}
-
-		// A synchronous factory can finish the sweep while an async read is pending.
-		if (migratedSessionRoots.has(sessionsRoot)) return;
-		const newName = remainder ? `-${remainder}` : "-";
-		const oldPath = path.join(sessionsRoot, entry);
-		const newPath = path.join(sessionsRoot, newName);
-
-		try {
-			yield* migrateSessionDirPath(oldPath, newPath);
-		} catch (error) {
-			logger.warn("Failed to migrate legacy home session directory", {
-				oldPath,
-				newPath,
-				error: String(error),
-			});
-		}
-	}
-	migratedSessionRoots.add(sessionsRoot);
-}
-
-/** Move the session dir `legacyDirName` under `sessionsRoot` into `sessionDir`. Best-effort. */
-function* migrateNamedSessionDir(
-	legacyDirName: string,
-	sessionDir: string,
-	sessionsRoot: string,
-	kind: "legacy" | "hashed" = "legacy",
-): DirectoryScan {
-	const legacyDir = path.join(sessionsRoot, legacyDirName);
-	if (legacyDir === sessionDir || !fs.existsSync(legacyDir)) return;
-
-	try {
-		yield* migrateSessionDirPath(legacyDir, sessionDir);
-	} catch (error) {
-		logger.warn(`Failed to migrate ${kind} session directory`, {
-			oldPath: legacyDir,
-			newPath: sessionDir,
-			error: String(error),
-		});
-	}
-}
-
 export function resolveManagedSessionRoot(sessionDir: string, cwd: string): string | undefined {
-	const currentDirName = path.basename(sessionDir);
-	const { encodedDirName } = getDefaultSessionDirName(cwd);
-	if (currentDirName !== encodedDirName && currentDirName !== encodeLegacyAbsoluteSessionDirName(cwd)) {
-		return undefined;
-	}
-	return path.dirname(sessionDir);
+	return sessionDirNamesForCwd(cwd).has(path.basename(sessionDir)) ? path.dirname(sessionDir) : undefined;
+}
+
+/** The active bucket, followed by the read-only legacy buckets for this cwd. */
+export function projectSessionDirs(cwd: string, sessionDir = sessionDirForCwd(cwd)): [string, ...string[]] {
+	const root = resolveManagedSessionRoot(sessionDir, cwd);
+	if (root === undefined) return [sessionDir];
+	const active = sessionDirForCwd(cwd, root);
+	const legacy = sessionDirNamesForCwd(cwd);
+	legacy.delete(path.basename(active));
+	return [active, ...[...legacy].map(name => path.join(root, name))];
 }
 
 /**
- * Default session directory for `cwd` under `sessionsRoot`, without the legacy
- * migrations or directory creation {@link computeDefaultSessionDir} performs.
- * Read-only lookups (the `archive` eval prelude) use it so querying a project
- * never creates or moves a session bucket.
+ * Default session directory for `cwd` under `sessionsRoot`, without creating it.
+ * Symlink aliases to the same cwd share a bucket.
  */
 export function sessionDirForCwd(cwd: string, sessionsRoot: string = getSessionsDir()): string {
-	return path.join(sessionsRoot, getDefaultSessionDirName(cwd).encodedDirName);
+	return path.join(sessionsRoot, getDefaultSessionDirName(cwd).canonicalDirName);
 }
 
 /** Current and legacy bucket names a project may already have on disk. */
 export function sessionDirNamesForCwd(cwd: string): Set<string> {
 	const names = getDefaultSessionDirName(cwd);
 	const legacy = new Set([
+		names.canonicalDirName,
 		names.encodedDirName,
 		encodeLegacyAbsoluteSessionDirName(names.resolvedCwd),
 		encodeLegacyAbsoluteSessionDirName(resolveEquivalentPath(cwd)),
@@ -311,9 +175,9 @@ export async function worktreeSessionDirs(
 						getWorktreesDir(owner) === path.dirname(root) &&
 						pathIsWithin(owner, getWorktreesDir(owner)) &&
 						getWorktreesDir(owner) !== owner &&
-						siblings.includes(sessionDirForCwd(root, sessionsRoot))
+						projectSessionDirs(root, sessionDirForCwd(root, sessionsRoot)).some(dir => siblings.includes(dir))
 					) {
-						dirs.add(sessionDirForCwd(owner, sessionsRoot));
+						for (const dir of projectSessionDirs(owner, sessionDirForCwd(owner, sessionsRoot))) dirs.add(dir);
 						for (const dir of siblings) dirs.add(dir);
 						break;
 					}
@@ -322,11 +186,13 @@ export async function worktreeSessionDirs(
 			}
 		}
 		for (const location of locations) {
-			const dir = sessionDirForCwd(path.resolve(location.root, prefix), sessionsRoot);
-			if (options.stranded && location.offline) dirs.delete(dir);
-			else dirs.add(dir);
+			const locationCwd = path.resolve(location.root, prefix);
+			for (const dir of projectSessionDirs(locationCwd, sessionDirForCwd(locationCwd, sessionsRoot))) {
+				if (options.stranded && location.offline) dirs.delete(dir);
+				else dirs.add(dir);
+			}
 		}
-		dirs.delete(path.resolve(sessionDir));
+		for (const dir of projectSessionDirs(cwd, sessionDir)) dirs.delete(path.resolve(dir));
 		return [...dirs];
 	} catch (error) {
 		logger.debug("Worktree session directory lookup failed", { cwd, error: String(error) });
@@ -348,7 +214,7 @@ function managedWorktreeSessionDirs(primaryRoot: string, prefix: string, session
 	// Encode against the canonical base: a live worktree's directory was named
 	// from its realpath, and the probe path does not exist to be resolved.
 	const probe = path.join(resolveEquivalentPath(getWorktreesDir(cwd)), WORKTREE_NAME_PROBE, prefix);
-	const [head, tail] = path.basename(sessionDirForCwd(probe, sessionsRoot)).split(WORKTREE_NAME_PROBE);
+	const [head, tail] = getDefaultSessionDirName(probe).encodedDirName.split(WORKTREE_NAME_PROBE);
 	if (tail === undefined) return [];
 	// The name hashes the root as spelled when the worktree was made; a symlinked
 	// spelling (macOS `/tmp` vs `/private/tmp`) hashes differently, so accept both.
@@ -362,71 +228,21 @@ function managedWorktreeSessionDirs(primaryRoot: string, prefix: string, session
 	}
 	const dirs: string[] = [];
 	for (const entry of entries) {
-		if (entry.length <= head.length + tail.length || !entry.startsWith(head) || !entry.endsWith(tail)) continue;
-		if (name.test(entry.slice(head.length, entry.length - tail.length))) dirs.push(path.join(sessionsRoot, entry));
+		const encoded = entry.replace(/~[a-f0-9]{64}$/, "");
+		if (encoded.length <= head.length + tail.length || !encoded.startsWith(head) || !encoded.endsWith(tail)) continue;
+		if (name.test(encoded.slice(head.length, encoded.length - tail.length)))
+			dirs.push(path.join(sessionsRoot, entry));
 	}
 	return dirs;
 }
 
-/**
- * Compute the default session directory for a cwd.
- * Classifies cwd by canonical location so symlink/alias paths resolve to the
- * same home-relative or temp-root directory names as their real targets.
- */
+/** Ensure the current session bucket exists. Older buckets stay in place. */
 export function computeDefaultSessionDir(
 	cwd: string,
 	storage: SessionStorage,
 	sessionsRoot: string = getSessionsDir(),
 ): string {
-	const names = getDefaultSessionDirName(cwd);
-	const root = path.isAbsolute(sessionsRoot) ? sessionsRoot : path.resolve(sessionsRoot);
-	if (!migratedSessionRoots.has(root)) runDirectoryScanSync(migrateHomeSessionDirs(root));
-	return runDirectoryScanSync(prepareProjectSessionDir(names, storage, root, sessionsRoot));
-}
-
-/** The startup counterpart to {@link computeDefaultSessionDir}: never enumerate directories synchronously. */
-export async function computeDefaultSessionDirAsync(
-	cwd: string,
-	storage: SessionStorage,
-	sessionsRoot: string = getSessionsDir(),
-): Promise<string> {
-	const names = getDefaultSessionDirName(cwd);
-	const root = path.isAbsolute(sessionsRoot) ? sessionsRoot : path.resolve(sessionsRoot);
-	if (!migratedSessionRoots.has(root)) {
-		let pending = migratingSessionRoots.get(root);
-		if (!pending) {
-			pending = runDirectoryScan(migrateHomeSessionDirs(root)).finally(() => {
-				migratingSessionRoots.delete(root);
-			});
-			migratingSessionRoots.set(root, pending);
-		}
-		await pending;
-	}
-	return runDirectoryScan(prepareProjectSessionDir(names, storage, root, sessionsRoot));
-}
-
-function* prepareProjectSessionDir(
-	{
-		encodedDirName,
-		hashedDirName,
-		shadowedHomeDirName,
-		shadowedHomeHashedDirName,
-		resolvedCwd,
-	}: DefaultSessionDirNames,
-	storage: SessionStorage,
-	sessionsRoot: string,
-	requestedRoot: string,
-): DirectoryScan<string> {
-	let sessionDir = path.join(sessionsRoot, encodedDirName);
-	yield* migrateNamedSessionDir(encodeLegacyAbsoluteSessionDirName(resolvedCwd), sessionDir, sessionsRoot);
-	if (shadowedHomeDirName) yield* migrateNamedSessionDir(shadowedHomeDirName, sessionDir, sessionsRoot);
-	if (shadowedHomeHashedDirName) yield* migrateNamedSessionDir(shadowedHomeHashedDirName, sessionDir, sessionsRoot);
-	yield* migrateNamedSessionDir(hashedDirName, sessionDir, sessionsRoot, "hashed");
-	// Keep the caller's relative path unless chdir during a read would now
-	// point it at a different bucket. All migration I/O used the original root.
-	if (requestedRoot !== sessionsRoot && path.resolve(requestedRoot) === sessionsRoot) {
-		sessionDir = path.join(requestedRoot, encodedDirName);
-	}
+	const sessionDir = sessionDirForCwd(cwd, sessionsRoot);
 	storage.ensureDirSync(sessionDir);
 	return sessionDir;
 }

@@ -24,9 +24,9 @@ It focuses on current implementation behavior, including fallback paths and cave
 
 `SessionManager` stores file sessions under a canonical-cwd bucket by default:
 
-- `~/.omp/agent/sessions/<encoded-cwd>/*.jsonl`
+- `~/.omp/agent/sessions/<project-bucket>/*.jsonl`
 
-`<encoded-cwd>` is the path-encoded canonical cwd (`-<relative>` under home, `-tmp-<relative>` under the temp root, `--<encoded-absolute>--` otherwise; see [session.md](session.md#on-disk-layout)). Buckets from the reverted 17.2.5-17.2.8 hashed scheme are migrated best-effort. `SessionManager.list(cwd, sessionDir?)` reads only the resolved bucket unless an explicit `sessionDir` is provided.
+New bucket names include a digest of the canonical cwd (see [session.md](session.md#on-disk-layout)). `SessionManager.list(cwd, sessionDir?)` also finds matching sessions in legacy buckets without moving them. An explicit custom directory is searched as supplied.
 
 ### Two listing paths with different payloads
 
