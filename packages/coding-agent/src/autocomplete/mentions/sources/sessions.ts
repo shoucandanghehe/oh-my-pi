@@ -170,7 +170,7 @@ export class HistoryMentions implements MentionPart {
 				const dir = sessionDirForCwd(cwd);
 				// Read before listing: a session created mid-listing must still count as a change.
 				const mtime = dirMtimeMs(dir);
-				const listing = await listSessionsForPicker(dir, new FileSessionStorage(), new Set());
+				const listing = await listSessionsForPicker(dir, new FileSessionStorage(), new Set(), [], cwd);
 				if (listing.sessions.length > 0 && this.#inflight?.promise === promise) {
 					this.#snapshot = { cwd, entries: toSummaries(listing.sessions) };
 				}

@@ -22,7 +22,6 @@ import { ToolError } from "../tools/tool-errors";
 import { previewLine, shortenPath } from "../utils/render-utils";
 import { formatCount, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { listStatedSessionFiles, parseSessionFileName } from "../session/session-listing";
-import { sessionDirForCwd } from "../session/session-paths";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import type { TimeWindow } from "../session/time-window";
 import { parseCallArgs, type TranscriptKind } from "../session/transcript-view";
@@ -338,7 +337,7 @@ async function transcriptsInScope(scope: ActivityScope): Promise<Transcripts> {
 	const until = scope.window?.until;
 	const transcripts: Transcripts = { files: [], origins: [] };
 	const mains: { path: string; index: number }[] = [];
-	const listed = await listStatedSessionFiles({ sessionDir: scope.cwd ? sessionDirForCwd(scope.cwd) : undefined });
+	const listed = await listStatedSessionFiles({ cwd: scope.cwd });
 	for (const { file, stat } of listed) {
 		// Newest mtime first: every later file went quiet before the window opened.
 		if (since !== undefined && stat.mtimeMs < since) break;

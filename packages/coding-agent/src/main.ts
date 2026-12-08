@@ -135,6 +135,7 @@ import {
 	type SessionContinuation,
 	SessionIdError,
 	type SessionInfo,
+	SessionLookupError,
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
@@ -991,9 +992,9 @@ async function exitOnSessionResolutionError<T>(fn: () => T | Promise<T>): Promis
 	try {
 		return await fn();
 	} catch (error: unknown) {
-		if (!(error instanceof SessionResolutionError)) throw error;
+		if (!(error instanceof SessionResolutionError || error instanceof SessionLookupError)) throw error;
 		process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
-		if (error.hint) process.stderr.write(`${chalk.dim(error.hint)}\n`);
+		if (error instanceof SessionResolutionError && error.hint) process.stderr.write(`${chalk.dim(error.hint)}\n`);
 		process.exit(1);
 	}
 }

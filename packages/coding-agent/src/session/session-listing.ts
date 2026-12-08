@@ -13,7 +13,7 @@ import {
 	conversationStep,
 	recordText,
 } from "./conversation-tree";
-import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { getSessionsDir, resolveEquivalentPath } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -21,6 +21,7 @@ import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import {
+	type FileEntry,
 	parseSessionForkTrigger,
 	parseSessionOrigin,
 	type SessionEntry,
@@ -28,8 +29,8 @@ import {
 	type SessionOrigin,
 	resolveSessionLeafId,
 } from "./session-entries";
-import { visitEntriesFromFile } from "./session-loader";
-import { computeDefaultSessionDirAsync } from "./session-paths";
+import { loadSessionFile, visitEntriesFromFile } from "./session-loader";
+import { projectSessionDirs, sessionDirForCwd } from "./session-paths";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -939,6 +940,38 @@ async function scanSessionDirReadOnly(
 	}
 }
 
+function belongsToLegacyProject(session: SessionInfo, cwd: string): boolean {
+	return Boolean(session.cwd) && resolveEquivalentPath(session.cwd) === cwd;
+}
+
+async function scanProjectSessions(
+	cwd: string,
+	sessionDir: string | undefined,
+	storage: SessionStorage,
+	withStatus: boolean,
+): Promise<SessionInfo[]> {
+	const [active, ...legacy] = projectSessionDirs(cwd, sessionDir);
+	const canonicalCwd = resolveEquivalentPath(cwd);
+	const [current, ...older] = await Promise.all([
+		scanSessionDir(active, storage, withStatus),
+		...legacy.map(async dir =>
+			(await scanSessionDirReadOnly(dir, storage, withStatus)).filter(row =>
+				belongsToLegacyProject(row, canonicalCwd),
+			),
+		),
+	]);
+	return [...current, ...older.flat()].sort(compareNewestFirst);
+}
+
+/** Project sessions in the current and legacy buckets; an explicit custom directory is read as-is. */
+export async function listProjectSessions(
+	cwd: string,
+	sessionDir: string | undefined,
+	storage: SessionStorage,
+): Promise<SessionInfo[]> {
+	return (await scanProjectSessions(cwd, sessionDir, storage, true)).filter(session => !isForeignSession(session));
+}
+
 /**
  * List the terminal's sessions in a resolved session directory (newest first),
  * reading each file's lifecycle {@link SessionStatus}; {@link isForeignSession}s are skipped.
@@ -1030,14 +1063,18 @@ export async function listSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	siblingDirs: readonly string[] = [],
+	cwd?: string,
 ): Promise<PickerListing> {
 	let files: string[];
+	const [active, ...legacy] = cwd === undefined ? [sessionDir] : projectSessionDirs(cwd, sessionDir);
 	try {
-		files = await listSessionDirFiles(sessionDir, storage, siblingDirs);
+		files = await listSessionDirFiles(active, storage, [...new Set([...legacy, ...siblingDirs])]);
 	} catch {
 		return settledListing([]);
 	}
-	return pickerListing(files, storage, pinnedIds);
+	const canonicalCwd = cwd === undefined ? undefined : resolveEquivalentPath(cwd);
+	const legacyDirs = new Set(legacy.map(dir => path.resolve(dir)));
+	return pickerListing(files, storage, pinnedIds, false, canonicalCwd, legacyDirs);
 }
 
 /** Warm session mentions from indexed titles without recovering backups or opening transcripts. */
@@ -1080,16 +1117,22 @@ async function pickerListing(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	dedupeAliases = false,
+	cwd?: string,
+	legacyDirs?: ReadonlySet<string>,
 ): Promise<PickerListing> {
 	const useIndex = storage instanceof FileSessionStorage;
 	const titles = useIndex ? listSessionTitles() : new Map<string, string>();
 	const cache = getSessionScanCache(storage);
 	const visible: SessionInfo[] = [];
 	const missing: StatedSessionFile[] = [];
+	const isLegacy = (file: string) => legacyDirs?.has(path.resolve(path.dirname(file))) === true;
+	const include = (row: SessionInfo) =>
+		visibleInPicker(row, pinnedIds) &&
+		(!isLegacy(row.path) || (cwd !== undefined && belongsToLegacyProject(row, cwd)));
 	for (const entry of await statNewestFirst(files, storage, dedupeAliases)) {
 		const cached = validScanEntry(cache, `s\0${entry.file}`, entry.stat);
 		if (!cached) missing.push(entry);
-		else if (cached.info && visibleInPicker(cached.info, pinnedIds)) visible.push({ ...cached.info });
+		else if (cached.info && include(cached.info)) visible.push({ ...cached.info });
 	}
 
 	const finish = (): SessionInfo[] => {
@@ -1105,10 +1148,14 @@ async function pickerListing(
 			end,
 		);
 		for (const row of rows) {
-			if (row && visibleInPicker(row, pinnedIds)) visible.push(row);
+			if (row && include(row)) visible.push(row);
 		}
 	};
-	let indexed = indexedSessions(missing, titles);
+	// A title-indexed legacy row has no verified cwd until its header is read.
+	let indexed = indexedSessions(
+		missing.filter(({ file }) => !isLegacy(file)),
+		titles,
+	);
 	if (dedupeAliases) {
 		fillIndexedSessionCwds(indexed);
 		// All projects needs a real grouping key. For files the index hasn't reached,
@@ -1493,11 +1540,13 @@ async function findUnlistedSessionContinuation(
 ): Promise<SessionContinuation | undefined> {
 	const prefix = idPrefix.toLowerCase();
 	if (!/^[\w-]+$/.test(prefix)) return undefined;
-	const localDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
+	const localDirs = projectSessionDirs(cwd, sessionDir);
 	const globalToo = !sessionDir || options.allowGlobalFallback === true;
 	for (const scope of globalToo ? ["local", "global"] : ["local"]) {
 		const files =
-			scope === "local" ? storage.listFilesSync(localDir, `*_${prefix}*.jsonl`) : await findSessionFiles(prefix);
+			scope === "local"
+				? localDirs.flatMap(dir => storage.listFilesSync(dir, `*_${prefix}*.jsonl`))
+				: await findSessionFiles(prefix);
 		for (const file of files) {
 			if (!parseSessionFileName(file)?.id.startsWith(prefix)) continue;
 			const continuation = await findSessionContinuation(file, storage, { matchedByFileName: true });
@@ -1875,6 +1924,8 @@ export interface RecentSessionsQuery {
 	limit: number;
 	/** One project's session directory; omitted spans every project under `sessionsRoot`. */
 	sessionDir?: string;
+	/** A project's current and legacy buckets. */
+	cwd?: string;
 	/** Root holding one directory per project. Default: {@link getSessionsDir}. */
 	sessionsRoot?: string;
 	/**
@@ -1911,15 +1962,32 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 }
 
 /**
- * Top-level session files of one project directory (`sessionDir`), or of every
- * project under `sessionsRoot` (default {@link getSessionsDir}), newest mtime
- * first. Stat-only: never reads content.
+ * Top-level session files in scope, newest mtime first. Legacy buckets need a
+ * header read to verify project ownership; other buckets are stat-only.
  */
-export function listStatedSessionFiles(where: {
+export async function listStatedSessionFiles(where: {
 	sessionDir?: string;
+	cwd?: string;
 	sessionsRoot?: string;
 }): Promise<StatedSessionFile[]> {
 	const storage = new FileSessionStorage();
+	if (where.cwd !== undefined) {
+		const cwd = resolveEquivalentPath(where.cwd);
+		const dir = where.sessionDir ?? sessionDirForCwd(where.cwd, where.sessionsRoot);
+		const [active, ...legacy] = projectSessionDirs(where.cwd, dir);
+		const streams = await Promise.all([
+			newestSessionFiles(active, "*.jsonl", storage),
+			...legacy.map(async dir => {
+				const files = await newestSessionFiles(dir, "*.jsonl", storage);
+				const belongs = await mapSessionFiles(files, async ({ file, stat }) => {
+					const info = await scanSessionFile(file, storage, false, stat);
+					return info !== undefined && belongsToLegacyProject(info, cwd);
+				});
+				return files.filter((_, index) => belongs[index]);
+			}),
+		]);
+		return streams.flat().sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+	}
 	if (where.sessionDir) return newestSessionFiles(where.sessionDir, "*.jsonl", storage);
 	return newestSessionFiles(where.sessionsRoot ?? getSessionsDir(), "*/*.jsonl", storage);
 }
@@ -2116,6 +2184,78 @@ function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): bool
 	return fileSessionId.startsWith(normalizedArg);
 }
 
+export class SessionLookupError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SessionLookupError";
+	}
+}
+
+async function candidateEntries(
+	candidate: SessionInfo,
+	storage: SessionStorage,
+): Promise<Map<string, FileEntry> | undefined> {
+	try {
+		const loaded = await loadSessionFile(candidate.path, storage, { throwIfMissing: true });
+		if (loaded.invalidHeader || loaded.malformedRecords || loaded.entries[0]?.type !== "session") return undefined;
+		const entries = new Map<string, FileEntry>();
+		for (const entry of loaded.entries) {
+			if (entry.type === "session") {
+				const header = { ...entry, cwd: entry.cwd && resolveEquivalentPath(entry.cwd) };
+				delete header.title;
+				delete header.titleSource;
+				delete header.version;
+				entries.set("", header);
+			} else {
+				if (!entry.id || entries.has(entry.id)) return undefined;
+				entries.set(entry.id, entry);
+			}
+		}
+		return entries;
+	} catch (error) {
+		logger.debug("Could not compare session copies", { path: candidate.path, error: String(error) });
+		return undefined;
+	}
+}
+
+async function selectResumableSession(
+	sessions: readonly SessionInfo[],
+	sessionArg: string,
+	storage: SessionStorage,
+): Promise<SessionInfo | undefined> {
+	const key = sessionArg.toLowerCase();
+	const exact = sessions.filter(session => session.id.toLowerCase() === key);
+	const matches = exact.length > 0 ? exact : sessions.filter(session => sessionMatchesResumeArg(session, sessionArg));
+	const first = matches[0];
+	if (!first || matches.length === 1) return first;
+	const ids = new Set(matches.map(session => session.id.toLowerCase()));
+	if (ids.size > 1) {
+		throw new SessionLookupError(`Session ID prefix "${sessionArg}" is ambiguous: ${[...ids].sort().join(", ")}`);
+	}
+	return selectSessionCopy(matches, storage);
+}
+
+/** Choose the ordered first complete copy of one session, or report divergent histories. */
+export async function selectSessionCopy(
+	matches: readonly SessionInfo[],
+	storage: SessionStorage,
+): Promise<SessionInfo | undefined> {
+	const byPath = new Map(matches.map(session => [session.path, session]));
+	const paths = await dedupeRealPaths([...byPath.keys()]);
+	const copies = paths.map(path => byPath.get(path)!);
+	if (copies.length <= 1) return copies[0];
+	const graphs = await Promise.all(copies.map(copy => candidateEntries(copy, storage)));
+	const best = graphs.findIndex(
+		graph =>
+			graph &&
+			graphs.every(other => other && [...other].every(([id, entry]) => Bun.deepEquals(graph.get(id), entry))),
+	);
+	if (best >= 0) return copies[best];
+	throw new SessionLookupError(
+		`Session "${copies[0].id}" has divergent copies. Select a file path: ${paths.join(", ")}`,
+	);
+}
+
 /** Controls cross-directory fallback for resumable session lookup. */
 export interface ResolveResumableSessionOptions {
 	/** Search default global session buckets after the active/custom session directory misses. */
@@ -2140,9 +2280,8 @@ export async function resolveResumableSession(
 ): Promise<ResolvedSessionMatch | undefined> {
 	const storage = isSessionStorage(storageOrOptions) ? storageOrOptions : new FileSessionStorage();
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
-	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
-	const localSessions = await scanSessionDir(localSessionDir, storage, true);
-	const localMatch = localSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
+	const localSessions = await scanProjectSessions(cwd, sessionDir, storage, true);
+	const localMatch = await selectResumableSession(localSessions, sessionArg, storage);
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
 	}
@@ -2152,7 +2291,7 @@ export async function resolveResumableSession(
 	}
 
 	const globalSessions = await scanAllSessions(storage);
-	const globalMatch = globalSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
+	const globalMatch = await selectResumableSession(globalSessions, sessionArg, storage);
 	if (!globalMatch) {
 		return undefined;
 	}
