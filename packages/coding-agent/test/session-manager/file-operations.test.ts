@@ -74,6 +74,17 @@ describe("resolveResumableSession", () => {
 		expect(match?.session.id).toBe(expected);
 		if (expected) expect(match?.scope).toBe("local");
 	});
+
+	it("prefers an exact ID and rejects a prefix shared by two IDs", async () => {
+		writeSession("exact.jsonl", "/tmp/project", "abcd");
+		writeSession("newer.jsonl", "/tmp/project", "abcd-extra");
+		fs.utimesSync(path.join(sessionDir, "newer.jsonl"), 9_999_999, 9_999_999);
+		fs.utimesSync(path.join(sessionDir, "exact.jsonl"), 1, 1);
+		expect((await resolveResumableSession("abcd", "/tmp/project", sessionDir))?.session.id).toBe("abcd");
+		await expect(resolveResumableSession("abc", "/tmp/project", sessionDir)).rejects.toThrow(
+			'Session ID prefix "abc" is ambiguous: abcd, abcd-extra',
+		);
+	});
 });
 
 describe("SessionManager with an isolated agent dir", () => {
@@ -88,23 +99,45 @@ describe("SessionManager with an isolated agent dir", () => {
 		else process.env.TMUX_PANE = originalTmuxPane;
 	});
 
-	it("stores temp-root cwd sessions under a -tmp- dir, migrating the legacy absolute dir", () => {
-		const cwd = path.join(tempDir, "cwd");
-		fs.mkdirSync(cwd);
-		const oldDir = path.join(
-			getSessionsDir(),
-			`--${path
-				.resolve(cwd)
-				.replace(/^[/\\]/, "")
-				.replace(/[/\\:]/g, "-")}--`,
-		);
-		fs.mkdirSync(oldDir, { recursive: true });
-		fs.writeFileSync(path.join(oldDir, "carried.jsonl"), "marker\n");
+	it("assigns distinct storage to colliding paths and only lists the project's legacy sessions", async () => {
+		const first = path.join(tempDir, "alpha-beta", "gamma");
+		const second = path.join(tempDir, "alpha", "beta-gamma");
+		for (const cwd of [first, second]) fs.mkdirSync(cwd, { recursive: true });
+		const relative = path.relative(fs.realpathSync(os.tmpdir()), fs.realpathSync(first));
+		const legacy = path.join(getSessionsDir(), `-tmp-${relative.replace(/[/\\:]/g, "-")}`);
+		fs.mkdirSync(legacy, { recursive: true });
+		const firstFile = path.join(legacy, "first.jsonl");
+		const secondFile = path.join(legacy, "second.jsonl");
+		fs.writeFileSync(firstFile, `${header("first-id", first)}\n${userMsg({ id: "m1", parentId: null })}\n`);
+		fs.writeFileSync(secondFile, `${header("second-id", second)}\n${userMsg({ id: "m1", parentId: null })}\n`);
 
-		const tmpDir = path.join(getSessionsDir(), `-tmp-${path.relative(os.tmpdir(), cwd).replace(/[/\\:]/g, "-")}`);
-		expect(path.dirname(SessionManager.create(cwd).getSessionFile()!)).toBe(tmpDir);
-		expect(fs.existsSync(oldDir)).toBe(false);
-		expect(fs.existsSync(path.join(tmpDir, "carried.jsonl"))).toBe(true);
+		expect(path.dirname(SessionManager.create(first).getSessionFile()!)).not.toBe(
+			path.dirname(SessionManager.create(second).getSessionFile()!),
+		);
+		expect((await SessionManager.list(first)).map(row => row.path)).toEqual([firstFile]);
+		const listing = await SessionManager.listForPicker(second, undefined, undefined, "directory");
+		expect((await listing.complete).map(row => row.path)).toEqual([secondFile]);
+		expect(fs.existsSync(firstFile)).toBe(true);
+	});
+
+	it("resumes a complete legacy copy even when the stale canonical copy was written later", async () => {
+		const cwd = fs.realpathSync(tempDir);
+		const active = SessionManager.getDefaultSessionDir(cwd);
+		const relative = path.relative(fs.realpathSync(os.tmpdir()), cwd);
+		const legacy = path.join(getSessionsDir(), `-tmp-${relative.replace(/[/\\:]/g, "-")}`);
+		fs.mkdirSync(legacy, { recursive: true });
+		const stale = path.join(active, "same-copy.jsonl");
+		const complete = path.join(legacy, "same-copy.jsonl");
+		const initial = `${header("same-id", cwd)}\n${userMsg({ id: "m1", parentId: null })}\n`;
+		fs.writeFileSync(stale, initial);
+		fs.writeFileSync(complete, `${initial}${userMsg({ id: "m2", parentId: "m1" })}\n`);
+		fs.utimesSync(complete, 1, 1);
+		expect((await resolveResumableSession("same-id", cwd, active))?.session.path).toBe(complete);
+
+		fs.writeFileSync(stale, `${initial}${userMsg({ id: "different", parentId: "m1" })}\n`);
+		await expect(resolveResumableSession("same-id", cwd, active)).rejects.toThrow(
+			/divergent copies.*same-copy\.jsonl/,
+		);
 	});
 
 	describe("legacy session migration persistence", () => {

@@ -10,7 +10,6 @@
  *   `?detail=brief|normal|full|user:full,call:brief|brief,user:full`, `?budget=<chars>`,
  *   and `?turns=-5|1,3` (one turn or an inclusive range).
  */
-import * as fs from "node:fs/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import sessionPromptDoc from "../prompts/internal-urls/session.md" with { type: "text" };
@@ -136,12 +135,7 @@ function matchSession(sessions: readonly SessionInfo[], idQuery: string): Sessio
 async function listProjectSessions(cwd: string): Promise<SessionInfo[]> {
 	const storage = new FileSessionStorage();
 	const dir = sessionDirForCwd(cwd);
-	try {
-		await fs.access(dir);
-	} catch {
-		return [];
-	}
-	const listing = await listSessionsForPicker(dir, storage, new Set());
+	const listing = await listSessionsForPicker(dir, storage, new Set(), [], cwd);
 	const scanned = await listing.complete;
 	return scanned.length > 0 ? scanned : listing.sessions;
 }
