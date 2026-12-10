@@ -43,7 +43,13 @@ describe("ai& provider support", () => {
 			},
 			{ id: "google/gemma-4-31b-it", capabilities: ["tool_calling", "vision", "video"], reasoning_efforts: null },
 			// Non-USD pricing must not corrupt USD cost accounting.
-			{ id: "zai-org/glm-5.2", currency: "jpy", input_per_1m: "150.000000", output_per_1m: "600.000000" },
+			{
+				id: "zai-org/glm-5.2",
+				name: "GLM 5.2 Team",
+				currency: "jpy",
+				input_per_1m: "150.000000",
+				output_per_1m: "600.000000",
+			},
 		]);
 		const options = aiandModelManagerOptions({ apiKey: "aiand-key", fetch });
 		expect(options.dynamicModelsAuthoritative).toBe(true);
@@ -61,7 +67,10 @@ describe("ai& provider support", () => {
 		});
 		expect(models.get("google/gemma-4-31b-it")).toMatchObject({ reasoning: false, input: ["text", "image"] });
 		expect(models.get("google/gemma-4-31b-it")?.thinking).toBeUndefined();
-		expect(models.get("zai-org/glm-5.2")?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		expect(models.get("zai-org/glm-5.2")).toMatchObject({
+			name: "GLM 5.2 Team",
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
 	});
 
 	test("prefers explicit base URL over AIAND_BASE_URL and appends /v1", async () => {

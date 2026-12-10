@@ -3644,6 +3644,8 @@ function parseWireEfforts(value: unknown): Effort[] {
 		: [];
 }
 
+const AIAND_SEED_NAMES = new Map(seedModels("aiand").map(model => [model.id, model.name]));
+
 /** ai& rows carry a blurb, capabilities, an effort ladder, context, and per-1M prices in the org's billing currency. */
 function mapAiandModel(
 	entry: OpenAICompatibleModelRecord,
@@ -3667,7 +3669,7 @@ function mapAiandModel(
 	const usd = typeof entry.currency !== "string" || entry.currency === "usd";
 	return {
 		...defaults,
-		name: toModelName(entry.name, reference?.name ?? defaults.name),
+		name: toModelName(entry.name, AIAND_SEED_NAMES.get(defaults.id) ?? reference?.name ?? defaults.name),
 		...(description && { description }),
 		reasoning,
 		input: capabilities.includes("vision") ? ["text", "image"] : ["text"],
@@ -3695,7 +3697,7 @@ export function aiandModelManagerOptions(config?: ProviderConfig): ModelManagerO
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
 		dynamicModelsAuthoritative: true,
-		dropCachedModelIdsOnStaticMismatch: seedModels("aiand").map(model => model.id),
+		dropCachedModelIdsOnStaticMismatch: [...AIAND_SEED_NAMES.keys()],
 		mapModel: mapAiandModel,
 	});
 }
