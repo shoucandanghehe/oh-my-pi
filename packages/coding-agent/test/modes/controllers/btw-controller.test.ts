@@ -360,19 +360,32 @@ describe("BtwController in Tern and durable workspaces", () => {
 		const registry = new ModelRegistry(auth, path.join(cwd, "models.yml"));
 		auth.keys.setRuntime("anthropic", "test-key");
 		const releaseReply = Promise.withResolvers<void>();
+		const lookup: AgentTool = {
+			name: "web_search",
+			label: "Search",
+			description: "Search the fixture",
+			approval: "read",
+			parameters: type({ query: "string" }),
+			async execute() {
+				await releaseReply.promise;
+				return { content: [{ type: "text", text: "Lookup done" }] };
+			},
+		};
 		const mock = createMockModel({
 			responses: [
-				async () => {
-					await releaseReply.promise;
-					return { content: ["The original side answer"] };
-				},
+				{ content: [{ type: "toolCall", id: "lookup", name: lookup.name, arguments: { query: "topic" } }] },
+				{ content: ["The original side answer"] },
 				{ content: ["The same topic continued"] },
 			],
 		});
 		const sessionManager = SessionManager.create(cwd, cwd, undefined, { suppressBreadcrumb: true });
 		sessionManager.appendMessage({ role: "user", content: "Main anchor", timestamp: 1 });
 		const main = new AgentSession({
-			agent: new Agent({ initialState: { model: registry.find("anthropic", "claude-sonnet-4-5")! } }),
+			agent: new Agent({
+				initialState: { model: registry.find("anthropic", "claude-sonnet-4-5")!, tools: [lookup] },
+			}),
+			toolRegistry: new Map([[lookup.name, lookup]]),
+			builtInToolNames: new Set([lookup.name]),
 			sessionManager,
 			settings: Settings.isolated({
 				"compaction.enabled": false,
@@ -416,8 +429,10 @@ describe("BtwController in Tern and durable workspaces", () => {
 			expect(controller.handlesOpenThreadKey()).toBe(false);
 			expect(controller.handleEscape()).toBe(false);
 
+			await waitFor(() => note.text().includes("WEB_SEARCH"));
 			releaseReply.resolve();
 			await waitFor(() => note.text().includes("The original side answer") && !note.menu.includes("btw-stop"));
+			expect(note.text()).not.toContain("WEB_SEARCH");
 			await controller.dispose();
 			ctx.shell.transcript.clear();
 			const store = await BtwSessionStore.open(sessionManager.getArtifactsDir()!, cwd);
@@ -443,7 +458,7 @@ describe("BtwController in Tern and durable workspaces", () => {
 			await waitFor(
 				() => mounted?.surface.main().some(node => nodeText(node).includes("The original side answer")) === true,
 			);
-			expect(mock.calls).toHaveLength(1);
+			expect(mock.calls).toHaveLength(2);
 			expect(saved.text()).toContain("An empty reply");
 			expect(mounted!.surface.main().some(node => nodeText(node).includes("Cancelled fragment"))).toBe(true);
 			const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
@@ -456,7 +471,7 @@ describe("BtwController in Tern and durable workspaces", () => {
 			mounted!.surface.focused()?.handlers.onSend?.(followUp, { type: "send", key: "", text: followUp });
 			await waitFor(() => saved.text().includes("The same topic continued"));
 			expect(sessionManager.getBranch().filter(entry => entry.type === "message")).toHaveLength(1);
-			expect(mock.calls).toHaveLength(2);
+			expect(mock.calls).toHaveLength(3);
 		} finally {
 			releaseReply.resolve();
 			await controller.dispose();

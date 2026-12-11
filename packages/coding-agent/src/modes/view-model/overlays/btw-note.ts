@@ -21,6 +21,8 @@ export type BtwNoteAction =
 
 /** The controller behind a note: its menu, its `<inject>` blocks, and what its presses do. */
 export interface BtwNoteHost {
+	/** In-flight calls for this topic only; absent in history-only views. */
+	toolActivity?(record: BtwHistoryRecord): string | undefined;
 	/** Right-click (and a phone's long-press) entries for the note's topic as it stands. */
 	menu(record: BtwHistoryRecord, folded: boolean): readonly TspMenuEntry[];
 	/** How turn `turnIndex`'s `<inject>` block shows apart from its prose; undefined: as plain text. */

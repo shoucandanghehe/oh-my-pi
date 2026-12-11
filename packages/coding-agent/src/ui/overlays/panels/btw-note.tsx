@@ -105,6 +105,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 				);
 			}
 			const status = TURN_STATUS[latest.status];
+			const activity = latest.status === "running" && props.host.toolActivity?.(record);
 			const tool = (key: string, name: string, title: string) => (
 				<icon key={key} role="omp.btw.note.tool" name={name} title={title} actions={{ click: `btw-${key}` }} />
 			);
@@ -129,6 +130,16 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 							{tool("fold", "x", "Fold to one line")}
 						</row>
 					</row>
+					{activity && (
+						<text
+							key="tools"
+							role="omp.btw.note.activity"
+							lines={1}
+							truncate="end"
+							tone="muted"
+							text={activity}
+						/>
+					)}
 					{getBtwTurns(record).map((turn, index) => (
 						<col key={`turn-${index}`} role="omp.btw.note.turn" gap="sm">
 							{index > 0 && <md role="omp.btw.followup" text={turn.question} />}

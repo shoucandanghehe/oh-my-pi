@@ -62,7 +62,7 @@ import { projectBtwThreadNote } from "../view-model/overlays/btw-note";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt, PausedExitParticipant } from "../../session/agent-session-types";
-import { cfgBtwInject } from "../settings";
+import { cfgBtwInject, cfgDisplayToolActivity } from "../settings";
 import type { NativeWorkspaceSurface } from "../native-workspace/workspace";
 import { conversationPosition } from "../utils/conversation-position";
 import { materializeImageChipLinks } from "../utils/ui-helpers";
@@ -229,6 +229,11 @@ export class BtwController {
 		this.#threadNotes = new BtwTranscriptNotes(
 			ctx,
 			{
+				toolActivity: record => {
+					const thread = this.#durable?.manager.thread(record.id);
+					if (!thread?.request || cfgDisplayToolActivity.get(this.ctx.settings) === "hidden") return;
+					return this.#toolActivity(thread, true);
+				},
 				menu: (record, folded) => this.#threadNoteMenu(record, folded),
 				injectState: () => undefined,
 				run: (record, action) => void this.#runThreadNoteAction(record, action),
@@ -810,12 +815,17 @@ export class BtwController {
 		const quick = this.#quick;
 		const thread = quick?.workspace.manager.thread(quick.key);
 		if (!quick?.panel || !thread) return;
+		quick.panel.setToolActivity(this.#toolActivity(thread, false));
+	}
+
+	#toolActivity(thread: BtwThread, activeOnly: boolean): string {
 		const { request } = thread;
 		const messages = request
 			? [...request.messages, ...(request.streamMessage ? [request.streamMessage] : [])]
 			: (thread.turns.at(-1)?.intermediateMessages ?? []);
 		const calls = new Map<string, string>();
 		for (const message of messages) {
+			if (activeOnly && message.role === "toolResult") calls.delete(message.toolCallId);
 			if (message.role !== "assistant") continue;
 			for (const part of message.content) {
 				if (part.type !== "toolCall") continue;
@@ -833,7 +843,7 @@ export class BtwController {
 				calls.set(part.id, sanitizeDisplaySingleLine(`${part.name.toUpperCase()} ${detail}`));
 			}
 		}
-		quick.panel.setToolActivity([...calls.values()].join(" · "));
+		return [...calls.values()].join(" · ");
 	}
 
 	closeView(): void {

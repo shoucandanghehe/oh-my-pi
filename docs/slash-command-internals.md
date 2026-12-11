@@ -393,9 +393,11 @@ than a byte-for-byte native provider transcript.
   fold. After a transcript rebuild or resume, the notes asked on the shown branch come back
   folded, each before the first message newer than it.
 - In Main's durable workspace, each `/btw <question>` starts a separate thread.
-  The previous answer keeps running. Tern shows both notes; use **Open thread**
-  to continue either one. ANSI shows the newest quick answer inline; earlier
-  answers remain available in the thread pane.
+  The previous answer keeps running. Tern shows each note's active tools on
+  one line until the calls finish. Use **Open thread** to continue a question
+  or the answer's copy control to copy it. In the BTW tray, open a card's
+  details and use **Delete thread** to remove that topic without switching to it.
+  ANSI shows the newest quick answer inline; earlier answers remain available in the thread pane.
 - The history-only view accepts one question or follow-up at a time. A second
   submission is refused without cancelling the first or queuing the second.
 - A refused follow-up submission keeps the draft for retry; repeated Enter while

@@ -82,8 +82,8 @@ export interface TrayAgentItem extends TrayFace, TrayDoing {
 	/** Its run's length once settled. */
 	readonly duration: number | undefined;
 	readonly openable: boolean;
-	/** Whether a settled card can be dismissed from the tray. */
-	readonly dismissible?: false;
+	/** A durable thread can be deleted rather than dismissed from the tray. */
+	readonly deleteAction?: string;
 	readonly current?: boolean;
 	readonly title?: string;
 	readonly menu?: readonly TspMenuItem[];
@@ -450,7 +450,7 @@ function Button(props: {
 	);
 }
 
-/** The closer look's actions: Open, Stop turn while live or Dismiss once settled, then close. */
+/** The closer look's actions target the previewed card, even when another thread owns the composer. */
 function peekButtons(item: TrayItem): JSXNode[] {
 	const close = <Button nodeKey="close" text="" act="tray.peek=" icon="x" label="Close" />;
 	if (item.item === "done") return [close];
@@ -459,7 +459,12 @@ function peekButtons(item: TrayItem): JSXNode[] {
 		buttons.push(<Button nodeKey="open" text="Open" act={`tray.open=${item.ref}`} keys={kbdKeys("enter")} />);
 	if (isActive(item.status)) {
 		buttons.push(<Button nodeKey="stop" text="Stop turn" act={`tray.stop=${item.ref}`} tone="error" />);
-	} else if (item.dismissible !== false) {
+	}
+	if (item.deleteAction) {
+		buttons.push(
+			<Button nodeKey="delete" text="Delete thread" act={`${item.deleteAction}=${item.ref}`} tone="error" />,
+		);
+	} else if (!isActive(item.status)) {
 		buttons.push(<Button nodeKey="dismiss" text="Dismiss" act={`tray.dismiss=${item.ref}`} />);
 	}
 	buttons.push(close);

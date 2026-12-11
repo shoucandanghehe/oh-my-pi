@@ -24,6 +24,17 @@ function bottom({ rect: [, y, , h] }: TernElement) {
 	return y + h;
 }
 
+/** The preview buttons are visible while the dock is still sliding into place. */
+function settledButton(label: string) {
+	let last: TernElement | undefined;
+	return (node: TernElement) => {
+		if (!node.text?.startsWith(label)) return false;
+		const settled = Bun.deepEquals(last?.rect, node.rect);
+		last = node;
+		return settled;
+	};
+}
+
 /** Await the observed clipboard or cancel write from the real PTY; its I/O is outside Bun's clock. */
 async function fixtureOutput(file: Bun.BunFile, description: string): Promise<string> {
 	const deadline = performance.now() + 5000;
@@ -156,8 +167,7 @@ test.skipIf(skipWithoutTern)(
 		await ui.ctl("key", "Escape");
 		await waitForClose();
 		await ui.ctl("click", notes);
-		const open = await ui.visible(`${TRAY_PEEK} button`, node => node.text?.includes("Open") === true, "Open thread");
-		await ui.click(open);
+		await ui.click(await ui.visible(`${TRAY_PEEK} button`, settledButton("Open"), "Open thread"));
 		await ui.visible(MESSAGE, node => node.text === "Notes thread saved answer.", "transcript opened from details");
 		await waitForClose();
 	},
@@ -275,21 +285,24 @@ test.skipIf(skipWithoutTern)(
 );
 
 test.skipIf(skipWithoutTern)(
-	"real Tern BTW right-click Copy answer acts on the card's thread without selecting it",
+	"real Tern BTW deletes the previewed thread while retaining the active transcript and its copy action",
 	async () => {
-		await using dir = await TempDir.create("@omp-tern-btw-menu-");
+		await using dir = await TempDir.create("@omp-tern-btw-delete-");
 		await using ui = await startBtwFixture(dir);
-		const notes = only((await ui.ctl("tree", `${CARD}:first-child`)).nodes, "right-clickable Notes thread card");
-		await ui.click(notes, "right");
-		const copy = await ui.visible(
-			"[role='menuitem']",
-			node => node.text?.trim() === "Copy answer",
-			"card context menu's Copy answer",
-		);
-		await ui.click(copy);
-		const clipboard = Bun.file(dir.join("clipboard"));
-		expect(await fixtureOutput(clipboard, "right-clicked card's copied reply")).toBe("Notes thread saved answer.");
+		const notes = `${CARD}:first-child`;
+		await ui.visible(notes, node => node.text?.includes("Notes thread") === true, "Notes card");
+		await ui.ctl("click", notes);
+		await ui.click(await ui.visible(`${TRAY_PEEK} button`, settledButton("Delete thread"), "Delete thread"));
+		expect(await fixtureOutput(Bun.file(dir.join("deleted-thread")), "thread selected for deletion")).toBe("notes");
+		await ui.visible(notes, node => node.text?.includes("Geometry thread") === true, "remaining thread");
+		expect((await ui.ctl("tree", CARD)).nodes).toHaveLength(1);
 		expect((await ui.ctl("tree", MESSAGE)).nodes?.map(node => node.text)).toContain("Geometry thread saved answer.");
+		const copy = ".sf-main [data-role='omp.turn.copy']";
+		await ui.visible(copy, node => node.rect[2] > 0, "answer's own copy control");
+		await ui.ctl("click", copy);
+		expect(await fixtureOutput(Bun.file(dir.join("clipboard")), "copied reply")).toBe(
+			"Geometry thread saved answer.",
+		);
 	},
 	35_000,
 );

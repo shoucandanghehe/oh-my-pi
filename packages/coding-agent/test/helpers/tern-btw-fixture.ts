@@ -107,7 +107,13 @@ const pane = new BtwConversationPane({
 	retry() {},
 	dequeue() {},
 	editQueued() {},
-	delete() {},
+	delete(key) {
+		const index = threads.findIndex(thread => thread.key === key);
+		if (index < 0) throw new Error(`Unknown thread ${key}`);
+		threads.splice(index, 1);
+		revision.update(n => n + 1);
+		void Bun.write("deleted-thread", key);
+	},
 	copy(key) {
 		const answer = threads.find(thread => thread.key === key)?.turns.at(-1)?.replyText;
 		if (answer) void Bun.write("clipboard", answer);

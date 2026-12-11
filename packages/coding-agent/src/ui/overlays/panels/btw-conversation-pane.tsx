@@ -516,7 +516,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			start,
 			duration: undefined,
 			openable: true,
-			dismissible: false,
+			deleteAction: "btw.delete",
 			tool: "",
 			text,
 			added: 0,
