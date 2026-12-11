@@ -561,6 +561,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
 
+	/** Observe the logical conversation and its pinned tool declarations at provider dispatch. */
+	onModelRequest?: (messages: readonly AgentMessage[], wire: WireTools | undefined) => void;
+
 	/**
 	 * Called once per provider request, immediately before the stream function is invoked: after
 	 * `beforeModelCall`, cancellation checks and provider-context transforms, so the request is

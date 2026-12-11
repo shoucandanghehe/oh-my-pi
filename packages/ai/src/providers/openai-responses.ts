@@ -2259,6 +2259,7 @@ function applyResponsesRequestControls(
 			? peekOpenAIResponsesProviderSessionState(model, options.parentProviderSessionState)?.requestControls
 			: providerSessionState.requestControls,
 		options?.forkEffortControls,
+		options?.persistSideRequestControls,
 	);
 	const tools = planTools
 		? planStableOpenAITools((state.tools ??= { additions: [] }), input, params.tools, {

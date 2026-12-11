@@ -104,7 +104,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
-import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
+import { inheritOpenAIRequestControls, providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
@@ -525,7 +525,6 @@ import { isDateCwdReminderControl } from "./date-cwd-reminder";
 import type { SentImages } from "./sent-images";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
 import {
-	AGENTS_CONTINUED_CUSTOM_TYPE,
 	AGENTS_PAUSED_CUSTOM_TYPE,
 	type AgentsPausedData,
 	collectPendingToolCalls,
@@ -539,6 +538,7 @@ import {
 	recordSessionActivation,
 	type PausedPendingPrompt,
 	readAgentsPaused,
+	recordAgentsContinued,
 	restoreTerminatedBashJobs,
 	SESSION_EXIT_CUSTOM_TYPE,
 	type SessionExitData,
@@ -554,6 +554,7 @@ import {
 	EphemeralConversation,
 	type EphemeralConversationCheckpoint,
 	type EphemeralConversationSideOptions,
+	type EphemeralConversationSnapshot,
 	projectBtwConversation,
 	replayInterruptedBtwText,
 } from "./ephemeral-conversation";
@@ -3718,6 +3719,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// replay-safe and transient provider errors after it stay retryable —
 		// same buffering contract print mode declares via setTextOutput.
 		this.#textOutput = this.#agentKind === "main" ? "committed" : "buffered";
+		if (this.#agentKind === "main") {
+			this.agent.setOnModelRequest((messages, wire) => {
+				this.#lastBtwRequest = {
+					wire,
+					generation: this.#sessionGeneration,
+					leafId: this.sessionManager.getLeafId(),
+					requestedAt: new Date().toISOString(),
+					messages: [...messages],
+				};
+			});
+		}
 		this.#scoutAllowedBySpawnPolicy = config.scoutAllowedBySpawnPolicy ?? true;
 		this.#ircAwaitingAssignment = config.awaitingAssignment === true;
 		this.#providerSessionId = config.providerSessionId;
@@ -5761,6 +5773,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	// Track last assistant message for auto-compaction check
 	#lastAssistantMessage: AssistantMessage | undefined = undefined;
+	#lastBtwRequest:
+		| {
+				wire: WireTools | undefined;
+				generation: number;
+				leafId: string | null;
+				requestedAt: string;
+				messages: readonly AgentMessage[];
+		  }
+		| undefined;
 	/**
 	 * Tool calls emitted by assistant turns of the current agent run. A mid-turn
 	 * transcript rebuild keeps only these unpaired calls live; calls left unpaired
@@ -17666,7 +17687,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			tail.stopDetails?.type !== "pause_turn" &&
 			!this.agent.hasQueuedMessages()
 		) {
-			if (clearChildMarker && this.#agentKind !== "main" && paused) this.#recordAgentsContinued(paused, 0);
+			if (clearChildMarker && this.#agentKind !== "main" && paused) {
+				recordAgentsContinued(this.sessionManager, paused.agentIds, 0);
+				this.sessionManager.flushSync();
+			}
 			return "already idle";
 		}
 
@@ -17715,7 +17739,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
 				throw new Error(last.errorMessage || `Continuation ${last.stopReason}`);
 			}
-			if (clearChildMarker && this.#agentKind !== "main" && current) this.#recordAgentsContinued(current, 1);
+			if (clearChildMarker && this.#agentKind !== "main" && current) {
+				recordAgentsContinued(this.sessionManager, current.agentIds, 1);
+				this.sessionManager.flushSync();
+			}
 			return "continued";
 		} finally {
 			this.#continuingPausedTurn = false;
@@ -17735,6 +17762,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await registerPersistedSubagents(AgentRegistry.global(), this.sessionManager.getSessionFile(), {
 			storage: customSessionStorage(this.sessionManager.getStorage()),
 		});
+		if (this.#abortInProgress || readAgentsPaused(this.sessionManager.getBranch())?.markerId !== paused.markerId)
+			return { continued: 0, skipped: ["the paused branch changed"], complete: false };
 
 		const lifecycle = AgentLifecycleManager.global();
 		const targets = [...new Set(paused.agentIds)].map(id => ({
@@ -17779,18 +17808,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (current?.pausedAt !== paused.pausedAt) {
 				return { continued, skipped: [...skipped, "the paused branch changed"], complete: false };
 			}
-			this.#recordAgentsContinued(current, continued);
+			recordAgentsContinued(this.sessionManager, current.agentIds, continued);
+			this.sessionManager.flushSync();
 		}
 		return { continued, skipped, complete };
-	}
-
-	#recordAgentsContinued(paused: AgentsPausedData, continued: number): void {
-		this.sessionManager.appendCustomEntry(AGENTS_CONTINUED_CUSTOM_TYPE, {
-			continuedAt: new Date().toISOString(),
-			agentIds: paused.agentIds,
-			continued,
-		});
-		this.sessionManager.flushSync();
 	}
 
 	// =========================================================================
@@ -18539,7 +18560,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!model) {
 			throw new Error("No active model on session");
 		}
-		const cacheSessionId = this.sessionId;
+		let cacheSessionId = this.sessionId;
+		let frozenCacheKey: string | undefined;
+		let parentWire = this.agent.wireTools;
 		const ownerSessionId = this.sessionManager.getSessionId();
 		const sendToMainSession = options?.sendToMainSession;
 		const sideSessionId = checkpoint?.sideSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
@@ -18562,11 +18585,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? replaceLlmImagesWithText(replay, "Image reading is disabled.")
 				: replay;
 		};
-		const conversation = new EphemeralConversation({
-			snapshotBaseMessages: () => [
-				...this.#buildEphemeralBaseSnapshot().map(message => structuredClone(message)),
-				structuredClone(sideInstructions),
-			],
+		const sideThinking = new PersistentThinking({ root: false });
+		let frozenProviderControls: Map<string, ProviderSessionState> | undefined;
+		const conversation: EphemeralConversation = new EphemeralConversation({
+			snapshot: () => {
+				cacheSessionId = this.sessionId;
+				const side = conversation.session;
+				const sideModel = side?.model ?? model;
+				frozenCacheKey = this.getPromptCacheKeyForModel(sideModel) ?? cacheSessionId;
+				if (side && !side.sessionManager.getBranchView().some(entry => entry.type === "thinking_level_change")) {
+					const level = this.configuredThinkingLevel();
+					// A draft can already be running at this level. The setter only journals changes.
+					if (side.configuredThinkingLevel() === level) {
+						side.sessionManager.appendThinkingLevelChange(side.thinkingLevel, level);
+					} else {
+						side.setThinkingLevel(level);
+					}
+				}
+				const { wire, ...snapshot } = options?.sessionManager
+					? this.#snapshotBtwRequest()
+					: { baseMessages: this.#buildEphemeralBaseSnapshot(), wire: undefined };
+				// The draft may predate Main's request, and Main's live roster may already have moved on.
+				parentWire = wire ?? this.agent.wireTools;
+				if (this.#persistentThinking) sideThinking.inherit(this.#persistentThinking, cacheSessionId);
+				inheritOpenAIRequestControls(
+					sideModel,
+					cacheSessionId,
+					this.#providerSessionState,
+					side?.providerSessionState ?? (frozenProviderControls = new Map()),
+				);
+				return { ...snapshot, baseMessages: [...snapshot.baseMessages, sideInstructions] };
+			},
 			checkpoint,
 			onSessionClosed: options?.onSessionClosed,
 			sideSessionId,
@@ -18591,7 +18640,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						? AUTO_THINKING
 						: (context.thinkingLevel as ThinkingLevel | undefined)
 					: this.configuredThinkingLevel();
-				if (!hasSavedThinking) sessionManager.appendThinkingLevelChange(this.thinkingLevel, thinkingLevel);
+				if (!hasSavedThinking && savedContext.baseMessages !== undefined)
+					sessionManager.appendThinkingLevelChange(this.thinkingLevel, thinkingLevel);
 				if (
 					!this.#preparedExtensions &&
 					((this.#extensionPaths?.length ?? 0) > 0 ||
@@ -18619,6 +18669,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						instructionIndex = firstUser < 0 ? transformed.length : firstUser;
 						transformed.splice(instructionIndex, 0, structuredClone(sideInstructions));
 					}
+					// The journal and extension context hooks can clone away symbol markers.
+					markSideRequestStart(transformed[instructionIndex]!);
 					if (
 						!transformed.some(
 							message =>
@@ -18641,15 +18693,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						messages: context.messages.map(message => structuredClone(message)),
 						tools: [],
 					},
-					advertiseParentTools: true,
+					advertiseParentTools: () => parentWire,
 					sessionId: providerSessionId,
 					parentSessionId: cacheSessionId,
 					promptCacheKey: this.getPromptCacheKeyForModel(sideModel) ?? cacheSessionId,
 					streamFn: async (requestModel, context, streamOptions) => {
 						try {
+							const request = runtime.session.prepareConversationRequest(requestModel, context, {
+								...streamOptions,
+								parentSessionId: cacheSessionId,
+								promptCacheKey: frozenCacheKey ?? streamOptions?.promptCacheKey,
+								persistSideRequestControls: options?.sessionManager !== undefined,
+							});
 							return obfuscateProviderStream(
 								this.#obfuscator,
-								await this.#sideStreamFn(requestModel, context, streamOptions),
+								await this.#sideStreamFn(requestModel, request.context, request.options),
 							);
 						} catch (error) {
 							throw obfuscateProviderError(this.#obfuscator, error);
@@ -18713,6 +18771,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							agentKind: "sub",
 							providerSessionId,
 							providerPromptCacheKeySource: "fork",
+							persistentThinking: sideThinking,
 							thinkingLevel,
 							obfuscator: this.#obfuscator,
 							convertToLlm: convertMessages,
@@ -18724,6 +18783,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								binding.runner.emitAfterProviderResponse(response, requestModel, signal),
 							sideStreamFn: this.#sideStreamFn,
 						});
+						if (frozenProviderControls) {
+							for (const [key, state] of frozenProviderControls) session.providerSessionState.set(key, state);
+							frozenProviderControls = undefined;
+						} else if (savedContext.baseMessages !== undefined) {
+							if (this.#persistentThinking) sideThinking.inherit(this.#persistentThinking, cacheSessionId);
+							inheritOpenAIRequestControls(
+								sideModel,
+								cacheSessionId,
+								this.#providerSessionState,
+								session.providerSessionState,
+							);
+						}
 						// BTW streams to its caller and pane instead of buffering a Task yield.
 						session.setTextOutput("committed");
 						// AgentSession installs its own pre-call hook. Apply the side policy
@@ -18785,6 +18856,54 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!conversationKey) markPerCallContextMessage(sidePrompt);
 		messages.push(sidePrompt);
 		return messages;
+	}
+
+	#snapshotBtwRequest(): EphemeralConversationSnapshot & { wire?: WireTools } {
+		const manager = this.sessionManager;
+		const branch = manager.getBranchView();
+		const reset = branch.findLastIndex(entry => entry.type === "reset_boundary");
+		const request = this.#lastBtwRequest;
+		if (request?.generation === this.#sessionGeneration) {
+			const start = request.leafId === null ? -1 : branch.findIndex(entry => entry.id === request.leafId);
+			if ((request.leafId === null || start !== -1) && start >= reset) {
+				// Inputs emitted at dispatch can be journaled asynchronously, after we recorded the leaf.
+				const lastInput = request.messages.findLast(message => sessionMessagePersistenceKey(message) !== undefined);
+				const lastInputKey = lastInput && sessionMessagePersistenceKey(lastInput);
+				const inputEntry =
+					lastInput &&
+					branch.find(
+						(entry, index) =>
+							index > start &&
+							entry.type === "message" &&
+							sessionMessagePersistenceKey(entry.message) === lastInputKey &&
+							sameMessageContent(entry.message, lastInput),
+					);
+				return {
+					baseMessages: request.messages,
+					wire: request.wire,
+					anchorLeafId: inputEntry?.id ?? request.leafId,
+					requestedAt: request.requestedAt,
+				};
+			}
+		}
+
+		// A reopened branch has no live request snapshot. Its latest response's parent is the saved input boundary.
+		const response = branch.findLast(
+			(entry, index) => index > reset && entry.type === "message" && entry.message.role === "assistant",
+		);
+		if (!response) return { baseMessages: this.messages, anchorLeafId: manager.getLeafId() };
+		const anchorLeafId = response.parentId;
+		const baseMessages =
+			anchorLeafId === null
+				? []
+				: buildSessionContext(manager.getBranch(anchorLeafId), anchorLeafId, undefined, {
+						resolveFrameData: data => manager.resolveFrameData(data),
+					}).messages;
+		return {
+			baseMessages,
+			anchorLeafId,
+			requestedAt: anchorLeafId ? manager.getEntry(anchorLeafId)?.timestamp : undefined,
+		};
 	}
 
 	/**
@@ -20128,6 +20247,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#bash.markSessionTransition(bashTransition);
 			branchTransitioned = true;
 			this.#prunedTerminalFailure = undefined;
+			this.#lastBtwRequest = undefined;
 		} finally {
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}

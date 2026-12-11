@@ -13,7 +13,7 @@ import { keyEvent } from "./helpers/input-harness";
 
 function topic(key: string, turns: readonly EphemeralConversationTurn[] = []): BtwThread {
 	const conversation = new EphemeralConversation({
-		snapshotBaseMessages: () => [],
+		snapshot: () => ({ baseMessages: [] }),
 		checkpoint: { sideSessionId: key, turns },
 		sideSessionId: key,
 		sessionManager: SessionManager.inMemory(process.cwd()),

@@ -2,7 +2,7 @@ import { type AgentMessage, PAUSE_SHUTDOWN_ABORT_REASON } from "@oh-my-pi/pi-age
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "./agent-session";
-import { AGENTS_PAUSED_CUSTOM_TYPE, readAgentsPaused } from "./exit-diagnostics";
+import { AGENTS_PAUSED_CUSTOM_TYPE, readAgentsPaused, recordAgentsContinued } from "./exit-diagnostics";
 import type { ContinuePausedAgentsResult } from "./agent-session-types";
 import { USER_INTERRUPT_LABEL } from "./messages";
 import type { BtwThreadEvent, BtwThreadModelRef, RestoredBtwThread } from "./btw-thread";
@@ -40,7 +40,6 @@ export interface BtwManagerOptions {
 	) => EphemeralConversation;
 	/** Builds durable side capabilities bound to the BTW thread `threadKey`. */
 	createSideOptions?: (threadKey: string) => EphemeralConversationSideOptions;
-	getAnchorLeafId: () => string | null;
 	nextKey: () => string;
 	now: () => number;
 	onChange?: () => void;
@@ -136,7 +135,6 @@ export class BtwManager {
 	readonly #removeSession: BtwManagerOptions["removeSession"];
 	readonly #createConversation: BtwManagerOptions["createConversation"];
 	readonly #createSideOptions: BtwManagerOptions["createSideOptions"];
-	readonly #getAnchorLeafId: BtwManagerOptions["getAnchorLeafId"];
 	readonly #nextKey: BtwManagerOptions["nextKey"];
 	readonly #now: BtwManagerOptions["now"];
 	readonly #onChange: BtwManagerOptions["onChange"];
@@ -144,6 +142,7 @@ export class BtwManager {
 	readonly #childKeys: string[] = [];
 	readonly #preparedPromotions = new Set<string>();
 	readonly #removals = new Map<string, Promise<boolean>>();
+	readonly #stopping = new Map<string, Promise<void>>();
 	readonly #dirtyDrafts = new Set<string>();
 	#activeKey: string | undefined;
 	readonly #subscriptions = new Map<string, () => void>();
@@ -155,7 +154,6 @@ export class BtwManager {
 		this.#removeSession = options.removeSession;
 		this.#createConversation = options.createConversation;
 		this.#createSideOptions = options.createSideOptions;
-		this.#getAnchorLeafId = options.getAnchorLeafId;
 		this.#nextKey = options.nextKey;
 		this.#now = options.now;
 		this.#onChange = options.onChange;
@@ -404,15 +402,40 @@ export class BtwManager {
 	}
 
 	/** Stop only this thread's current work, without creating or disposing its runtime. */
-	async abort(key: string): Promise<void> {
+	abort(key: string): Promise<void> {
+		const stopping = this.#stopping.get(key);
+		if (stopping) return stopping;
 		const thread = this.#threads.get(key);
-		if (!thread) throw new Error(`Unknown BTW thread: ${key}`);
+		if (!thread) return Promise.reject(new Error(`Unknown BTW thread: ${key}`));
+		const operation = this.#stop(thread).finally(() => this.#stopping.delete(key));
+		this.#stopping.set(key, operation);
+		return operation;
+	}
+
+	async #stop(thread: BtwThread): Promise<void> {
+		const manager = thread.conversation.sessionManager;
+		const paused = readAgentsPaused(manager.getBranchView());
+		const session = thread.conversation.session;
 		const request = thread.request;
 		if (request && thread.abortController) {
 			thread.abortController.abort(USER_INTERRUPT_LABEL);
 			await request.settled.promise;
 		} else {
-			await thread.conversation.session?.abort({ reason: USER_INTERRUPT_LABEL });
+			await session?.abort({ reason: USER_INTERRUPT_LABEL });
+		}
+		if (paused) {
+			const cancelled = await manager.appendEntriesAtomically(() => {
+				const current = readAgentsPaused(manager.getBranchView());
+				// Admitting a parked input rewrites its marker without starting a new pause.
+				if (current?.pausedAt !== paused.pausedAt) return;
+				this.#appendEvent({ version: 1, key: thread.key, op: "terminal", error: USER_INTERRUPT_LABEL });
+				recordAgentsContinued(manager, current.agentIds, 0);
+				return true;
+			});
+			if (cancelled) {
+				thread.phase = "error";
+				thread.error = USER_INTERRUPT_LABEL;
+			}
 		}
 		this.#onChange?.();
 	}
@@ -453,7 +476,7 @@ export class BtwManager {
 		const trimmed = input.trim();
 		if (!trimmed && !images?.length) throw new Error("BTW input must not be empty");
 		if (!thread.conversation.frozenContext) {
-			thread.conversation.freeze(this.#getAnchorLeafId());
+			thread.conversation.freeze();
 		}
 		const requestImages = images?.length ? [...images] : undefined;
 		if (!thread.titleExplicit && !thread.started && thread.title === "BTW" && trimmed) {
@@ -562,7 +585,7 @@ export class BtwManager {
 	prepareForPausedExit(): void {
 		for (const thread of this.#threads.values()) {
 			this.persistDraft(thread.key);
-			if (thread.phase !== "running") continue;
+			if (thread.phase !== "running" || this.#stopping.has(thread.key)) continue;
 			const session = thread.conversation.session;
 			const request = thread.request;
 			const pendingPrompt =
@@ -596,11 +619,16 @@ export class BtwManager {
 		const threads = key === undefined ? this.children : this.children.filter(thread => thread.key === key);
 		await Promise.all(
 			threads.map(async thread => {
-				if (!thread.started) return;
 				try {
+					await this.#stopping.get(thread.key);
+					const manager = thread.conversation.sessionManager;
+					if (!readAgentsPaused(manager.getBranchView())) return;
 					const session = await this.session(thread.key);
+					await this.#stopping.get(thread.key);
 					if (!session.hasPausedAgents()) return;
 					const result = await session.continuePausedAgents();
+					if (!result.complete) await this.#stopping.get(thread.key);
+					if (!result.complete && !session.hasPausedAgents()) return;
 					continued += result.continued;
 					skipped.push(...result.skipped.map(detail => `${thread.title}: ${detail}`));
 					complete &&= result.complete;
@@ -625,6 +653,7 @@ export class BtwManager {
 	async dispose(): Promise<void> {
 		this.prepareForPausedExit();
 		try {
+			await Promise.all(this.#stopping.values());
 			await this.#flushEvents?.();
 		} finally {
 			try {
@@ -654,9 +683,13 @@ export class BtwManager {
 		this.#dirtyDrafts.clear();
 		this.#activeKey = undefined;
 		try {
-			await Promise.all(threads.map(thread => thread.conversation.disposeExtensionRuntime()));
+			await Promise.all(this.#stopping.values());
 		} finally {
-			await this.#closeEvents?.();
+			try {
+				await Promise.all(threads.map(thread => thread.conversation.disposeExtensionRuntime()));
+			} finally {
+				await this.#closeEvents?.();
+			}
 		}
 	}
 

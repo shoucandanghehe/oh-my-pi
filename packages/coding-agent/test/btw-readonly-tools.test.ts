@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Context, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -16,6 +17,7 @@ import { GithubTool } from "@oh-my-pi/pi-coding-agent/tools/gh";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 afterEach(() => vi.restoreAllMocks());
@@ -214,12 +216,29 @@ describe("BTW investigation capabilities", () => {
 		});
 	}
 
-	it("only delivers the exact approved summary into Main, even in yolo mode", async () => {
+	it("mounts summary sharing through Bash without running shell code, even in yolo mode", async () => {
 		using temp = TempDir.createSync("@btw-summary-");
 		const auth = createInMemoryAuthStorage();
 		const modelRegistry = new ModelRegistry(auth, path.join(temp.path(), "models.yml"));
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected test model");
+		auth.keys.setRuntime("anthropic", "test-key");
+		const summary = "Reviewed facts\nMain's $status is unchanged.";
+		const side = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "send-summary",
+							name: "bash",
+							arguments: { command: quotePosixArgv(["send_to_main_session", "--summary", summary]) },
+						},
+					],
+				},
+				{ content: ["Sent"] },
+			],
+		});
 		const main = new AgentSession({
 			agent: new Agent({
 				initialState: { model },
@@ -236,29 +255,64 @@ describe("BTW investigation capabilities", () => {
 			sessionManager: SessionManager.inMemory(temp.path()),
 			settings: Settings.isolated({ "tools.approvalMode": "yolo" }),
 			modelRegistry,
+			sideStreamFn: side.stream,
 		});
 		const requests: string[] = [];
 		const conversation = main.createEphemeralConversation("Side topic", undefined, model, {
-			approveSummary: async summary => {
-				requests.push(summary);
-				return summary === "Reviewed facts";
+			approveSummary: async text => {
+				requests.push(text);
+				return text === summary;
 			},
 			sendToMainSession: summary => main.publishBtwSummary({ threadKey: "topic", threadTitle: "Facts", summary }),
 		});
 		try {
 			await conversation.initializeExtensionRuntime();
-			const send = conversation.getTool("send_to_main_session");
-			if (!send) throw new Error("Expected BTW summary tool");
-			await expect(send.execute("denied", { summary: "Do not send" })).rejects.toThrow("did not approve");
+			const bash = conversation.getTool("bash");
+			if (!bash) throw new Error("Expected BTW command transport");
+			expect(conversation.getTool("send_to_main_session")).toBeUndefined();
+			const help = await bash.execute("help", { command: "send_to_main_session --help" });
+			expect(help.content).toEqual([expect.objectContaining({ text: expect.stringContaining("--summary") })]);
+			const output = temp.join("should-not-be-created");
+			const redirection = quotePosixArgv(["send_to_main_session", "--summary", "Do not send"]);
+			await expect(
+				bash.execute("redirect", { command: `${redirection} > ${quotePosixArgv([output])}` }),
+			).rejects.toThrow("only one literal");
+			await expect(bash.execute("chain", { command: `${redirection}; printf hello` })).rejects.toThrow(
+				"only one literal",
+			);
+			expect(await Bun.file(output).exists()).toBe(false);
+			const source = temp.join("summary.txt");
+			await Bun.write(source, "Do not read or send this file");
+			const fileArgument = await bash.execute("file", {
+				command: quotePosixArgv(["send_to_main_session", "--summary", `@${source}`]),
+			});
+			expect(fileArgument).toMatchObject({
+				isError: true,
+				content: [expect.objectContaining({ text: expect.stringContaining("inline") })],
+			});
+			const denied = await bash.execute("denied", { command: redirection });
+			expect(denied).toMatchObject({
+				isError: true,
+				content: [expect.objectContaining({ text: expect.stringContaining("did not approve") })],
+			});
 			expect(main.messages).toEqual([]);
-			await send.execute("approved", { summary: "Reviewed facts" });
+			expect((await conversation.prompt("Send these findings to Main")).replyText).toBe("Sent");
+			const result = side.calls[1]?.context.messages.find(message => message.role === "toolResult");
+			expect(result?.content).toEqual([expect.objectContaining({ text: "Summary sent to the main session." })]);
+			await conversation.session?.settleInFlightMessagePersistence();
+			const recorded = conversation.session?.sessionManager
+				.getBranch()
+				.findLast(entry => entry.type === "message" && entry.message.role === "toolResult");
+			expect(recorded).toMatchObject({
+				message: { details: { toolCommands: [{ tool: "send_to_main_session", mode: "execute", exitCode: 0 }] } },
+			});
 			await main.waitForIdle();
-			expect(requests).toEqual(["Do not send", "Reviewed facts"]);
+			expect(requests).toEqual(["Do not send", summary]);
 			expect(main.messages.filter(message => message.role === "custom")).toEqual([
 				expect.objectContaining({
 					role: "custom",
 					customType: BTW_SUMMARY_MESSAGE_TYPE,
-					details: { summaries: [{ threadKey: "topic", threadTitle: "Facts", summary: "Reviewed facts" }] },
+					details: { summaries: [{ threadKey: "topic", threadTitle: "Facts", summary }] },
 				}),
 			]);
 		} finally {

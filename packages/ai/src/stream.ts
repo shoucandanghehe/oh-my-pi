@@ -1730,6 +1730,7 @@ function mapOptionsForApi<TApi extends Api>(
 		parentSessionId: options?.parentSessionId,
 		cursorRole: options?.cursorRole,
 		parentProviderSessionState: options?.parentProviderSessionState,
+		persistSideRequestControls: options?.persistSideRequestControls,
 		statefulResponses: options?.statefulResponses,
 		minimizeEffort: options?.minimizeEffort,
 		liveSteering: options?.liveSteering,
