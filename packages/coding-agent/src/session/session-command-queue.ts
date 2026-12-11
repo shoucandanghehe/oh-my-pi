@@ -1,6 +1,7 @@
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { type ConversationPosition, continuesConversation } from "../modes/utils/conversation-position";
+import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import type { AgentViewSession } from "./agent-session-handle";
 import type { RestoredQueuedInput, RestoredQueuedMessage } from "./agent-session-types";
 import type { CompactMode } from "./compaction";
@@ -25,6 +26,17 @@ export interface YieldCompaction extends ConversationPosition {
 	audioLinks?: (string | undefined)[];
 	instructions?: string;
 	mode?: CompactMode;
+}
+
+/** A later /compact can still be a held row behind an earlier one. Withdrawing
+ * it also withdraws everything waiting for that compaction, in submission order. */
+export function takeHeldForEdit(
+	messages: CompactionQueuedMessage[],
+	target: CompactionQueuedMessage,
+): CompactionQueuedMessage[] {
+	const index = messages.indexOf(target);
+	if (index < 0) return [];
+	return parseSlashCommand(target.text)?.name === "compact" ? messages.splice(index) : messages.splice(index, 1);
 }
 
 export function queueEntriesForDraft(

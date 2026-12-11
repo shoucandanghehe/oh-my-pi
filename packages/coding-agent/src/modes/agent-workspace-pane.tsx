@@ -30,6 +30,7 @@ import {
 	type CompactionQueuedMessage,
 	queueEntriesForDraft,
 	sessionCommandQueue,
+	takeHeldForEdit,
 } from "../session/session-command-queue";
 import { BUILTIN_SLASH_COMMANDS, lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
@@ -85,7 +86,7 @@ import {
 } from "./view-model/prompt/queue-input";
 import { NativePaneScroll } from "./view-model/prompt/native-pane-scroll";
 import { materializeImageChipLinks } from "./utils/ui-helpers";
-import { conversationPosition } from "./utils/conversation-position";
+import { continuesConversation, conversationPosition } from "./utils/conversation-position";
 
 const MISSING_SESSION_STATUS = "Status unavailable · no live session";
 
@@ -281,8 +282,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 					? [
 							heldEdit(request, () => {
 								if (held.request !== request) return undefined;
-								held.request = undefined;
-								return { text: `/queue ${request.text}` };
+								return takeHeldDraft(session);
 							}),
 						]
 					: [],
@@ -293,13 +293,14 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 				messages: pending.map(message => message.richText ?? message.text),
 				edits: pending.map(message =>
 					heldEdit(message, () => {
-						const index = held.messages.indexOf(message);
-						if (index < 0 || held.drainingMessage === message) return undefined;
-						held.messages.splice(index, 1);
+						if (held.drainingMessage === message) return undefined;
+						const entries = takeHeldForEdit(held.messages, message);
+						if (!entries.length) return undefined;
+						const { text, images, imageLinks } = mergeQueueEntries(entries, 0);
 						return {
-							text: message.mode === "followUp" ? formatQueueShorthand([message.text]) : message.text,
-							images: message.images,
-							links: message.imageLinks,
+							text: message.mode === "followUp" ? formatQueueShorthand([text]) : text,
+							images,
+							links: imageLinks,
 						};
 					}),
 				),
@@ -400,31 +401,80 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		}, hasHeldInput);
 	}
 
-	function restoreHeld(session: AgentViewSession): void {
+	function takeHeldDraft(session: AgentViewSession): AgentWorkspaceDraft | undefined {
 		const { request, messages } = sessionCommandQueue(session).takeForRestore();
 		const entries = request ? [{ text: `/queue ${request.text}` }, ...messages] : messages;
-		if (entries.length) {
-			const { text, images, imageLinks } = mergeQueueEntries(entries, 0);
-			draft.restore({ text, images, links: imageLinks });
-		}
+		if (!entries.length) return undefined;
+		const { text, images, imageLinks } = mergeQueueEntries(entries, 0);
+		return { text, images, links: imageLinks };
+	}
+
+	function restoreHeld(session: AgentViewSession): void {
+		const restored = takeHeldDraft(session);
+		if (restored) draft.restore(restored);
 		updateQueue(session);
+	}
+
+	function watchCompaction(session: AgentViewSession): void {
+		const queue = sessionCommandQueue(session);
+		if (queue.isRunning) return;
+		void queue
+			.run(session, {
+				settleSubmissions: () => submissionTail,
+				hasPendingSubmission: () => preparingAdmissions > 0,
+				isCurrent: () => options.isCurrent() && current() === session,
+				execute: async request => {
+					try {
+						await session.compact(request.instructions, { mode: request.mode });
+					} catch (error) {
+						queue.request = request;
+						throw error;
+					}
+				},
+				flush: () => flushHeld(session),
+				restore: () => restoreHeld(session),
+				changed: () => {
+					updateQueue(session);
+					model.poll();
+				},
+			})
+			.catch(error => {
+				restoreHeld(session);
+				notice(String(error));
+			});
 	}
 
 	function flushHeld(session: AgentViewSession): Promise<void> {
 		const queue = sessionCommandQueue(session);
-		return queue.drain(session, {
-			execute: message =>
-				admit(session, message, undefined, generation, () => {
-					const index = queue.messages.indexOf(message);
-					if (index !== -1) queue.messages.splice(index, 1);
+		return queue
+			.drain(session, {
+				execute: async message => {
+					const command = parseSlashCommand(message.text);
+					if (command?.name === "compact") {
+						const args = parseCompactArgs(command.args);
+						if ("error" in args) throw new Error(args.error);
+						// Only the head can own the yield barrier. The drain stops until it is released.
+						queue.messages.shift();
+						queue.request = { ...conversationPosition(session.sessionManager), text: message.text, ...args };
+						watchCompaction(session);
+						return;
+					}
+					await admit(session, message, undefined, generation, () => {
+						const index = queue.messages.indexOf(message);
+						if (index !== -1) queue.messages.splice(index, 1);
+						updateQueue(session);
+					});
+				},
+				restore: () => restoreHeld(session),
+				changed: () => {
 					updateQueue(session);
-				}),
-			restore: () => restoreHeld(session),
-			changed: () => {
-				updateQueue(session);
-				model.poll();
-			},
-		});
+					model.poll();
+				},
+			})
+			.catch(error => {
+				restoreHeld(session);
+				notice(String(error));
+			});
 	}
 
 	async function send(
@@ -437,22 +487,24 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		let command = parseSlashCommand(text);
 		const queued = command?.name === "queue" ? command.args : parseQueueShorthand(text);
 		let followUps: string[] | undefined;
+		let hasCompact = command?.name === "compact";
 		if (queued !== undefined) {
 			const messages = splitQueuedMessages(queued);
 			if (!messages.length && !images?.length) throw new Error("Usage: /queue <message>");
 			[text = "", ...followUps] = messages;
 			mode = "followUp";
 			command = parseSlashCommand(text);
-			if (
-				messages.some(message => {
-					const name = parseSlashCommand(message)?.name;
-					if (name === "compact" && message === messages[0]) return false;
-					return (
-						name !== undefined && (lookupBuiltinSlashCommand(name) !== undefined || options.knownCommand(message))
-					);
-				})
-			)
-				throw new Error("Only agent messages can be queued in this pane");
+			for (const message of messages) {
+				const parsed = parseSlashCommand(message);
+				if (!parsed) continue;
+				if (parsed.name === "compact") {
+					const args = parseCompactArgs(parsed.args);
+					if ("error" in args) throw new Error(args.error);
+					hasCompact = true;
+				} else if (lookupBuiltinSlashCommand(parsed.name) || options.knownCommand(message)) {
+					throw new Error(`This command cannot be queued in this pane: /${parsed.name}`);
+				}
+			}
 		}
 		if (remote) {
 			if (command || queued !== undefined || images?.length)
@@ -490,58 +542,32 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			} else tree(session);
 			return;
 		}
-		if (command?.name === "compact") {
-			if (!session.compact) throw new Error("Compaction is not available for this agent");
-			if (images?.length) throw new Error("/compact does not accept attachments");
-			const queue = sessionCommandQueue(session);
+		const queue = sessionCommandQueue(session);
+		const held = queue.holdsInput || session.isCompacting;
+		if (hasCompact && !session.compact) throw new Error("Compaction is not available for this agent");
+		if (command?.name === "compact" && images?.length) throw new Error("/compact does not accept attachments");
+		if (command?.name === "compact" && mode === "steer" && !held) {
 			const args = parseCompactArgs(command.args);
 			if ("error" in args) throw new Error(args.error);
-			if (mode === "followUp" || queue.holdsInput) {
-				queue.request = {
-					...conversationPosition(session.sessionManager),
-					text,
-					instructions: args.instructions,
-					mode: args.mode,
-				};
-				for (const followUp of followUps ?? []) queue.messages.push({ text: followUp, mode: "followUp" });
-				updateQueue(session);
-				void queue
-					.run(session, {
-						settleSubmissions: () => submissionTail,
-						hasPendingSubmission: () => preparingAdmissions > 0,
-						isCurrent: () => options.isCurrent() && current() === session,
-						execute: async request => {
-							await session.compact(request.instructions, { mode: request.mode });
-						},
-						flush: () => flushHeld(session),
-						restore: () => restoreHeld(session),
-						changed: () => {
-							updateQueue(session);
-							model.poll();
-						},
-					})
-					.catch(error => {
-						restoreHeld(session);
-						notice(String(error));
-					});
-			} else {
-				queue.origin = conversationPosition(session.sessionManager);
-				try {
-					await session.compact(args.instructions, { mode: args.mode });
-				} finally {
-					await flushHeld(session);
-				}
+			queue.origin = conversationPosition(session.sessionManager);
+			try {
+				await session.compact(args.instructions, { mode: args.mode });
+			} catch (error) {
+				restoreHeld(session);
+				throw error;
 			}
+			await flushHeld(session);
 			return;
 		}
-		if (session.hasPausedAgents()) throw new Error("This agent is paused; run /continue before sending");
-		const queue = sessionCommandQueue(session);
-		if (queue.holdsInput || session.isCompacting) {
+		if (command?.name !== "compact" && session.hasPausedAgents())
+			throw new Error("This agent is paused; run /continue before sending");
+		if (held || hasCompact) {
 			queue.origin ??= conversationPosition(session.sessionManager);
 			queue.messages.push({ text, images, imageLinks: input.links, mode });
 			for (const followUp of followUps ?? []) queue.messages.push({ text: followUp, mode: "followUp" });
 			updateQueue(session);
 			model.poll();
+			if (!held) void flushHeld(session);
 			return;
 		}
 		await admit(session, { text, images, imageLinks: input.links, mode }, followUps, submittedGeneration);
@@ -554,6 +580,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		submittedGeneration = generation,
 		onAdmitted?: () => void,
 	): Promise<void> {
+		const position = conversationPosition(session.sessionManager);
 		const previous = submissionTail;
 		const submission = Promise.withResolvers<void>();
 		submissionTail = submission.promise;
@@ -567,7 +594,11 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 		};
 		sessionCommandQueue(session).trackSubmission(submission.promise);
 		const checkTarget = () => {
-			if (submittedGeneration !== generation || current() !== session)
+			if (
+				submittedGeneration !== generation ||
+				current() !== session ||
+				!continuesConversation(session.sessionManager, position)
+			)
 				throw new Error("The pane's target changed before sending");
 		};
 		try {
@@ -575,6 +606,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			checkTarget();
 			let { text, images } = input;
 			const result = await session.emitInteractiveInput(text, images);
+			if (session.isSessionTransitioning) await session.waitForSessionTransition();
 			checkTarget();
 			if (result?.handled) return;
 			if (result?.text !== undefined) text = result.text.trim();
@@ -814,10 +846,7 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 			const queue = sessionCommandQueue(session);
 			const recoverHeld = () => {
 				if (current() !== session || session.isCompacting || queue.holdsInput || !queue.messages.length) return;
-				void flushHeld(session).catch(error => {
-					restoreHeld(session);
-					notice(String(error));
-				});
+				void flushHeld(session);
 			};
 			onCleanup(
 				session.subscribe(event => {

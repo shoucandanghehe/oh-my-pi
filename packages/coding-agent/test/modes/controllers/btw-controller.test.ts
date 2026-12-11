@@ -1455,6 +1455,21 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(press("shift+up")).toBe(true);
 		await drawn("edit this");
 		expect(draw()).not.toContain("After yield · edit this");
+		send("->\n1. /compact review\n2. held for review");
+		await drawn("After compaction · held for review");
+		let heldAction = "";
+		const heldEdit = dockNode(node => {
+			const actions = node.props().actions;
+			if (!actions || typeof actions !== "object" || !("click" in actions)) return false;
+			if (typeof actions.click !== "string" || !actions.click.includes("/held:")) return false;
+			heldAction = actions.click;
+			return true;
+		});
+		expect(click(heldEdit!, heldAction)).toBe(true);
+		await drawn("/queue /compact review");
+		expect(draw()).toContain("held for review");
+		expect(draw()).not.toContain("After compaction · held for review");
+		expect(draw()).toContain("After yield · keep this");
 		send("/queue /compact inspect");
 		await drawn("Compaction queued · /compact inspect");
 		send("held after compact");

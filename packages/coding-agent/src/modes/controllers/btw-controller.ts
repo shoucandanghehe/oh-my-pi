@@ -37,6 +37,7 @@ import {
 	type CompactionQueuedMessage,
 	queueEntriesForDraft,
 	sessionCommandQueue,
+	takeHeldForEdit,
 } from "../../session/session-command-queue";
 import { lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
@@ -1471,17 +1472,16 @@ export class BtwController {
 		const queue = sessionCommandQueue(session);
 		switch (edit.kind) {
 			case "held": {
-				const index = queue.messages.indexOf(edit.message);
-				if (index < 0 || queue.drainingMessage === edit.message) return;
-				queue.messages.splice(index, 1);
-				this.#restoreThreadDraft(workspace, key, edit.message);
+				if (queue.drainingMessage === edit.message) return;
+				const entries = takeHeldForEdit(queue.messages, edit.message);
+				if (!entries.length) return;
+				this.#restoreThreadDraft(workspace, key, mergeQueueEntries(entries, 0));
 				break;
 			}
 			case "compact":
 				if (queue.request !== edit.request) return;
-				queue.request = undefined;
-				this.#restoreThreadDraft(workspace, key, { text: `/queue ${edit.request.text}` });
-				break;
+				this.#restoreThreadQueue(workspace, key, session);
+				return;
 			case "steering":
 			case "followUp": {
 				const message = session.takeQueuedMessageAt(edit.kind, edit.index, edit.text, edit.id);

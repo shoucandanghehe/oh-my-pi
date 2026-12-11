@@ -16,6 +16,7 @@ import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
+import { takeHeldForEdit } from "../../session/session-command-queue";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
 import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
@@ -1562,10 +1563,10 @@ export class UiHelpers {
 		const session = this.ctx.viewSession;
 		const queued = session.getQueuedMessages();
 		const ids = queued.steering.length || queued.followUp.length ? session.getQueuedMessageEditIds() : undefined;
-		const edit = (id: string, take: () => RestoredQueuedMessage | undefined): QueuedMessageEdit => ({
+		const edit = (id: string, take: () => RestoredQueuedMessage[]): QueuedMessageEdit => ({
 			id: `${session.instanceKey}/${id}`,
 			restore: () => {
-				if (this.ctx.viewSession === session) this.ctx.restoreEditedQueueMessage(take());
+				if (this.ctx.viewSession === session) this.ctx.restoreEditedQueueMessages(take());
 			},
 		});
 		const group = (kind: QueuedMessageGroup["kind"], queue: "steering" | "followUp") => ({
@@ -1573,7 +1574,11 @@ export class UiHelpers {
 			messages: [...(queued.richText?.[queue] ?? queued[queue].map(text => legacyTextToRichText(text)))],
 			edits: queued[queue].map((text, index) => {
 				const id = ids?.[queue][index];
-				return id === undefined ? undefined : edit(id, () => session.takeQueuedMessageAt(queue, index, text, id));
+				if (id === undefined) return undefined;
+				return edit(id, () => {
+					const message = session.takeQueuedMessageAt(queue, index, text, id);
+					return message ? [message] : [];
+				});
 			}),
 		});
 		const steering = group("steering", "steering");
@@ -1601,13 +1606,7 @@ export class UiHelpers {
 			for (const entry of this.ctx.compactionQueuedMessages) {
 				const target = entry.mode === "steer" ? steering : followUp;
 				target.messages.push(entry.richText ?? entry.text);
-				target.edits.push(
-					edit(heldId(entry), () => {
-						const index = this.ctx.compactionQueuedMessages.indexOf(entry);
-						if (index < 0) return undefined;
-						return this.ctx.compactionQueuedMessages.splice(index, 1)[0];
-					}),
-				);
+				target.edits.push(edit(heldId(entry), () => takeHeldForEdit(this.ctx.compactionQueuedMessages, entry)));
 			}
 		}
 		const queue = this.ctx.hud.queue;
