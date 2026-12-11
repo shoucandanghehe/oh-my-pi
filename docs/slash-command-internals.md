@@ -297,8 +297,9 @@ The interrupt key (Esc by default), Enter, Space, or Ctrl+C resumes; Ctrl+C does
 `/btw <question>` asks an independent side question about the transcript being
 viewed: the focused subagent's session when one is focused, otherwise the main
 session. It uses that session's active model and context, including partial
-streaming assistant text. Bare `/btw` opens that view's history, with the newest
-question selected.
+streaming assistant text. In Main's durable workspace, bare `/btw` opens the
+thread pane. Without a workspace, in a focused subagent or as a guest, it opens
+the current view's history with the newest question selected.
 
 In the interactive composer, one leading `?` followed by question text is a
 shortcut for `/btw <question>`. A bare `?` or a draft starting with consecutive
@@ -381,9 +382,9 @@ than a byte-for-byte native provider transcript.
   details. `Right` focuses details, `Left` returns to history.
 - Focused details support scrolling, `Page Up`/`Page Down`, and `Home`/`End`.
   Narrow terminals show one pane at a time.
-- In Tern, the answer is a note in the transcript, after what was on screen when it was
-  asked, instead of the inline panel; it is display-only, never a session message. Clicking
-  the note points the composer at it (role `omp.editor.btw`, a `btw` chip, the note ringed):
+- In Tern, a side answer appears in a transcript note, not a session message.
+  In the history-only view, clicking the note points the composer at it
+  (role `omp.editor.btw`, a `btw` chip, the note ringed):
   plain drafts go to its topic as follow-ups, which answer in the same note, while `/`
   commands and `!`/`$` shell drafts run as usual. `Esc`, the chip, or another click on the
   note points the composer back at the chat without cancelling a running answer. Its `×`
@@ -391,8 +392,12 @@ than a byte-for-byte native provider transcript.
   long press on a phone) offers copy, inject, branch, stop, opening it in history, and
   fold. After a transcript rebuild or resume, the notes asked on the shown branch come back
   folded, each before the first message newer than it.
-- New questions and follow-ups are refused while any BTW request is running.
-  There is no implicit cancellation or queue.
+- In Main's durable workspace, each `/btw <question>` starts a separate thread.
+  The previous answer keeps running. Tern shows both notes; use **Open thread**
+  to continue either one. ANSI shows the newest quick answer inline; earlier
+  answers remain available in the thread pane.
+- The history-only view accepts one question or follow-up at a time. A second
+  submission is refused without cancelling the first or queuing the second.
 - A refused follow-up submission keeps the draft for retry; repeated Enter while
   submission is pending cannot create duplicate requests.
 

@@ -178,7 +178,7 @@ afterEach(async () => {
 	for (const controller of controllers.splice(0)) await controller.dispose();
 });
 
-describe("BtwController under Tern", () => {
+describe("BtwController in Tern and durable workspaces", () => {
 	const harness = useSessionHarness();
 	// A native start repaints whatever still listens for it, settings readers included.
 	beforeAll(async () => {
@@ -292,6 +292,66 @@ describe("BtwController under Tern", () => {
 			started: false,
 		});
 	});
+
+	it.each(["Tern", "ANSI"])(
+		"keeps consecutive %s quick questions independent when the second finishes first",
+		async renderer => {
+			const sessionManager = SessionManager.create(harness.cwd, harness.cwd, undefined, {
+				suppressBreadcrumb: true,
+			});
+			sessionManager.appendMessage({ role: "user", content: "Main anchor", timestamp: 1 });
+			const release = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				responses: [
+					async () => {
+						await release.promise;
+						return { content: ["First answer"] };
+					},
+					{ content: ["Second answer"] },
+				],
+			});
+			const { session } = harness.create({
+				sessionManager,
+				settings: { "title.generator": "tiny" },
+				config: { sideStreamFn: mock.stream },
+			});
+			vi.spyOn(AgentSession.prototype, "generateTitle").mockResolvedValue(null);
+			const ctx = { ...makeCtx(session), sessionManager };
+			const released = vi.spyOn(ctx.terminalActivity, "release");
+			await using _ui = renderer === "Tern" ? await nativeShell(ctx.shell) : undefined;
+			const controller = new BtwController(ctx, { open: async () => false, close() {} });
+			try {
+				expect(await controller.start("First question")).toBe(true);
+				await waitFor(() => mock.calls.length === 1);
+				expect(await controller.start("Second question")).toBe(true);
+				await waitFor(() =>
+					renderer === "Tern"
+						? notesIn(ctx.shell).some(note => note.text().includes("Second answer"))
+						: inlineText(ctx.shell).includes("Second answer"),
+				);
+				expect(mock.calls[0]!.options?.signal?.aborted).toBe(false);
+				release.resolve();
+				await waitFor(() => released.mock.calls.length === 2);
+				if (renderer === "Tern") {
+					const notes = notesIn(ctx.shell);
+					expect(notes).toHaveLength(2);
+					expect(notes[0]!.text()).toContain("First answer");
+					expect(notes[1]!.text()).toContain("Second answer");
+				} else {
+					expect(inlineText(ctx.shell)).toContain("Second answer");
+					expect(inlineText(ctx.shell)).not.toContain("First answer");
+				}
+			} finally {
+				release.resolve();
+				await controller.dispose();
+			}
+			const saved = await BtwSessionStore.readRecords(sessionManager.getArtifactsDir()!, harness.cwd);
+			expect(saved.map(record => record.turns.map(turn => [turn.input, turn.replyText]))).toEqual([
+				[["First question", "First answer"]],
+				[["Second question", "Second answer"]],
+			]);
+		},
+	);
 
 	it("streams a durable quick answer in Main and reopens its saved thread from the card without taking the Main composer", async () => {
 		using temp = TempDir.createSync("@pi-btw-thread-note-");
@@ -444,7 +504,7 @@ describe("BtwController", () => {
 		const { pending, turn } = held();
 		const { controller } = await ask({ turn, question: "First?" });
 		await controller.start("");
-		await controller.start("Second?");
+		expect(await controller.start("Second?")).toBe(false);
 
 		expect(turn).toHaveBeenCalledTimes(1);
 		expect(turn.mock.calls[0]?.[0].signal?.aborted).toBe(false);

@@ -881,10 +881,10 @@ export class BtwController {
 			if (!input && !images?.length) return await this.#openDurable(workspace, this.#quick?.key);
 			const { manager } = workspace;
 			const previous = manager.activeKey;
-			this.#dismissQuick(true);
 			const native = this.ctx.shell.native();
 			const key = this.#createThread(workspace, input, { title, showInMain: native });
 			if (!key) return false;
+			this.#dismissQuick(false);
 			if (this.#pane && previous) manager.select(previous);
 			const panel = native ? undefined : new BtwPanelState(title);
 			const quick: QuickAnswer = { workspace, key, panel };
