@@ -1559,6 +1559,7 @@ function applyCodexRequestControls(
 			? peekCodexProviderSessionState(options.parentProviderSessionState)?.requestControls
 			: providerState.requestControls,
 		options?.forkEffortControls,
+		options?.persistSideRequestControls,
 	);
 	const tools = planTools
 		? planStableOpenAITools(

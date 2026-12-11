@@ -390,8 +390,8 @@ export interface AgentChildOptions {
 	beforeToolCall?: AgentLoopConfig["beforeToolCall"];
 	/** `null` disables the parent's unadvertised-tool resolver in an isolated child. */
 	resolveFallbackTool?: AgentOptions["resolveFallbackTool"] | null;
-	/** Keep the parent's provider tool prefix, then declare any child-only tools. Execution stays child-scoped. */
-	advertiseParentTools?: boolean;
+	/** Inherit the tool prefix at creation (`true`) or from a deferred conversation snapshot. Execution stays child-scoped. */
+	advertiseParentTools?: boolean | (() => WireTools | undefined);
 	afterToolCall?: AgentLoopConfig["afterToolCall"];
 	transformAssistantMessage?: AgentLoopConfig["transformAssistantMessage"];
 	/** Override the execution context when the child has its own host. */
@@ -543,7 +543,7 @@ export class Agent {
 	#intentDescription?: string;
 	#pruneToolDescriptions: boolean;
 	#wireTools?: WireTools;
-	#parentWireTools?: WireTools;
+	#parentWireTools?: () => WireTools | undefined;
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
 	/** Whether text the model writes may become a tool call (`StreamOptions.textToolCalls`); applies from the next request. */
@@ -775,7 +775,10 @@ export class Agent {
 			telemetry: this.#telemetry,
 			sentToolDefinitions: options.advertiseParentTools ? this.copySentToolDefinitions() : undefined,
 		});
-		if (options.advertiseParentTools) child.#parentWireTools = this.#wireTools;
+		if (options.advertiseParentTools) {
+			const wire = this.#wireTools;
+			child.#parentWireTools = options.advertiseParentTools === true ? () => wire : options.advertiseParentTools;
+		}
 		child.setMetadataResolver(provider => this.metadataForProvider(provider));
 		return child;
 	}
@@ -855,7 +858,7 @@ export class Agent {
 
 	/** A side conversation declares its parent's frozen prefix, but executes only its own roster. */
 	#liveToolSpecs(model: Model, options: NormalizeToolsOptions): Tool[] {
-		const parent = this.#parentWireTools;
+		const parent = this.#parentWireTools?.();
 		if (parent && parent.modelKey === wireModelKey(model)) {
 			const names = new Set(parent.tools.map(tool => tool.name));
 			const extra = this.#toolsForModel(model).filter(tool => !names.has(tool.name));
@@ -869,7 +872,7 @@ export class Agent {
 		const model = this.#state.model;
 		if (!model) return undefined;
 		const modelKey = wireModelKey(model);
-		const parent = this.#parentWireTools;
+		const parent = this.#parentWireTools?.();
 		if (parent?.modelKey === modelKey) {
 			const options = {
 				...this.#toolOptions(parent.dialect),
@@ -960,7 +963,7 @@ export class Agent {
 	#wireToolsFor(model: Model): WireTools | undefined {
 		const wire = this.#wireTools;
 		if (wire && wire.modelKey === wireModelKey(model)) return wire;
-		if (this.#parentWireTools && this.#parentWireTools.modelKey === wireModelKey(model)) return this.liveWireTools();
+		if (this.#parentWireTools?.()?.modelKey === wireModelKey(model)) return this.liveWireTools();
 		return undefined;
 	}
 
@@ -2469,6 +2472,7 @@ export class Agent {
 				context.standbyTools = this.#standbyTools;
 				requestWire = { wire: this.#wireToolsFor(syncModel) };
 			},
+			onModelRequest: this.#onModelRequest,
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal) => {
@@ -2496,7 +2500,7 @@ export class Agent {
 			advertisedTools: this.#advertisedTools,
 			// The executor strips a harness `i` whether the pinned head declared it or live tracing is on:
 			// a model can send it either way, and it is never a tool argument unless a schema owns it.
-			intentTracing: (this.#wireTools ?? this.#parentWireTools)?.intentTracing === true || this.#intentTracing,
+			intentTracing: (this.#wireTools ?? this.#parentWireTools?.())?.intentTracing === true || this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,

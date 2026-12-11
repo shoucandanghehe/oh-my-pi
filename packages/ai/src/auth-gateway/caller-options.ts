@@ -90,6 +90,7 @@ const OPTION_TIERS = {
 	parentSessionId: "server",
 	parentProviderSessionState: "server",
 	forkEffortControls: "server",
+	persistSideRequestControls: "server",
 	minimizeEffort: "server",
 	liveSteering: "server",
 	maxInFlightRequests: "server",

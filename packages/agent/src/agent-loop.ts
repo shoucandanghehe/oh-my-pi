@@ -115,6 +115,7 @@ import type {
 	ToolApprovalDecision,
 } from "./types";
 import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, isSoftToolRequirement } from "./types";
+import type { WireTools } from "./wire-tools";
 
 /**
  * What one call does, as later calls of its batch see it ({@link EarlierToolCall.effect}): the tool's declared
@@ -2162,6 +2163,7 @@ async function emitHarmonyAudit(
 interface PreparedProviderCall extends Pick<AgentLoopConfig, "reasoning" | "disableReasoning"> {
 	model: Model;
 	context: Context;
+	wire: WireTools | undefined;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
@@ -2346,7 +2348,7 @@ async function prepareProviderCall(
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
 	laps?.lap("finishContextMs");
-	return { model, context: llmContext, reasoning, disableReasoning, promptToolWireTools, ownedDialect, laps };
+	return { model, context: llmContext, wire, reasoning, disableReasoning, promptToolWireTools, ownedDialect, laps };
 }
 
 /**
@@ -2528,7 +2530,7 @@ async function streamAssistantResponse(
 				throw PAUSE_SHUTDOWN_ABORT_REASON;
 			}
 			onProviderStart?.();
-			config.onModelRequest?.(context.messages);
+			config.onModelRequest?.(context.messages, providerCall.wire);
 			config.onModelCallDispatch?.(llmContext);
 			let response = await streamFunction(model, llmContext, {
 				...config,
