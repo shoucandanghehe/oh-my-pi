@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import { Effort } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type AnsiWorkspace, createSurface, jsx, type PresentedFrame, startHost } from "@oh-my-pi/pi-tui";
 import { NativeSurfaces, TspConnection } from "@oh-my-pi/pi-tui/native/index";
@@ -562,6 +563,47 @@ test("a pane drains held input after compaction and keeps the next row editable 
 		gate.resolve();
 		promptGate.resolve();
 		pane.close();
+	}
+});
+
+test("Shift+Tab leaves the Agent pane's effort unchanged", async () => {
+	const settings = Settings.isolated({});
+	const auth = createInMemoryAuthStorage();
+	const agent = new Agent({ initialState: { model: getBundledModel("openai", "gpt-5")! } });
+	const session = new AgentSession({
+		agent,
+		sessionManager: SessionManager.inMemory(),
+		settings,
+		modelRegistry: new ModelRegistry(auth, undefined, { ignoreLocalModelConfig: true }),
+	});
+	const registry = new AgentRegistry();
+	registry.register({ id: "effort", displayName: "effort", kind: "sub", status: "idle", session });
+	try {
+		const pane = await display(nativeSupports =>
+			mountAgentWorkspacePane({
+				agentId: "effort",
+				close: () => {},
+				rows: () => 32,
+				columns: () => 80,
+				nativeSupports,
+				registry,
+				lifecycle: { ensureLive: async () => session },
+				settings,
+				draft: new AgentPaneDraft(),
+				isCurrent: () => true,
+				knownCommand: () => false,
+			}),
+		);
+		try {
+			session.setThinkingLevel(Effort.High);
+			pane.press("shift+tab");
+			expect(session.thinkingLevel).toBe(Effort.High);
+		} finally {
+			pane.close();
+		}
+	} finally {
+		await session.dispose();
+		auth.close();
 	}
 });
 

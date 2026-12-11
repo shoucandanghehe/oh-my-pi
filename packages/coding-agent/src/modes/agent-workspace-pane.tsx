@@ -738,10 +738,6 @@ export function mountAgentWorkspacePane(options: AgentPaneOptions): AgentWorkspa
 				.catch(error => notice(String(error)));
 			return true;
 		}
-		if (keybindings.matches(key, "app.thinking.cycle")) {
-			current()?.cycleThinkingLevel();
-			return true;
-		}
 		return scrollEmptyTranscript(key);
 	};
 
