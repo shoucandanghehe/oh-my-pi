@@ -1,0 +1,1 @@
+Run one literal BTW command: `send_to_main_session --summary 'summary text'`. Use `send_to_main_session --help` for its arguments. Pass the summary inline. The user MUST approve the exact text before delivery. General shell execution is unavailable.

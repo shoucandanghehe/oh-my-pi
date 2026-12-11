@@ -18,7 +18,7 @@ function thread(key: string, title: string, prompt?: string) {
 		turns.push({ input: prompt, timestamp: 1, replyText, assistantMessage: createAssistantMessage(replyText) });
 	}
 	const conversation = new EphemeralConversation({
-		snapshotBaseMessages: () => [],
+		snapshot: () => ({ baseMessages: [] }),
 		checkpoint: { sideSessionId: key, turns },
 		sideSessionId: key,
 		sessionManager: SessionManager.inMemory(process.cwd()),

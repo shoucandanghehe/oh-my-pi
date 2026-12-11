@@ -43,8 +43,12 @@
 
 import { logger } from "@oh-my-pi/pi-utils";
 import { clearAnthropicFastModeFallback, resetAnthropicAccountState } from "./providers/anthropic-state";
+import { getCodexProviderSessionState } from "./providers/openai-codex-state";
+import type { OpenAIRequestControlState } from "./providers/openai-configuration-update";
+import { getOpenAIResponsesProviderSessionState } from "./providers/openai-responses";
 import { resetOpenAIResponsesAccountScopedState } from "./providers/openai-responses-state";
-import type { ProviderSessionState, ServerManagedContextQuery } from "./types";
+import { normalizeOpenAIPromptCacheKey } from "./providers/openai-shared";
+import type { Model, ProviderSessionState, ServerManagedContextQuery } from "./types";
 
 /**
  * Reset the account-dependent lessons in `states`, keeping everything a
@@ -76,4 +80,35 @@ export function providerManagesServerContext(
 		}
 	}
 	return false;
+}
+
+/** Copy the parent's wire-prefix controls; the child owns its own response chains and transports. */
+export function inheritOpenAIRequestControls(
+	model: Model,
+	parentSessionId: string,
+	parent: Map<string, ProviderSessionState>,
+	child: Map<string, ProviderSessionState>,
+): void {
+	const id = normalizeOpenAIPromptCacheKey(parentSessionId);
+	if (!id || !parent.size) return;
+	const copy = <T extends OpenAIRequestControlState<string, unknown>>(
+		source: Map<string, T> | undefined,
+		destination: () => Map<string, T> | undefined,
+	): void => {
+		for (const [key, controls] of source ?? []) {
+			if (controls.sessionId === id) destination()?.set(key, structuredClone(controls));
+		}
+	};
+	if (model.api === "openai-codex-responses") {
+		copy(
+			getCodexProviderSessionState(parent)?.requestControls,
+			() => getCodexProviderSessionState(child)?.requestControls,
+		);
+	} else if (model.api === "openai-responses") {
+		const responses = model as Model<"openai-responses">;
+		copy(
+			getOpenAIResponsesProviderSessionState(responses, parent)?.requestControls,
+			() => getOpenAIResponsesProviderSessionState(responses, child)?.requestControls,
+		);
+	}
 }

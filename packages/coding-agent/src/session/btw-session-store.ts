@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { type FileLockHandle, isEnoent, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
+import { type FileLockHandle, isEnoent, logger, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { BtwThreadEvent, RestoredBtwThread } from "./btw-thread";
 import { projectBtwConversation } from "./ephemeral-conversation";
@@ -10,7 +10,10 @@ import {
 	createInterruptedToolResults,
 	hasRestorableTurn,
 	readAgentsPaused,
+	readSessionExit,
+	recordAgentsContinued,
 } from "./exit-diagnostics";
+import { USER_INTERRUPT_LABEL } from "./messages";
 import { SessionManager } from "./session-manager";
 
 const BTW_THREAD_METADATA = "btw:thread";
@@ -123,9 +126,45 @@ function threadMetadata(manager: SessionManager): ThreadMetadata | undefined {
 	return metadata;
 }
 
+/** A continuation may replace its ancestors in the view only if it retained their journal entries. */
+function continuationChain(managers: readonly SessionManager[]): SessionManager[] | undefined {
+	if (managers.length === 1) return [managers[0]];
+	const byId = new Map(managers.map(manager => [manager.getSessionId(), manager]));
+	const parents = new Set(managers.map(manager => manager.getHeader()?.continuationOf));
+	const tips = managers.filter(manager => !parents.has(manager.getSessionId()));
+	if (tips.length !== 1 || byId.size !== managers.length) return undefined;
+	const tip = tips[0];
+	const entries = tip.getEntriesView();
+	const chain = [tip];
+	let current = tip;
+	for (;;) {
+		const parentId = current.getHeader()?.continuationOf;
+		const parent = parentId === undefined ? undefined : byId.get(parentId);
+		if (!parent) break;
+		if (chain.length === managers.length) return undefined;
+		const prior = parent.getEntriesView();
+		let shared = 0;
+		while (shared < prior.length && Bun.deepEquals(prior[shared], entries[shared])) shared++;
+		// The former owner may have exited after the continuation copied its journal.
+		for (let i = shared; i < prior.length; i++) {
+			const exit = readSessionExit(prior[i]!);
+			if (exit?.kind !== "normal" || exit.pendingToolCalls?.length) return undefined;
+		}
+		chain.push(parent);
+		current = parent;
+	}
+	return chain.length === managers.length ? chain.reverse() : undefined;
+}
+
+interface ThreadJournal {
+	manager: SessionManager;
+	create: CreateEvent;
+}
+
 /** Standard session journals own BTW history; these events only record thread presentation and membership. */
 export class BtwSessionStore {
 	readonly #managers = new Map<string, SessionManager>();
+	readonly #conflicts: string[] = [];
 	readonly #cwd: string;
 	readonly #directory: string | undefined;
 	#lease: FileLockHandle | undefined;
@@ -163,7 +202,11 @@ export class BtwSessionStore {
 		}
 	}
 
-	async #loadManagers(): Promise<void> {
+	get conflicts(): readonly string[] {
+		return this.#conflicts;
+	}
+
+	async *#readJournals(): AsyncGenerator<ThreadJournal> {
 		if (!this.#directory) return;
 		let names: string[];
 		try {
@@ -178,17 +221,43 @@ export class BtwSessionStore {
 				suppressBreadcrumb: true,
 				throwIfMissing: true,
 			});
-			const metadata = threadMetadata(manager);
-			if (!metadata) {
-				await manager.close();
-				continue;
+			let create: CreateEvent | undefined;
+			try {
+				create = threadMetadata(manager)?.create;
+			} finally {
+				if (!create) await manager.close();
 			}
-			const key = metadata.create.key;
-			if (this.#managers.has(key)) {
-				await manager.close();
-				throw new Error(`Duplicate BTW session: ${key}`);
+			if (create) yield { manager, create };
+		}
+	}
+
+	async #loadManagers(): Promise<void> {
+		const groups = new Map<string, ThreadJournal[]>();
+		try {
+			for await (const journal of this.#readJournals()) {
+				const { key } = journal.create;
+				const group = groups.get(key);
+				if (group) group.push(journal);
+				else groups.set(key, [journal]);
 			}
-			this.#managers.set(key, manager);
+			for (const [key, group] of groups) {
+				const manager = continuationChain(group.map(journal => journal.manager))?.at(-1);
+				if (manager) {
+					this.#managers.set(key, manager);
+					continue;
+				}
+				const message = `Conflicting BTW journals for "${group[0].create.title}" (${key}); all copies were kept.`;
+				this.#conflicts.push(message);
+				logger.warn(message, { files: group.map(journal => journal.manager.getSessionFile()) });
+			}
+		} finally {
+			await Promise.all(
+				[...groups.values()].flatMap(group =>
+					group
+						.filter(({ create, manager }) => this.#managers.get(create.key) !== manager)
+						.map(({ manager }) => manager.close()),
+				),
+			);
 		}
 	}
 
@@ -197,7 +266,27 @@ export class BtwSessionStore {
 			const metadata = threadMetadata(manager);
 			const request = metadata?.request;
 			const branch = manager.getBranch();
-			if (!request || metadata?.removed || readAgentsPaused(branch)) continue;
+			if (metadata?.removed) continue;
+			const paused = readAgentsPaused(branch);
+			if (paused) {
+				for (let i = branch.length - 1; i >= 0; i--) {
+					const entry = branch[i];
+					if (entry.id === paused.markerId) break;
+					if (entry.type !== "custom" || entry.customType !== BTW_THREAD_METADATA) continue;
+					const event = eventSchema(entry.data);
+					if (event instanceof type.errors || event.key !== key) continue;
+					if (event.op === "request") break;
+					if (event.op === "terminal") {
+						if (event.error === USER_INTERRUPT_LABEL) {
+							recordAgentsContinued(manager, paused.agentIds, 0);
+							await manager.flush();
+						}
+						break;
+					}
+				}
+				continue;
+			}
+			if (!request) continue;
 			const requestIndex = branch.findIndex(entry => entry.id === request.entryId);
 			if (requestIndex < 0) continue;
 			const recorded = branch
@@ -310,7 +399,52 @@ export class BtwSessionStore {
 		const manager = this.#managers.get(key);
 		if (!manager) return;
 		const file = manager.getSessionFile();
-		if (file) await manager.dropSession(file);
+		if (file && manager.getHeader()?.continuationOf !== undefined) {
+			// Remove superseded copies first: if a delete fails, the complete journal stays discoverable.
+			const copies: SessionManager[] = [];
+			const releases: (() => void)[] = [];
+			try {
+				for await (const journal of this.#readJournals()) {
+					if (journal.create.key === key) copies.push(journal.manager);
+					else await journal.manager.close();
+				}
+				if (continuationChain(copies)?.at(-1)?.getSessionFile() !== file)
+					throw new Error(`BTW journals changed or diverged for ${key}; no history was deleted`);
+				const storage = manager.getStorage();
+				for (const copy of copies) {
+					const candidate = copy.getSessionFile()!;
+					const release = storage.claimSession?.(copy.getSessionId(), candidate);
+					if (!release) throw new Error(`BTW journal is open or replaced: ${path.basename(candidate)}`);
+					releases.push(release);
+				}
+				// Acquiring the leases can race the last write of an owner that just exited.
+				for (let i = 0; i < copies.length; i++) {
+					const copy = copies[i];
+					const candidate = copy.getSessionFile()!;
+					const fresh = await SessionManager.open(candidate, copy.getSessionDir(), undefined, {
+						throwIfMissing: true,
+						suppressBreadcrumb: true,
+					});
+					copies[i] = fresh;
+					await copy.close();
+					if (fresh.getSessionId() !== copy.getSessionId())
+						throw new Error(`BTW journal was replaced: ${path.basename(candidate)}`);
+				}
+				const chain = continuationChain(copies);
+				if (!chain || chain.at(-1)?.getSessionFile() !== file)
+					throw new Error(`BTW journals changed or diverged for ${key}; no history was deleted`);
+				for (const copy of chain.slice(0, -1)) await copy.dropSession(copy.getSessionFile()!);
+				await manager.dropSession(file);
+			} finally {
+				try {
+					await Promise.all(copies.map(copy => copy.close()));
+				} finally {
+					for (const release of releases) release();
+				}
+			}
+		} else if (file) {
+			await manager.dropSession(file);
+		}
 		this.#managers.delete(key);
 	}
 

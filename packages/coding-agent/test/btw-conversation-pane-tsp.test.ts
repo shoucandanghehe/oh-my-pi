@@ -16,7 +16,7 @@ const TEXT_MIME = Buffer.from("text/plain").toString("base64");
 
 function topic(key: string, cwd: string): BtwThread {
 	const conversation = new EphemeralConversation({
-		snapshotBaseMessages: () => [],
+		snapshot: () => ({ baseMessages: [] }),
 		sideSessionId: key,
 		sessionManager: SessionManager.inMemory(cwd),
 		async createSession() {

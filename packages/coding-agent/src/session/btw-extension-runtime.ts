@@ -1,9 +1,12 @@
 import type { Agent, AgentTool, AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { type } from "@oh-my-pi/omptype";
+import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
+import { createToolCommandHandler } from "../exec/tool-command-host";
+import { ToolCliUsageError } from "../exec/tool-cli";
 import { bindPreparedExtensions } from "../extensibility/extensions/loader";
 import { ExtensionRunner } from "../extensibility/extensions/runner";
 import type { ExtensionUIContext, PreparedExtension, ToolInfo } from "../extensibility/extensions/types";
@@ -14,10 +17,14 @@ import { runExtensionCompact, runExtensionSetModel } from "../extensibility/exte
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { SessionManager } from "./session-manager";
 
+import type { ToolSession } from "../tools";
+import type { ToolCommandDispatch } from "../tools/tool-commands";
+import btwCommandBashDescription from "../prompts/tools/btw-command-bash.md" with { type: "text" };
 import sendToMainSessionDescription from "../prompts/tools/send-to-main-session.md" with { type: "text" };
 import { isBtwInvestigationTool, isBtwReadOnlyToolCall } from "./session-tools";
 
 const sendToMainSessionParameters = type({ summary: "string > 0" });
+const btwCommandBashParameters = type({ command: "string" });
 
 function unsupported(action: string): never {
 	throw new Error(`BTW extension host does not support ${action}`);
@@ -141,6 +148,7 @@ export class BtwExtensionRuntime {
 					label: "Send to Main Session",
 					description: sendToMainSessionDescription,
 					parameters: sendToMainSessionParameters,
+					approval: "write",
 					intent: "omit",
 					async execute(_id, { summary }, signal) {
 						signal?.throwIfAborted();
@@ -156,11 +164,58 @@ export class BtwExtensionRuntime {
 					},
 				}
 			: undefined;
-		if (summaryTool) tools.push(summaryTool);
+		let bash: AgentTool<typeof btwCommandBashParameters, { toolCommands: ToolCommandDispatch[] }> | undefined;
+		if (summaryTool) {
+			const { name } = summaryTool;
+			const names = new Set([name]);
+			const commandSession: ToolSession = {
+				cwd: options.cwd,
+				settings,
+				hasUI: false,
+				getSessionFile: () => sessionManager.getSessionFile() ?? null,
+				getSessionSpawns: () => sessionManager.getSessionId(),
+				isToolActive: command => command === "bash",
+				toolCommands: {
+					tools: new Map([[name, summaryTool]]),
+					builtInNames: names,
+					mountedNames: names,
+					isActive: () => false,
+				},
+			};
+			bash = {
+				name: "bash",
+				label: "Bash",
+				description: btwCommandBashDescription,
+				parameters: btwCommandBashParameters,
+				approval: "read",
+				async execute(toolCallId, { command }, signal, _onUpdate, context) {
+					const invocation = analyzeBashApproval(command, "bash").single;
+					if (!invocation?.strictlyLiteral || invocation.assignNames.length || invocation.argv[0] !== name) {
+						throw new ToolCliUsageError(`BTW Bash accepts only one literal ${name} command.`);
+					}
+					const toolCommands: ToolCommandDispatch[] = [];
+					const dispatch = createToolCommandHandler({
+						session: commandSession,
+						toolCallId,
+						signal,
+						context,
+						readSource: async () => {
+							throw new ToolCliUsageError("Pass the summary as an inline argument in BTW.");
+						},
+						onDispatch: entry => toolCommands.push(entry),
+					});
+					const result = await dispatch({ name, argv: invocation.argv.slice(1), cwd: options.cwd, stdin: "" });
+					return {
+						content: [{ type: "text", text: (result.stdout + result.stderr).trimEnd() }],
+						details: { toolCommands },
+						isError: result.exitCode !== 0,
+					};
+				},
+			};
+			tools.push(bash);
+		}
 		const permits = (tool: AgentTool, args: Record<string, unknown>): boolean =>
-			tool === summaryTool
-				? approveSummary !== undefined || approvalUI !== undefined
-				: isBtwReadOnlyToolCall(tool, args);
+			tool === bash || isBtwReadOnlyToolCall(tool, args);
 		const side = new BtwExtensionRuntime(
 			runner,
 			agent,
