@@ -8609,8 +8609,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		host.replayHistory();
 	}
 
-	restoreEditedQueueMessage(message: RestoredQueuedMessage | undefined): void {
-		this.#inputController.restoreEditedQueueMessage(message);
+	restoreEditedQueueMessages(messages: RestoredQueuedMessage[]): void {
+		this.#inputController.restoreEditedQueueMessages(messages);
 	}
 
 	restoreCompactionQueueToEditor(status?: string): void {
