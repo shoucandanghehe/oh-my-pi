@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
@@ -114,10 +115,12 @@ function workspaceAgent(
 		parkedFile?: string;
 		showHub?: () => void;
 		nativeScroll?: boolean;
+		onInput?: (text: string) => Promise<void>;
 	} = {},
 ) {
 	const draft = new AgentPaneDraft();
 	const prompts: { text: string; options?: PromptOptions }[] = [];
+	const deliveries: string[] = [];
 	const copied: string[] = [];
 	const messages: AgentMessage[] = [{ role: "user", content: `transcript for ${id}`, timestamp: 0 }];
 	if (options.assistant) messages.push(options.assistant);
@@ -177,13 +180,14 @@ function workspaceAgent(
 			getCwd: () => manager.getCwd(),
 			putBlob: manager.putBlob.bind(manager),
 			getUsageStatistics: () => ({ input: 1_234, output: 766, cacheRead: 0, cacheWrite: 0, cost: 2.5 }),
+			getAssistantCacheStatistics: () => manager.getAssistantCacheStatistics(),
 			getForkBaseline: () => undefined,
 			getSessionName: () => undefined,
 			getSessionId: () => id,
-			getLeafId: () => "leaf",
+			getLeafId: () => (navigated === "previous" ? null : "leaf"),
 			getCompactionCount: () => 0,
 			getTree: () => roots,
-			getBranch: () => roots[0]!.children.map(node => node.entry),
+			getBranch: () => (navigated === "previous" ? [] : roots[0]!.children.map(node => node.entry)),
 		},
 		hasPausedAgents: () => false,
 		get hasInterruptibleInput() {
@@ -196,7 +200,7 @@ function workspaceAgent(
 		getAsyncJobSnapshot: () => null,
 		getContextUsage: () => ({ tokens: 2_500, contextWindow: 10_000, percent: 25 }),
 		prewarmModelConnection: () => {},
-		emitInteractiveInput: async () => undefined,
+		emitInteractiveInput: async (text: string) => options.onInput?.(text),
 		get isStreaming() {
 			return state.streamMessage !== null || claimed.length > 0;
 		},
@@ -251,6 +255,7 @@ function workspaceAgent(
 		activeToolStreamUpdates: () => [],
 		async prompt(text: string, options?: PromptOptions) {
 			prompts.push({ text, options });
+			deliveries.push(text);
 			options?.onPromptAdmitted?.();
 			prompted.resolve();
 			await promptGate;
@@ -262,6 +267,7 @@ function workspaceAgent(
 		},
 		async compact(instructions?: string, options?: { mode?: string }) {
 			compacted = { instructions, mode: options?.mode };
+			deliveries.push(`/compact ${instructions}`);
 			compactionStarted.resolve();
 			await compactionGate;
 		},
@@ -313,6 +319,7 @@ function workspaceAgent(
 		messages,
 		mountSurface,
 		prompts,
+		deliveries,
 		settings,
 		copied,
 		setStatus(key: string, text: string) {
@@ -527,6 +534,174 @@ test("the native agent pane keeps its displayed reply nodes when a streamed turn
 		expect(pane.doc.nodes.get(thinking.id)?.p.collapsed).toBe(false);
 		expect(JSON.stringify(pane.doc.tree(nodes[1]!.id))).toContain("After the tool, finished");
 	} finally {
+		pane.close();
+	}
+});
+
+test("rewinding an Agent while its input hook runs restores the submitted draft instead of sending on the new branch", async () => {
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const agent = workspaceAgent("rewound", {
+		onInput: async () => {
+			started.resolve();
+			await release.promise;
+		},
+	});
+	const pane = await agent.mount();
+	try {
+		pane.type("earlier request");
+		pane.press("enter");
+		await started.promise;
+		pane.type("/tree");
+		pane.press("enter");
+		await admit();
+		pane.refresh();
+		pane.press("up");
+		pane.press("enter");
+		await admit();
+		expect(agent.treeJump).toBe("previous");
+		release.resolve();
+		await setImmediate();
+		pane.refresh();
+		expect(agent.deliveries).toEqual([]);
+		expect(pane.doc.nodes.get(pane.doc.focus!)?.p.text).toBe("earlier request\n\nrestored rewound");
+	} finally {
+		release.resolve();
+		pane.close();
+	}
+});
+
+test("editing the Agent compaction barrier returns dependent input rather than silently sending it", async () => {
+	const agent = workspaceAgent("withdrawing");
+	const idle = Promise.withResolvers<void>();
+	agent.holdIdle(idle.promise);
+	const pane = await agent.mount();
+	try {
+		pane.type("->\n1. /compact keep context\n2. after compaction");
+		pane.press("enter");
+		await setImmediate();
+		pane.type("draft");
+		pane.act("queue.edit");
+		idle.resolve();
+		await setImmediate();
+		pane.refresh();
+		expect(agent.deliveries).toEqual([]);
+		expect(pane.doc.nodes.get(pane.doc.focus!)?.p.text).toBe(
+			"/queue /compact keep context\n\nafter compaction\n\ndraft",
+		);
+	} finally {
+		idle.resolve();
+		pane.close();
+	}
+});
+
+test("an Agent preserves the message between two queued compactions", async () => {
+	const agent = workspaceAgent("ordered compactions");
+	const idle = Promise.withResolvers<void>();
+	agent.holdIdle(idle.promise);
+	const pane = await agent.mount();
+	try {
+		for (const text of ["/queue /compact alpha", "between", "/queue /compact omega"]) {
+			pane.type(text);
+			pane.press("enter");
+			await admit();
+		}
+		expect(agent.deliveries).toEqual([]);
+		idle.resolve();
+		await setImmediate();
+		expect(agent.deliveries).toEqual(["/compact alpha", "between", "/compact omega"]);
+	} finally {
+		idle.resolve();
+		pane.close();
+	}
+});
+
+test("an Agent runs middle and trailing compactions in a numbered list at their own yield points", async () => {
+	const agent = workspaceAgent("mixed");
+	const idle = Promise.withResolvers<void>();
+	agent.holdIdle(idle.promise);
+	const pane = await agent.mount();
+	try {
+		pane.type("->\n1. collect data\n2. /compact keep results\n3. explain data\n4. /compact soft keep explanation");
+		pane.press("enter");
+		await setImmediate();
+		expect(agent.deliveries).toEqual(["collect data"]);
+		idle.resolve();
+		await setImmediate();
+		expect(agent.deliveries).toEqual([
+			"collect data",
+			"/compact keep results",
+			"explain data",
+			"/compact keep explanation",
+		]);
+		expect(agent.compaction?.mode).toBe("soft");
+		expect(agent.prompts.map(prompt => prompt.options?.streamingBehavior)).toEqual(["followUp", "followUp"]);
+	} finally {
+		idle.resolve();
+		pane.close();
+	}
+});
+
+test("a Main command rejects the entire Agent list before the first message runs", async () => {
+	const agent = workspaceAgent("restricted");
+	const pane = await agent.mount();
+	try {
+		const text = "->\n1. collect\n2. /compact keep results\n3. /settings";
+		pane.type(text);
+		pane.press("enter");
+		await setImmediate();
+		pane.refresh();
+		expect(agent.deliveries).toEqual([]);
+		expect(pane.doc.nodes.get(pane.doc.focus!)?.p.text).toBe(text);
+	} finally {
+		pane.close();
+	}
+});
+
+test("editing a trailing compaction and stopping restores all undelivered Agent input ahead of the draft", async () => {
+	const agent = workspaceAgent("stopped");
+	const idle = Promise.withResolvers<void>();
+	agent.holdIdle(idle.promise);
+	const pane = await agent.mount();
+	try {
+		pane.type("->\n1. /compact alpha\n2. between\n3. /compact omega");
+		pane.press("enter");
+		await setImmediate();
+		pane.type("draft");
+		pane.press("alt+up");
+		expect(pane.doc.nodes.get(pane.doc.focus!)?.p.text).toBe("=> /compact omega\n\ndraft");
+		pane.press("escape");
+		idle.resolve();
+		await setImmediate();
+		pane.refresh();
+		expect(agent.deliveries).toEqual([]);
+		expect(pane.doc.nodes.get(pane.doc.focus!)?.p.text).toBe(
+			"/compact alpha\n\nbetween\n\n=> /compact omega\n\ndraft",
+		);
+	} finally {
+		idle.resolve();
+		pane.close();
+	}
+});
+
+test("a failed Agent compaction returns the failed request and unsent tail but not the admitted prefix", async () => {
+	const agent = workspaceAgent("failed");
+	const gate = Promise.withResolvers<void>();
+	agent.holdCompaction(gate.promise);
+	const pane = await agent.mount();
+	try {
+		pane.type("->\n1. collect\n2. /compact keep results\n3. explain");
+		pane.press("enter");
+		await setImmediate();
+		expect(agent.deliveries).toEqual(["collect", "/compact keep results"]);
+		pane.type("draft");
+		gate.reject(new Error("compaction failed"));
+		await setImmediate();
+		pane.refresh();
+		expect(agent.deliveries).toEqual(["collect", "/compact keep results"]);
+		expect(pane.doc.nodes.get(pane.doc.focus!)?.p.text).toBe("/queue /compact keep results\n\nexplain\n\ndraft");
+	} finally {
+		gate.resolve();
 		pane.close();
 	}
 });

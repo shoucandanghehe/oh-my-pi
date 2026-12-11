@@ -76,8 +76,7 @@ function contextFor(session: AgentSession, compactionQueuedMessages: CompactionQ
 		keybindings: { keysFor: () => ["alt+up"] },
 		hud: { queue },
 		restoreCompactionQueueToEditor: (status?: string) => input.restoreCompactionQueueToEditor(status),
-		restoreEditedQueueMessage: (message: RestoredQueuedMessage | undefined) =>
-			input.restoreEditedQueueMessage(message),
+		restoreEditedQueueMessages: (messages: RestoredQueuedMessage[]) => input.restoreEditedQueueMessages(messages),
 		updatePendingMessagesDisplay: () => helpers.updatePendingMessagesDisplay(),
 		showStatus: () => {},
 	} as unknown as InteractiveModeContext;
@@ -214,6 +213,20 @@ describe("UiHelpers.updatePendingMessagesDisplay", () => {
 		expect(ctx.yieldCompaction).toBeUndefined();
 		expect(ctx.compactionQueuedMessages).toEqual([]);
 		expect(band.rows()).toEqual([]);
+	});
+
+	it("editing a later compaction keeps the earlier batch queued and restores only the dependent suffix", async () => {
+		const { ctx, queue } = contextFor(fixture.session, [
+			{ text: "before", mode: "followUp" },
+			{ text: "/compact second", mode: "followUp" },
+			{ text: "after", mode: "followUp" },
+		]);
+		ctx.yieldCompaction = { sessionId: "main", leafId: null, text: "/compact first" };
+		ctx.updatePendingMessagesDisplay();
+		using band = await mountBand(queue);
+		band.edit(2)!();
+		expect(band.rows()).toEqual(["Compaction queued · /compact first", "before"]);
+		expect(ctx.composer.expandedText()).toBe("/compact second\n\nafter");
 	});
 
 	it("Edit in a focused worker takes only that mirror's pending row, not a live steer or Main input", async () => {

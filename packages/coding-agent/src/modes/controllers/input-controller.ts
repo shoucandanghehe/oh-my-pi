@@ -2819,24 +2819,30 @@ export class InputController {
 			this.ctx.showStatus("No queued messages to restore");
 			return;
 		}
-		this.#restoreOneQueueMessage(popped, this.#restoresAsQueued(popped));
+		this.#restoreQueueSelection([popped], this.#restoresAsQueued(popped));
 		this.ctx.showStatus("Restored last queued message to editor", feedback.state);
 	}
 
-	restoreEditedQueueMessage(message: RestoredQueuedMessage | undefined): void {
-		if (!message) {
+	restoreEditedQueueMessages(messages: RestoredQueuedMessage[]): void {
+		if (!messages.length) {
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showStatus("Queued message is no longer available to edit");
 			return;
 		}
-		this.#restoreOneQueueMessage(message);
-		this.ctx.showStatus("Restored queued message to editor");
+		this.#restoreQueueSelection(messages);
+		this.ctx.showStatus(
+			messages.length === 1
+				? "Restored queued message to editor"
+				: "Restored queued compaction and held input to editor",
+		);
 	}
 
-	#restoreOneQueueMessage(message: RestoredQueuedMessage, queued = false): void {
+	#restoreQueueSelection(messages: RestoredQueuedMessage[], queued = false): void {
 		// Keep the signatures of the entries still queued, so their delivery echo leaves the draft alone.
-		this.ctx.locallySubmittedUserSignatures.delete(`${message.text}\u0000${message.images?.length ?? 0}`);
-		this.#restoreEntriesToEditor([message], { queued });
+		for (const message of messages) {
+			this.ctx.locallySubmittedUserSignatures.delete(`${message.text}\u0000${message.images?.length ?? 0}`);
+		}
+		this.#restoreEntriesToEditor(messages, { queued });
 	}
 
 	/**
