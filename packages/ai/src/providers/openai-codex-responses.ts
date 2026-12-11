@@ -1518,6 +1518,7 @@ function applyCodexRequestControls(
 		sessionId,
 		parentSessionId,
 		options?.forkEffortControls,
+		options?.persistSideRequestControls,
 	);
 	const tools = planTools
 		? planStableOpenAITools(

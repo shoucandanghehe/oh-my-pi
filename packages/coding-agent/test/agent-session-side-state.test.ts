@@ -1,10 +1,20 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { FetchImpl, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { type StreamFn, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type FetchImpl, type Message, type Model, type ProviderSessionState, streamSimple } from "@oh-my-pi/pi-ai";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { withEnv } from "../../ai/test/helpers";
+import {
+	captureFetch,
+	codexResponseEvents,
+	createCodexTestModel,
+	createCodexTestToken,
+	sseResponse,
+	toSse,
+} from "../../ai/test/helpers/tai5";
+import { SessionManager } from "../src/session/session-manager";
+import { stubTool, userMessage, useSessionHarness } from "./helpers/agent-session-8";
 
 /** A completed Responses stream that answers "Answer". */
 function response(id: string): Response {
@@ -207,6 +217,92 @@ describe("one-shot side request state", () => {
 		// The minimized side request's update never reaches the main conversation.
 		expect(shape(mainNext).slice(prefix.length)).toEqual(["user:Third"]);
 	});
+
+	it.each([false, true])(
+		"keeps the durable BTW Codex cache prefix and isolates response history (Lite: %p)",
+		async responsesLite => {
+			const model = createCodexTestModel(undefined, { id: "gpt-6-astra" });
+			const apiKey = createCodexTestToken();
+			harness.authStorage.keys.setRuntime("openai-codex", apiKey);
+			const fetch = captureFetch((_request, index) =>
+				sseResponse(
+					toSse(
+						codexResponseEvents({
+							text: `answer ${index}`,
+							responseId: `resp_${index}`,
+							usage: {
+								input_tokens: 2048,
+								output_tokens: 3,
+								total_tokens: 2051,
+								input_tokens_details: { cached_tokens: 1536 },
+							},
+						}),
+					),
+				),
+			);
+			const stream: StreamFn = (_model, context, options) =>
+				streamSimple(model, context, { ...options, apiKey, fetch, preferWebsockets: false });
+			const initialTool = stubTool("lookup");
+			const { session, agent } = harness.create({
+				model,
+				tools: [initialTool, stubTool("bash")],
+				agent: { getApiKey: () => apiKey, promptCacheKey: "main-cache", streamFn: stream },
+				config: { sideStreamFn: stream },
+			});
+			const child = session.createEphemeralConversation("BTW instruction", undefined, model, {
+				sessionManager: SessionManager.inMemory(harness.cwd),
+				sendToMainSession: () => {},
+				approveSummary: async () => false,
+			});
+			await child.initializeExtensionRuntime();
+			const fresh = session.freshSession();
+			expect(fresh?.sessionId).not.toBe(fresh?.previousSessionId);
+			await withEnv({ PI_CODEX_RESPONSES_LITE: String(responsesLite) }, async () => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Main original question");
+				agent.setTools([initialTool, stubTool("bash"), stubTool("extra_lookup")]);
+				session.setThinkingLevel(ThinkingLevel.Medium);
+				await session.prompt("Main follow-up question");
+				// Only BTW has seen the new effort when the follow-up is sent.
+				session.setThinkingLevel(ThinkingLevel.Low);
+				try {
+					expect((await child.prompt("Side question")).assistantMessage.usage.cacheRead).toBe(1536);
+					await child.prompt("Side follow-up");
+				} finally {
+					await child.disposeExtensionRuntime();
+				}
+				await session.prompt("Main continues by itself");
+			});
+			const [, main, side, followup, mainNext] = fetch.requests;
+			const sideId = side.headers.get("x-client-request-id");
+			expect(sideId).not.toBe(main.headers.get("x-client-request-id"));
+			expect(followup.headers.get("x-client-request-id")).toBe(sideId);
+			expect(side.headers.get("session-id")).toBe(main.headers.get("session-id"));
+			expect(side.body.prompt_cache_key).toBe("main-cache");
+			expect(mainNext.headers.get("x-client-request-id")).toBe(main.headers.get("x-client-request-id"));
+			expect(side.body.instructions).toEqual(main.body.instructions);
+			expect(side.body.tools).toEqual(main.body.tools);
+			expect(side.body.reasoning).toEqual(main.body.reasoning);
+			expect(side.body.previous_response_id).toBeUndefined();
+			const mainInput = requestBody.assert(main.body).input!;
+			const sideInput = requestBody.assert(side.body).input!;
+			const followUpInput = requestBody.assert(followup.body).input!;
+			const controls = (input: typeof mainInput) =>
+				input.filter(item => item.type === "configuration_update" || item.type === "additional_tools");
+			expect(controls(mainInput).map(item => item.type)).toContain("configuration_update");
+			expect(controls(mainInput).map(item => item.type)).toContain("additional_tools");
+			expect(sideInput.slice(0, mainInput.length)).toEqual(mainInput);
+			expect(controls(sideInput.slice(mainInput.length))).toContainEqual(
+				expect.objectContaining({ type: "configuration_update", reasoning: { effort: "low" } }),
+			);
+			expect(JSON.stringify(sideInput.slice(mainInput.length))).toContain("Side question");
+			const transmittedTools = [side.body.tools, ...sideInput.filter(item => item.type === "additional_tools")];
+			expect(JSON.stringify(transmittedTools)).toContain('"name":"bash"');
+			expect(JSON.stringify(transmittedTools)).not.toContain('"name":"send_to_main_session"');
+			expect(followUpInput.slice(0, sideInput.length)).toEqual(sideInput);
+			expect(JSON.stringify(mainNext.body.input)).not.toContain("Side question");
+		},
+	);
 
 	it("cleans up a rejected stream factory without masking its error when another provider cleanup throws", async () => {
 		const retained = new Set<string>();

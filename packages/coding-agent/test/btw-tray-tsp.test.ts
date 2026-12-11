@@ -43,7 +43,7 @@ function topic(
 	} = {},
 ): BtwThread {
 	const conversation = new EphemeralConversation({
-		snapshotBaseMessages: () => baseMessages,
+		snapshot: () => ({ baseMessages }),
 		checkpoint: { sideSessionId: key, turns },
 		sideSessionId: key,
 		sessionManager: SessionManager.inMemory(cwd),

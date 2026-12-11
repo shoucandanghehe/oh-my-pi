@@ -552,6 +552,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
 
+	/** Observe the logical conversation at provider dispatch, before the request adds any output to it. */
+	onModelRequest?: (messages: readonly AgentMessage[]) => void;
+
 	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model
 	 * being requested. Authoritative when set: its return value (including

@@ -87,8 +87,14 @@ export interface EphemeralConversationStatus {
 	};
 }
 
+export interface EphemeralConversationSnapshot {
+	baseMessages: readonly AgentMessage[];
+	anchorLeafId?: string | null;
+	requestedAt?: string;
+}
+
 export interface EphemeralConversationOptions {
-	snapshotBaseMessages: () => readonly AgentMessage[];
+	snapshot: () => EphemeralConversationSnapshot;
 	checkpoint?: EphemeralConversationCheckpoint;
 	sideSessionId: string;
 	sessionManager?: SessionManager;
@@ -148,7 +154,7 @@ function contextOrigin(manager: SessionManager): BtwContextOrigin | undefined {
 		sessionId,
 		sideSessionId,
 		markerId: marker.id,
-		timestamp: marker.timestamp,
+		timestamp: typeof lineage?.requestedAt === "string" ? lineage.requestedAt : marker.timestamp,
 		anchorLeafId:
 			lineage?.anchorLeafId === null || typeof lineage?.anchorLeafId === "string" ? lineage.anchorLeafId : undefined,
 		inheritedIds: new Set(inherited.map(entry => entry.id)),
@@ -185,8 +191,7 @@ export function replayInterruptedBtwText(messages: AgentMessage[]): AgentMessage
 /** Journal the frozen Main prefix separately from any messages the child already received. */
 function seedBtwConversation(
 	manager: SessionManager,
-	checkpoint: FrozenEphemeralConversationCheckpoint,
-	anchorLeafId?: string | null,
+	checkpoint: FrozenEphemeralConversationCheckpoint & EphemeralConversationSnapshot,
 ): void {
 	const afterEntryId = manager.getLeafId();
 	const append = (message: AgentMessage, memoryExcluded?: true): void => {
@@ -194,7 +199,12 @@ function seedBtwConversation(
 		manager.appendMaterializedContextMessage(structuredClone(message), memoryExcluded);
 	};
 	for (const message of checkpoint.baseMessages) append(message, true);
-	manager.appendCustomEntry(CONTEXT_TYPE, { sideSessionId: checkpoint.sideSessionId, afterEntryId, anchorLeafId });
+	manager.appendCustomEntry(CONTEXT_TYPE, {
+		sideSessionId: checkpoint.sideSessionId,
+		afterEntryId,
+		anchorLeafId: checkpoint.anchorLeafId,
+		requestedAt: checkpoint.requestedAt,
+	});
 	for (const turn of checkpoint.turns) {
 		for (const message of turn.prefixMessages ?? []) append(message);
 		append({
@@ -367,20 +377,19 @@ export class EphemeralConversation {
 		return contextOrigin(this.sessionManager);
 	}
 
-	freeze(anchorLeafId?: string | null): FrozenEphemeralConversationCheckpoint {
+	freeze(): FrozenEphemeralConversationCheckpoint {
 		if (this.frozenContext) {
 			return this.checkpoint();
 		}
-		seedBtwConversation(
-			this.sessionManager,
-			{
-				baseMessages: this.#options.checkpoint?.baseMessages ?? this.#options.snapshotBaseMessages(),
-				turns: this.#options.checkpoint?.turns ?? [],
-				trailingMessages: this.#options.checkpoint?.trailingMessages,
-				sideSessionId: this.#options.sideSessionId,
-			},
-			anchorLeafId,
-		);
+		const snapshot: EphemeralConversationSnapshot = this.#options.checkpoint?.baseMessages
+			? { baseMessages: this.#options.checkpoint.baseMessages }
+			: this.#options.snapshot();
+		seedBtwConversation(this.sessionManager, {
+			...snapshot,
+			turns: this.#options.checkpoint?.turns ?? [],
+			trailingMessages: this.#options.checkpoint?.trailingMessages,
+			sideSessionId: this.#options.sideSessionId,
+		});
 		if (this.#session) this.#restoreFrozenMessages(this.#session);
 		return this.checkpoint();
 	}

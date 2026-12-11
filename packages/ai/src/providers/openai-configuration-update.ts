@@ -74,8 +74,8 @@ export function createOpenAIEffortControlState<TEffort extends string, TTool = n
 const MAX_EFFORT_CONTROL_STATES = 16;
 
 /**
- * Regular turns refresh the LRU slot. Side requests and V2 compaction plan
- * against a throwaway copy of the source conversation's request controls.
+ * One-shot side requests and V2 compaction use a throwaway copy. A durable
+ * side conversation initializes from the parent and then advances its own controls.
  */
 export function resolveOpenAIRequestControlState<TEffort extends string, TTool>(
 	states: Map<string, OpenAIRequestControlState<TEffort, TTool>>,
@@ -83,9 +83,10 @@ export function resolveOpenAIRequestControlState<TEffort extends string, TTool>(
 	sessionId: string,
 	parentSessionId: string | undefined,
 	fork = false,
+	persistSide = false,
 ): OpenAIRequestControlState<TEffort, TTool> {
 	const sourceSessionId = parentSessionId ?? sessionId;
-	if (fork || sourceSessionId !== sessionId) {
+	if (fork || (!persistSide && sourceSessionId !== sessionId)) {
 		const source = states.get(keyOf(sourceSessionId));
 		return source ? { ...structuredClone(source), sessionId } : createOpenAIEffortControlState(sessionId);
 	}
@@ -96,7 +97,10 @@ export function resolveOpenAIRequestControlState<TEffort extends string, TTool>(
 		states.set(key, existing);
 		return existing;
 	}
-	const created = createOpenAIEffortControlState<TEffort, TTool>(sessionId);
+	const parent = sourceSessionId !== sessionId ? states.get(keyOf(sourceSessionId)) : undefined;
+	const created = parent
+		? { ...structuredClone(parent), sessionId }
+		: createOpenAIEffortControlState<TEffort, TTool>(sessionId);
 	states.set(key, created);
 	if (states.size > MAX_EFFORT_CONTROL_STATES) {
 		const oldest = states.keys().next().value;

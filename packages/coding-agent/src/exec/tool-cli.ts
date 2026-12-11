@@ -854,6 +854,7 @@ export async function runToolCli(
 	request: ToolCliRequest,
 	host: ToolCliHost,
 	signal?: AbortSignal,
+	readSource?: ToolCliParseOptions["readSource"],
 ): Promise<ToolCliResult> {
 	const name = request.name;
 	const argv = request.argv;
@@ -866,6 +867,7 @@ export async function runToolCli(
 			cwd: request.cwd,
 			stdin: request.stdin,
 			signal,
+			readSource,
 		});
 		if (hasProtocolIntent(definition.schema)) args.i = `Invoking ${name}`;
 		return await host.call(name, args);

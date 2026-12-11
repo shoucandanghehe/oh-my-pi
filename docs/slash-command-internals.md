@@ -405,12 +405,26 @@ side questions is made resumable. `--no-session` keeps history in memory only.
 Ordinary transcript export/share does not include these sidecar records.
 
 Durable workspace threads use standard JSONL session journals under Main's
-`btw-history/threads/` artifacts directory. Version-1 thread JSON checkpoints
-and legacy `btw-thread` entries in Main's journal require a separate, manually
-run migration. Opening a workspace neither loads, rewrites, nor archives those
-legacy records, and OMP does not write both formats. Stop old writers and back
-up the legacy data before migrating; do not resume old writers against migrated
-sessions.
+`btw-history/threads/` artifacts directory. The first send freezes the input
+of Main's latest model request. Replies and tool activity after that request
+stay in Main. Follow-ups and reopened threads keep the frozen context and
+the thread's own reasoning effort.
+Before Main has made a request, BTW uses the current conversation context.
+An unsent draft on a retired model does not block other threads or Main's `/continue`.
+The original thread keeps its draft and model reference. Sending or resuming
+that thread reports the missing model instead of substituting Main's model.
+Stopping a paused BTW keeps its history and cancels the pending continuation.
+When a journal continues in a new file, BTW opens the complete continuation
+even if the previous writer has since recorded a clean exit. Divergent copies
+are kept and reported, and the other topics remain available.
+BTW shares summaries through `send_to_main_session` inside `bash`. The user
+approves the exact text; arbitrary shell commands remain unavailable in BTW.
+
+Version-1 thread JSON checkpoints and legacy `btw-thread` entries in Main's
+journal require a separate, manually run migration. Opening a workspace
+neither loads, rewrites, nor archives those legacy records, and OMP does not
+write both formats. Stop old writers and back up the legacy data before
+migrating; do not resume old writers against migrated sessions.
 
 Each topic uses an OS-backed cross-process lease and a revision check before an
 atomic replacement. Running turns keep their lease until a terminal checkpoint;

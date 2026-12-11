@@ -1987,6 +1987,7 @@ function applyResponsesRequestControls(
 		sessionId,
 		parentSessionId,
 		options?.forkEffortControls,
+		options?.persistSideRequestControls,
 	);
 	const tools = planTools
 		? planStableOpenAITools((state.tools ??= { additions: [] }), input, params.tools, {

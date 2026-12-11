@@ -20,6 +20,7 @@ import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { BtwManager } from "@oh-my-pi/pi-coding-agent/session/btw-manager";
 import { BtwSessionStore } from "@oh-my-pi/pi-coding-agent/session/btw-session-store";
 import type { BtwTurnOptions } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { recordAgentsContinued } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
@@ -29,6 +30,7 @@ import { bubbleEvent, keypathOf, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { TspMenuProps, TspSegProps } from "@oh-my-pi/pi-wire";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { useSessionHarness } from "../../helpers/agent-session-8";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 import {
 	btwShellMembers,
@@ -40,6 +42,7 @@ import {
 	notesIn,
 	setNative,
 } from "../../helpers/btw-ui";
+import { tuiSlash } from "../../helpers/codingagen-29";
 import { keyEvent } from "../../helpers/input-harness";
 import { createModeTerminal } from "../../helpers/mode-terminal";
 import { nativeShell } from "../../helpers/native-shell";
@@ -176,6 +179,7 @@ afterEach(async () => {
 });
 
 describe("BtwController under Tern", () => {
+	const harness = useSessionHarness();
 	// A native start repaints whatever still listens for it, settings readers included.
 	beforeAll(async () => {
 		await Settings.init({ inMemory: true });
@@ -205,6 +209,88 @@ describe("BtwController under Tern", () => {
 		ui.type("\x1b[27u");
 		expect(ctx.shell.overlays.open()).toBe(false);
 		expect(ctx.shell.focused()).toBe(before);
+	});
+
+	it("resumes Main and answers a healthy draft without losing a retired model's unsent draft", async () => {
+		const sessionManager = SessionManager.create(harness.cwd, harness.cwd, undefined, { suppressBreadcrumb: true });
+		sessionManager.appendMessage({ role: "user", content: "Main anchor", timestamp: 1 });
+		await sessionManager.ensureOnDisk();
+		const mock = createMockModel({ responses: [{ content: ["Healthy answer"] }] });
+		const { session } = harness.create({
+			sessionManager,
+			settings: { "title.generator": "tiny" },
+			config: { sideStreamFn: mock.stream },
+		});
+		vi.spyOn(AgentSession.prototype, "generateTitle").mockResolvedValue(null);
+		const ctx = { ...makeCtx(session), sessionManager, showError: vi.fn() };
+		await using _ui = await nativeShell(ctx.shell);
+		const artifacts = sessionManager.getArtifactsDir()!;
+		const store = await BtwSessionStore.open(artifacts, harness.cwd);
+		const retired = { provider: "retired", id: "old-model" };
+		try {
+			for (const [index, key] of ["healthy", "retired"].entries()) {
+				store.appendEvent({
+					version: 1,
+					op: "create",
+					key,
+					title: key,
+					createdAt: index + 1,
+					anchorLeafId: sessionManager.getLeafId(),
+					model: index === 0 ? { provider: session.model!.provider, id: session.model!.id } : retired,
+				});
+				store.appendEvent({ version: 1, op: "draft", key, text: `${key} question` });
+			}
+			await store.flush();
+		} finally {
+			await store.close();
+		}
+		let mounted: NativeWorkspaceSurface | undefined;
+		const controller = new BtwController(ctx, {
+			async open(create) {
+				mounted = create(
+					() => controller.closeView(),
+					() => 24,
+					() => 100,
+					() => true,
+				);
+				return true;
+			},
+			close() {
+				mounted?.dispose?.();
+				mounted?.surface.dispose();
+				mounted = undefined;
+			},
+		});
+		try {
+			session.recordAgentsPaused([]);
+			const tui = tuiSlash({ session, getPausedExitParticipants: () => controller.getPausedExitParticipants() });
+			await tui.run("/continue");
+			expect(tui.showError).not.toHaveBeenCalled();
+			expect(session.hasPausedAgents()).toBe(false);
+			expect(await controller.start("")).toBe(true);
+			const send = (text: string) =>
+				mounted!.surface.focused()!.handlers.onSend!(text, { type: "send", key: "", text });
+			expect(nodeText(mounted!.surface.focused()!)).toContain("healthy question");
+			send("healthy question");
+			await waitFor(() => mounted!.surface.main().some(node => nodeText(node).includes("Healthy answer")));
+			expect(mock.calls).toHaveLength(1);
+			expect(mounted!.onKey!(keyEvent("tab"))).toBe(true);
+			expect(nodeText(mounted!.surface.focused()!)).toContain("retired question");
+			expect(ctx.showError).not.toHaveBeenCalled();
+			send("retired question");
+			await waitFor(() => ctx.showError.mock.calls.length > 0);
+			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("retired/old-model"));
+			expect(nodeText(mounted!.surface.focused()!)).toContain("retired question");
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			await controller.dispose();
+		}
+		const saved = await BtwSessionStore.readRecords(artifacts, harness.cwd);
+		expect(saved.find(record => record.key === "retired")).toMatchObject({
+			model: retired,
+			draft: "retired question",
+			started: false,
+		});
 	});
 
 	it("streams a durable quick answer in Main and reopens its saved thread from the card without taking the Main composer", async () => {
@@ -1466,10 +1552,14 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(draw()).not.toContain("After yield · pending to take back");
 
 		const draft = "draft only in first";
+		const loadSecond = vi.spyOn(BtwManager.prototype, "session");
 		send("/new second question");
 		await drawn("reply for second question");
 		expect(draw()).not.toContain("reply for quick question");
 		expect(mock.calls).toHaveLength(7);
+		const second = await loadSecond.mock.results.at(-1)?.value;
+		loadSecond.mockRestore();
+		if (!(second instanceof AgentSession)) throw new Error("Second BTW session did not start");
 		expect(draw()).not.toContain("First topic extension status");
 		expect(draw()).not.toContain("Widget updated while closed");
 		press("tab");
@@ -1479,11 +1569,13 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(draw()).not.toContain("Widget updated while closed");
 
 		const resumed: AgentSession[] = [];
-		const hasPaused = vi.spyOn(AgentSession.prototype, "hasPausedAgents").mockReturnValue(true);
+		child.recordAgentsPaused(["Main"]);
+		second.recordAgentsPaused(["Main"]);
 		const resume = vi.spyOn(AgentSession.prototype, "continuePausedAgents").mockImplementation(async function (
 			this: AgentSession,
 		) {
 			resumed.push(this);
+			recordAgentsContinued(this.sessionManager, ["Main"], 1);
 			return { continued: 1, skipped: [], complete: true };
 		});
 		const paneResume = Promise.withResolvers<void>();
@@ -1494,13 +1586,11 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 			expect(resumed).toHaveLength(1);
 			expect(resumed[0]).toBe(child);
 			resumed.length = 0;
-			expect(await controller.getPausedExitParticipants()[0]!.continuePaused()).toMatchObject({ continued: 2 });
-			expect(resumed).toContain(child);
-			expect(resumed.every(session => session !== main)).toBe(true);
+			expect(await controller.getPausedExitParticipants()[0]!.continuePaused()).toMatchObject({ continued: 1 });
+			expect(resumed).toEqual([second]);
 		} finally {
 			status.mockRestore();
 			resume.mockRestore();
-			hasPaused.mockRestore();
 		}
 
 		send("find side topic");

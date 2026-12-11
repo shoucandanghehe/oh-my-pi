@@ -753,6 +753,8 @@ export interface StreamOptions {
 	 * reaches the session. Provider-native compaction re-issuing a turn sets it.
 	 */
 	forkEffortControls?: boolean;
+	/** Keep an independent side conversation's request controls after forking them from its parent. */
+	persistSideRequestControls?: boolean;
 	/**
 	 * Run at the model's lowest effort where the transport carries the change as
 	 * a per-message control that keeps the cached prefix (Anthropic per-message

@@ -16,7 +16,7 @@ import {
 import { throwIfAborted } from "../tools/tool-errors";
 import { saveMediaToTemp } from "../utils/image-temp";
 import { encodeTerminalImage } from "../utils/terminal-graphics";
-import { requestsToolHelp, runToolCli, type ToolCliHost } from "./tool-cli";
+import { requestsToolHelp, runToolCli, type ToolCliHost, type ToolCliParseOptions } from "./tool-cli";
 
 /** Argument names whose values are filesystem paths (`path`, `paths`, `file_path`, `filePath`, `cwd`, …). */
 const PATH_ARGUMENT = /(?:^|_)(?:paths?|files?|dirs?|directory|cwd)$|[a-z](?:Paths?|Files?|Dirs?|Directory|Cwd)$/;
@@ -149,6 +149,7 @@ export function createToolCommandHandler(options: {
 	toolCallId: string;
 	signal?: AbortSignal;
 	context?: AgentToolContext;
+	readSource?: ToolCliParseOptions["readSource"];
 	/** A dispatch finished (help or execute), in invocation order. */
 	onDispatch?: (dispatch: ToolCommandDispatch, index: number) => void;
 	/** A running dispatch reported partial details. */
@@ -216,7 +217,7 @@ export function createToolCommandHandler(options: {
 
 		let result: ShellCommandResult;
 		try {
-			result = await runToolCli(request, host, signal);
+			result = await runToolCli(request, host, signal, options.readSource);
 		} catch (error) {
 			onDispatch?.({ ...(dispatch ?? fallback), exitCode: 1 }, index);
 			throw error;

@@ -540,6 +540,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#onModelRequest?: AgentLoopConfig["onModelRequest"];
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -1406,6 +1407,10 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
+	setOnModelRequest(fn: AgentLoopConfig["onModelRequest"]): void {
+		this.#onModelRequest = fn;
+	}
+
 	/**
 	 * Install or replace the host pre-model-call gate; pass `undefined` to
 	 * remove it. Gates are sampled when a run starts: installing the first
@@ -2247,6 +2252,7 @@ export class Agent {
 				context.tools = this.#toolsForModel(this.#state.model ?? model);
 				context.standbyTools = this.#standbyTools;
 			},
+			onModelRequest: this.#onModelRequest,
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal) => {

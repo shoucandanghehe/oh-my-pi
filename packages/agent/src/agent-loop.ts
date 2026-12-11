@@ -2569,6 +2569,7 @@ async function streamAssistantResponse(
 				throw PAUSE_SHUTDOWN_ABORT_REASON;
 			}
 			onProviderStart?.();
+			config.onModelRequest?.(context.messages);
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,

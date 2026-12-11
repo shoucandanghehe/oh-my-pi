@@ -30,7 +30,7 @@ import {
 import { BtwManager, type BtwThread } from "../../session/btw-manager";
 import { BtwSessionStore } from "../../session/btw-session-store";
 import type { BtwPromotionLifecycle, BtwPromotionRequest } from "../../session/btw-thread";
-import { projectBtwMessages } from "../../session/ephemeral-conversation";
+import { EphemeralConversation, projectBtwMessages } from "../../session/ephemeral-conversation";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { parseCompactArgs } from "../../session/compaction";
 import {
@@ -726,8 +726,19 @@ export class BtwController {
 							active?.provider === ref.provider && active.id === ref.id
 								? active
 								: owner.findModel(ref.provider, ref.id);
-						if (!model) throw new Error(`BTW model is unavailable: ${ref.provider}/${ref.id}`);
-						return owner.createEphemeralConversation(btwConversationPrompt, checkpoint, model, sideOptions);
+						if (model)
+							return owner.createEphemeralConversation(btwConversationPrompt, checkpoint, model, sideOptions);
+						// A restored journal is still readable and editable without a runnable model.
+						const unavailable = (): never => {
+							throw new Error(`BTW model is unavailable: ${ref.provider}/${ref.id}`);
+						};
+						if (!checkpoint || !sideOptions?.sessionManager) return unavailable();
+						return new EphemeralConversation({
+							sessionManager: sideOptions.sessionManager,
+							sideSessionId: checkpoint.sideSessionId,
+							snapshot: unavailable,
+							createSession: unavailable,
+						});
 					},
 					createSideOptions: key => ({
 						sessionManager: store.getSessionManager(key),
@@ -745,7 +756,6 @@ export class BtwController {
 							});
 						},
 					}),
-					getAnchorLeafId: () => sessionManager.getLeafId(),
 					nextKey: () => `btw-${Snowflake.next()}`,
 					now: Date.now,
 					onChange: () => {
@@ -764,6 +774,7 @@ export class BtwController {
 				const workspace = { owner, sessionId, artifactsDir, manager };
 				if (!artifactsDir) memoryStores.set(sessionManager, { sessionId, store });
 				this.#durable = workspace;
+				for (const conflict of store.conflicts) this.ctx.showWarning(sanitizeErrorLine(conflict));
 				return workspace;
 			} catch (error) {
 				await store.close();

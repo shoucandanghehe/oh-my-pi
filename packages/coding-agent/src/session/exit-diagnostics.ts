@@ -133,6 +133,15 @@ export function readAgentsPaused(
 	return undefined;
 }
 
+/** Close a persisted pause after continuation or explicit cancellation. */
+export function recordAgentsContinued(manager: SessionManager, agentIds: readonly string[], continued: number): void {
+	manager.appendCustomEntry(AGENTS_CONTINUED_CUSTOM_TYPE, {
+		continuedAt: new Date().toISOString(),
+		agentIds,
+		continued,
+	});
+}
+
 interface PendingToolCallRecord extends PendingToolCallDiagnostic {
 	key: string;
 }
@@ -168,7 +177,7 @@ function readPendingToolCalls(value: unknown): PendingToolCallDiagnostic[] | und
 	return value;
 }
 
-function readSessionExit(entry: SessionEntry): SessionExitData | undefined {
+export function readSessionExit(entry: SessionEntry): SessionExitData | undefined {
 	if (entry.type !== "custom" || entry.customType !== SESSION_EXIT_CUSTOM_TYPE || !isObject(entry.data)) {
 		return undefined;
 	}
