@@ -66,6 +66,31 @@ function expectNoStrandedInput(session: AgentSession, handled: number) {
 }
 
 describe("AgentSession prompt admission racing abort", () => {
+	it.each(["append", "wake", "queue"] as const)(
+		"keeps an extension %s in image preparation out of the next session",
+		async delivery => {
+			const { session, handled } = create([{ content: ["fresh reply"] }]);
+			const normalization = holdImageNormalization();
+			const message = {
+				customType: "old-extension",
+				content: [{ type: "text" as const, text: "old attachment" }, IMAGE],
+				display: true,
+			};
+			const pending =
+				delivery === "queue"
+					? session.promptCustomMessage(message, { queueOnly: true, streamingBehavior: "followUp" })
+					: session.sendCustomMessage(message, { triggerTurn: delivery === "wake" });
+			await normalization.reached;
+			await session.newSession();
+			normalization.release();
+			await pending;
+			await session.waitForIdle();
+			expect(handled()).toBe(0);
+			expect(session.getQueuedMessages().followUp).toEqual([]);
+			expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain("old attachment");
+		},
+	);
+
 	it.each([false, true])("drops a prompt (streaming: %p) when abort lands mid-normalization", async streaming => {
 		const turn = hold();
 		const { session, dropped, handled } = create([turn.respond, { content: ["should not run"] }]);
