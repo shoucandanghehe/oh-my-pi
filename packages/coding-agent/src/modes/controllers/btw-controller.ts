@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { serializeConversation } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -373,7 +373,10 @@ export class BtwController {
 		label: "BTW",
 		prepareForPausedExit: () => {
 			this.#pane?.saveDraft();
-			this.#durable?.manager.prepareForPausedExit();
+			const workspace = this.#durable;
+			if (!workspace) return;
+			for (const thread of workspace.manager.children) this.#restoreThreadInput(workspace, thread);
+			workspace.manager.prepareForPausedExit();
 		},
 		continuePaused: async () => (await this.#durableWorkspace()).manager.continuePaused(),
 	};
@@ -1627,8 +1630,8 @@ export class BtwController {
 
 	handleCancel(target?: BtwRequest): boolean {
 		const quick = this.#quick;
-		if (quick?.workspace.manager.thread(quick.key)?.phase === "running") {
-			void quick.workspace.manager.abort(quick.key).catch(error => this.ctx.showError(sanitizeErrorLine(error)));
+		if (!target && quick?.workspace.manager.thread(quick.key)?.phase === "running") {
+			this.#stopThread(quick.workspace, quick.key);
 			return true;
 		}
 		const request = target ?? (this.#answeringBtw() ? this.#activeBtwRequest : this.#activeSpanRequest);
@@ -1669,8 +1672,16 @@ export class BtwController {
 				this.#span = undefined;
 				this.#closeSpan(span, "stopped");
 			}
-			await this.#openingDurable?.catch(() => undefined);
-			this.handleCancel();
+			if (this.#activeBtwRequest && isRunning(this.#activeBtwRequest.record)) {
+				this.handleCancel(this.#activeBtwRequest);
+			}
+			if (
+				this.#activeSpanRequest &&
+				isRunning(this.#activeSpanRequest.record) &&
+				this.#activeSpanRequest.sessionId !== this.ctx.sessionManager.getSessionId()
+			) {
+				this.handleCancel(this.#activeSpanRequest);
+			}
 			// A timeout must stop the caller before it moves/deletes the old path.
 			// Keep the current view/store available until outstanding writes settle.
 			if (disposeDurable) await this.#openingDurable?.catch(() => undefined);
@@ -1707,6 +1718,9 @@ export class BtwController {
 		const workspace = this.#durable;
 		const saveDurable = async () => {
 			await workspace?.paneClosed;
+			if (workspace && this.#transitionCount > 0) {
+				await Promise.all(workspace.manager.children.map(thread => threadSubmissions.get(thread)?.tail));
+			}
 			await workspace?.manager.flushEvents();
 		};
 		await withTimeout(
@@ -1808,6 +1822,7 @@ export class BtwController {
 					restoredThreads: store.getRecords(),
 					appendEvent: event => store.appendEvent(event),
 					removeSession: key => store.removeSession(key),
+					restoreUnsent: (key, input) => this.#restoreThreadDraft(workspace, key, input),
 					flushEvents: () => store.flush(),
 					closeEvents: () => store.close(),
 					createConversation: (ref, checkpoint, sideOptions) => {
@@ -1944,10 +1959,7 @@ export class BtwController {
 		this.#dismissQuick(false);
 		this.closeView();
 		await workspace.paneClosed;
-		for (const thread of workspace.manager.children) {
-			const session = thread.conversation.session;
-			if (session) this.#restoreThreadQueue(workspace, thread.key, session);
-		}
+		for (const thread of workspace.manager.children) this.#restoreThreadInput(workspace, thread);
 		if (this.#owns(workspace)) await workspace.manager.dispose();
 		else await workspace.manager.abandon();
 		if (this.#durable === workspace) this.#durable = undefined;
@@ -2292,6 +2304,8 @@ export class BtwController {
 		const state = threadSubmissions.get(thread) ?? { tail: Promise.resolve(), generation: 0, pending: 0 };
 		threadSubmissions.set(thread, state);
 		state.pending++;
+		// Until admission, input is in neither the session queue nor its journal.
+		const preparing = agentPauseGate.registerParticipant();
 		const generation = state.generation;
 		const stillCurrent = () =>
 			this.#owns(workspace) &&
@@ -2333,6 +2347,7 @@ export class BtwController {
 			})
 			.finally(() => {
 				state.pending--;
+				preparing.dispose();
 			});
 		return true;
 	}
@@ -2387,7 +2402,7 @@ export class BtwController {
 	): void {
 		const { manager } = workspace;
 		const thread = manager.thread(key);
-		if (!this.#owns(workspace) || !thread) return;
+		if (this.#durable !== workspace || !thread) return;
 		const images = input.images ?? [];
 		manager.setDraft(
 			key,
@@ -2541,6 +2556,12 @@ export class BtwController {
 		if (!this.#owns(workspace) || !thread) return;
 		const state = threadSubmissions.get(thread);
 		if (state) state.generation++;
+		this.#restoreThreadInput(workspace, thread);
+		void workspace.manager.abort(key).catch(error => this.ctx.showError(sanitizeErrorLine(error)));
+	}
+
+	#restoreThreadInput(workspace: DurableWorkspace, thread: BtwThread): void {
+		const { key } = thread;
 		const session = thread.conversation.session;
 		if (session?.isStreaming) {
 			const held = sessionCommandQueue(session).takeForRestore();
@@ -2550,7 +2571,6 @@ export class BtwController {
 		} else if (session) {
 			this.#restoreThreadQueue(workspace, key, session);
 		}
-		void workspace.manager.abort(key).catch(error => this.ctx.showError(sanitizeErrorLine(error)));
 	}
 
 	#retryThread(workspace: DurableWorkspace, key: string): void {
@@ -2682,6 +2702,7 @@ export class BtwController {
 			const session = thread.conversation.session;
 			return (
 				thread.phase === "running" ||
+				(threadSubmissions.get(thread)?.pending ?? 0) > 0 ||
 				Boolean(session && (session.isCompacting || sessionCommandQueue(session).holdsInput))
 			);
 		});
