@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Fixed long sessions in Tern losing recent prompts and replies while keeping old tool cards ([#22592](https://github.com/can1357/oh-my-pi/pull/22592) by [@kevcube](https://github.com/kevcube)).
 - Tern keeps the last reply visible when compacting long conversations, even if older rows disappear during the redraw.
 - The main terminal editor receives pending clipboard replies even after focus moves to another pane.
 - Fullscreen transcripts draw the visible rows first on open and resize, and stop animating spinners scrolled off screen.
