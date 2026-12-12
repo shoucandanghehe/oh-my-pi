@@ -488,7 +488,10 @@ export class Reconciler {
 	 * what a lost frame carried: the next frame deletes the regions, then adds them anew.
 	 */
 	resync(): void {
+		// The terminal still owns its retention boundary on this surface.
+		const evicted = this.#evicted;
 		this.reset();
+		this.#evicted = evicted;
 		this.#staleRegions = REGION_IDS;
 	}
 
@@ -519,13 +522,21 @@ export class Reconciler {
 	 * are queued. Rows evicted while the surface was `covered` made room for what covers it: the next
 	 * pass, once it shows again, describes them anew.
 	 */
-	forget(ids: readonly string[], { covered, gone }: { covered: boolean; gone?: Map<string, string | null> }): void {
+	forget(
+		ids: readonly string[],
+		{
+			covered,
+			gone,
+			replacements,
+		}: { covered: boolean; gone?: Map<string, string | null>; replacements?: ReadonlySet<string> },
+	): void {
 		let lost = false;
 		for (const id of ids) {
 			const rec = this.#byId.get(id);
-			if (!rec?.node || rec.parent !== this.#main || !rec.settled) continue;
+			const replacing = replacements?.has(id);
+			if (!rec?.node || rec.parent !== this.#main || (!rec.settled && !replacing)) continue;
 			lost = true;
-			if (!covered) (this.#evicted ??= new WeakSet()).add(rec.node);
+			if (!covered && !replacing) (this.#evicted ??= new WeakSet()).add(rec.node);
 			this.#release(rec, gone);
 			this.#ids.delete(id);
 		}
