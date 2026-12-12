@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
-import { Agent, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { Agent, agentPauseGate, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { type } from "@oh-my-pi/omptype";
@@ -22,6 +22,7 @@ import { BtwSessionStore } from "@oh-my-pi/pi-coding-agent/session/btw-session-s
 import type { BtwTurnOptions } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { recordAgentsContinued } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { findNode } from "@oh-my-pi/pi-coding-agent/ui/node-tree";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
@@ -30,7 +31,7 @@ import { bubbleEvent, keypathOf, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { TspMenuProps, TspSegProps } from "@oh-my-pi/pi-wire";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { useSessionHarness } from "../../helpers/agent-session-8";
+import { messageTexts, useSessionHarness } from "../../helpers/agent-session-8";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 import {
 	btwShellMembers,
@@ -177,6 +178,27 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 	for (const controller of controllers.splice(0)) await controller.dispose();
 });
+
+function nativeWorkspace() {
+	let mounted: NativeWorkspaceSurface | undefined;
+	const adapter: BtwWorkspaceAdapter = {
+		async open(create) {
+			mounted ??= create(
+				() => adapter.close(),
+				() => 24,
+				() => 100,
+				() => true,
+			);
+			return true;
+		},
+		close() {
+			mounted?.dispose?.();
+			mounted?.surface.dispose();
+			mounted = undefined;
+		},
+	};
+	return { adapter, pane: () => mounted };
+}
 
 describe("BtwController in Tern and durable workspaces", () => {
 	const harness = useSessionHarness();
@@ -352,6 +374,268 @@ describe("BtwController in Tern and durable workspaces", () => {
 			]);
 		},
 	);
+
+	it("parks both quick questions with Main and continues each journal once after reopening", async () => {
+		const manager = SessionManager.create(harness.cwd, harness.cwd, undefined, { suppressBreadcrumb: true });
+		const mainFile = manager.getSessionFile()!;
+		const artifacts = manager.getArtifactsDir()!;
+		const release = Promise.withResolvers<void>();
+		const progress = async () => {
+			await release.promise;
+			return { content: ["partial"], stopReason: "stop" as const, stopDetails: { type: "pause_turn" as const } };
+		};
+		const side = createMockModel({ responses: [progress] });
+		const live = harness.create({
+			sessionManager: manager,
+			settings: { "title.generator": "tiny" },
+			mock: { responses: [progress] },
+			config: { sideStreamFn: side.stream },
+		});
+		vi.spyOn(AgentSession.prototype, "generateTitle").mockResolvedValue(null);
+		const { adapter, pane } = nativeWorkspace();
+		const ctx = { ...makeCtx(live.session), sessionManager: manager };
+		await using _ui = await nativeShell(ctx.shell);
+		const controller = new BtwController(ctx, adapter);
+		const main = live.session.prompt("Main prompt");
+		try {
+			await waitFor(() => live.mock.calls.length === 1);
+			expect(await controller.start("first question")).toBe(true);
+			await waitFor(() => side.calls.length === 1);
+			noteIn(ctx.shell).press("btw-open-thread");
+			await waitFor(() => pane() !== undefined);
+			const field = pane()!.surface.focused()!;
+			const queued = "/queue later in first";
+			field.handlers.onSend!(queued, { type: "send", key: "", text: queued });
+			await waitFor(() =>
+				pane()!
+					.surface.dock()
+					.some(node => nodeText(node).includes("later in first")),
+			);
+			const draft = "draft for first";
+			field.handlers.onEdit!({ type: "edit", from: 0, to: 0, key: "", len: 0, cursor: draft.length, text: draft });
+			controller.closeView();
+			agentPauseGate.pause();
+			expect(await controller.start("second question")).toBe(true);
+			expect(agentPauseGate.ready).toBe(false);
+			release.resolve();
+			await waitFor(() => agentPauseGate.ready && agentPauseGate.modelWaiterCount === 3);
+			await live.session.disposeForPausedExit(controller.getPausedExitParticipants());
+			await main;
+			expect(side.calls).toHaveLength(1);
+		} finally {
+			release.resolve();
+			await controller.dispose();
+			agentPauseGate.resume();
+		}
+		const threads = await BtwSessionStore.readRecords(artifacts, harness.cwd);
+		expect(threads.map(thread => thread.trailingMessages?.map(message => message.role) ?? [])).toEqual([
+			["user", "assistant"],
+			[],
+		]);
+		expect(threads[0]!.trailingMessages?.at(-1)).toMatchObject({ stopDetails: { type: "pause_turn" } });
+		expect(threads.map(thread => thread.draft)).toEqual(["later in first\n\ndraft for first", ""]);
+		const again = await SessionManager.open(mainFile, harness.cwd, undefined, { suppressBreadcrumb: true });
+		const resumeReply = Promise.withResolvers<void>();
+		const mid = createMockModel({
+			handler: async () => {
+				await resumeReply.promise;
+				return { content: ["more"], stopReason: "stop", stopDetails: { type: "pause_turn" } };
+			},
+		});
+		const next = harness.create({
+			sessionManager: again,
+			settings: { "title.generator": "tiny" },
+			messages: again.buildSessionContext().messages,
+			config: { sideStreamFn: mid.stream },
+		});
+		const resumedCtx = { ...makeCtx(next.session), sessionManager: again };
+		setNative(resumedCtx.shell, true);
+		const owner = new BtwController(resumedCtx, adapter);
+		await owner.placeNotes();
+		const continuing = owner.getPausedExitParticipants()[0]!.continuePaused();
+		try {
+			await waitFor(() => mid.calls.length === 2);
+			expect(notesIn(resumedCtx.shell).map(note => note.menu.includes("btw-stop"))).toEqual([true, true]);
+			agentPauseGate.pause();
+			resumeReply.resolve();
+			await waitFor(() => agentPauseGate.ready && agentPauseGate.modelWaiterCount === 2);
+			await next.session.disposeForPausedExit(owner.getPausedExitParticipants());
+			expect(agentPauseGate.modelWaiterCount).toBe(0);
+		} finally {
+			resumeReply.resolve();
+			await owner.dispose();
+			agentPauseGate.resume();
+			await continuing;
+		}
+		const reopened = await SessionManager.open(mainFile, harness.cwd, undefined, { suppressBreadcrumb: true });
+		const answers = createMockModel({ handler: () => ({ content: ["finished"] }) });
+		const { session, mock } = harness.create({
+			sessionManager: reopened,
+			settings: { "title.generator": "tiny" },
+			messages: reopened.buildSessionContext().messages,
+			mock: { responses: [{ content: ["Main done"] }] },
+			config: { sideStreamFn: answers.stream },
+		});
+		const cold = track(new BtwController({ ...makeCtx(session), sessionManager: reopened }, adapter));
+		const tui = tuiSlash({ session, getPausedExitParticipants: () => cold.getPausedExitParticipants() });
+		expect(answers.calls).toHaveLength(0);
+		await tui.run("/continue");
+		expect(tui.showError).not.toHaveBeenCalled();
+		expect(session.hasPausedAgents()).toBe(false);
+		expect(mock.calls.map(call => messageTexts(call.context.messages))).toEqual([["Main prompt", "partial"]]);
+		expect(
+			answers.calls.map(call =>
+				messageTexts(call.context.messages.filter(m => m.role === "user" || m.role === "assistant")),
+			),
+		).toEqual(
+			expect.arrayContaining([
+				["Main prompt", "first question", "partial", "more"],
+				["Main prompt", "second question", "more"],
+			]),
+		);
+		await tui.run("/continue");
+		expect(answers.calls).toHaveLength(2);
+	});
+
+	it("interrupts every quick question on normal close and lets the reopened pane retry just its own request", async () => {
+		const manager = SessionManager.create(harness.cwd, harness.cwd, undefined, { suppressBreadcrumb: true });
+		manager.appendMessage({ role: "user", content: "Main anchor", timestamp: 1 });
+		const file = manager.getSessionFile()!;
+		const artifacts = manager.getArtifactsDir()!;
+		const liveSide = createMockModel({ handler: () => ({ delayMs: 30_000 }) });
+		const live = harness.create({
+			sessionManager: manager,
+			settings: { "title.generator": "tiny" },
+			config: { sideStreamFn: liveSide.stream },
+		});
+		vi.spyOn(AgentSession.prototype, "generateTitle").mockResolvedValue(null);
+		const { adapter, pane } = nativeWorkspace();
+		const ctx = { ...makeCtx(live.session), sessionManager: manager };
+		await using _ui = await nativeShell(ctx.shell);
+		const controller = new BtwController(ctx, adapter);
+		const send = (text: string) => pane()!.surface.focused()!.handlers.onSend!(text, { type: "send", key: "", text });
+		try {
+			expect(await controller.start("earlier")).toBe(true);
+			await waitFor(() => liveSide.calls.length === 1);
+			noteIn(ctx.shell).press("btw-open-thread");
+			await waitFor(() => pane() !== undefined);
+			send("/queue pending follow-up");
+			await waitFor(() =>
+				pane()!
+					.surface.dock()
+					.some(node => nodeText(node).includes("pending follow-up")),
+			);
+			expect(await controller.start("latest")).toBe(true);
+			await waitFor(() => liveSide.calls.length === 2);
+			controller.closeView();
+			await controller.flush();
+			expect(liveSide.calls.map(call => call.options?.signal?.aborted)).toEqual([false, false]);
+		} finally {
+			await controller.dispose();
+			await live.session.dispose();
+		}
+		const saved = await BtwSessionStore.readRecords(artifacts, harness.cwd);
+		expect(saved.map(thread => thread.draft)).toEqual(["pending follow-up", ""]);
+		for (const thread of saved) {
+			expect(thread.trailingMessages?.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		}
+		const reopened = await SessionManager.open(file, harness.cwd, undefined, { suppressBreadcrumb: true });
+		const answers = createMockModel({ responses: [{ content: ["first retry"] }, { content: ["second retry"] }] });
+		const { session } = harness.create({
+			sessionManager: reopened,
+			settings: { "title.generator": "tiny" },
+			messages: reopened.buildSessionContext().messages,
+			config: { sideStreamFn: answers.stream },
+		});
+		const coldCtx = { ...makeCtx(session), sessionManager: reopened };
+		setNative(coldCtx.shell, true);
+		const cold = track(new BtwController(coldCtx, adapter));
+		await cold.placeNotes();
+		expect(await cold.getPausedExitParticipants()[0]!.continuePaused()).toEqual({
+			continued: 0,
+			skipped: [],
+			complete: true,
+		});
+		const notes = notesIn(coldCtx.shell);
+		notes[0]!.press("btw-open-thread");
+		await waitFor(() => pane() !== undefined);
+		expect(answers.calls).toHaveLength(0);
+		expect(nodeText(pane()!.surface.focused()!)).toContain("pending follow-up");
+		expect(pane()!.onKey!(keyEvent("f5"))).toBe(true);
+		await waitFor(() =>
+			pane()!
+				.surface.main()
+				.some(node => nodeText(node).includes("first retry")),
+		);
+		expect(nodeText(pane()!.surface.focused()!)).toContain("pending follow-up");
+		notes[1]!.press("btw-open-thread");
+		await waitFor(() =>
+			pane()!
+				.surface.main()
+				.some(node => nodeText(node).includes("latest")),
+		);
+		const transcript = pane()!.surface.main();
+		const retry = transcript.map(root => findNode(root, node => node.props().title === "Retry")).find(Boolean);
+		expect(retry).toBeDefined();
+		const retryPath = pathTo(transcript, retry!);
+		expect(bubbleEvent(retryPath, { type: "action", key: keypathOf(retryPath), act: "retry", mods: [] })).toBe(true);
+		await waitFor(() =>
+			pane()!
+				.surface.main()
+				.some(node => nodeText(node).includes("second retry")),
+		);
+		expect(answers.calls.map(call => messageTexts(call.context.messages.filter(m => m.role === "user")))).toEqual([
+			["earlier"],
+			["latest"],
+		]);
+		await cold.dispose();
+		const retried = await BtwSessionStore.readRecords(artifacts, harness.cwd);
+		expect(retried.map(thread => thread.turns.map(turn => [turn.input, turn.replyText]))).toEqual([
+			[["earlier", "first retry"]],
+			[["latest", "second retry"]],
+		]);
+		expect(retried[0]?.draft).toBe("pending follow-up");
+	});
+
+	it("returns an interrupted quick question to its own draft before the first turn was recorded", async () => {
+		const manager = SessionManager.create(harness.cwd, harness.cwd, undefined, { suppressBreadcrumb: true });
+		manager.appendMessage({ role: "user", content: "Main anchor", timestamp: 1 });
+		const initializing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const side = createMockModel();
+		const { session } = harness.create({
+			sessionManager: manager,
+			config: {
+				sideStreamFn: side.stream,
+				preparedExtensions: [
+					{
+						path: "held",
+						resolvedPath: "held",
+						error: null,
+						factory: api => {
+							api.on("session_start", async () => {
+								initializing.resolve();
+								await release.promise;
+							});
+						},
+					},
+				],
+			},
+		});
+		const { adapter } = nativeWorkspace();
+		const controller = new BtwController({ ...makeCtx(session), sessionManager: manager }, adapter);
+		try {
+			expect(await controller.start("unsent quick", [screenshot])).toBe(true);
+			await initializing.promise;
+			expect(controller.handleCancel()).toBe(true);
+		} finally {
+			release.resolve();
+			await controller.dispose();
+		}
+		expect(side.calls).toHaveLength(0);
+		const saved = await BtwSessionStore.readRecords(manager.getArtifactsDir()!, harness.cwd);
+		expect(saved[0]).toMatchObject({ draft: "unsent quick", draftImages: [screenshot], turns: [] });
+	});
 
 	it("streams a durable quick answer in Main and reopens its saved thread from the card without taking the Main composer", async () => {
 		using temp = TempDir.createSync("@pi-btw-thread-note-");
@@ -1808,6 +2092,15 @@ it("opens a durable BTW pane, continues a quick answer once, and restores each d
 		expect(clickNew()).toBe(true);
 		send("hold side input");
 		await sideInputArrived.promise;
+		const move = vi.fn(async () => false);
+		await controller.withSessionMove(move);
+		expect(move).not.toHaveBeenCalled();
+		agentPauseGate.pause();
+		try {
+			expect(agentPauseGate.ready).toBe(false);
+		} finally {
+			agentPauseGate.resume();
+		}
 		controller.closeView();
 		expect(await controller.start("")).toBe(true);
 		expect(draw()).not.toContain("reply for second question");

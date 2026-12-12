@@ -1657,6 +1657,18 @@ function ThreadTranscriptBody(props: {
 				}
 				if (readAgentsPaused(thread.conversation.sessionManager.getBranch()))
 					return <text text="BTW thread paused · /continue to resume" tone="muted" />;
+				if (
+					final?.role === "assistant" &&
+					final.stopReason === "aborted" &&
+					thread.phase !== "running" &&
+					props.canRetry()
+				) {
+					return (
+						<row role="omp.error.actions" onAction={act => onAction(act)}>
+							<PaneButton id="retry" label="Retry" />
+						</row>
+					);
+				}
 			}}
 		</>
 	);

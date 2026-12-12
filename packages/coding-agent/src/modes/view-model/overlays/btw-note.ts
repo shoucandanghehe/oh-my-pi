@@ -46,19 +46,21 @@ export function projectBtwThreadNote(thread: BtwThread | RestoredBtwThread): Btw
 	const request = live?.request;
 	const messages = checkpoint.trailingMessages ?? [];
 	const input = messages.findLast(message => message.role === "user");
-	const running =
-		thread.phase === "running" &&
+	// /continue and /retry run on the session directly, not through a new prompt.
+	const running = thread.phase === "running";
+	const streaming =
+		running &&
 		request !== undefined &&
 		(!request.userMessage || request.userMessage.timestamp !== turns.at(-1)?.createdAt);
-	if (running || input || turns.length === 0 || thread.error !== undefined) {
-		const replies = running
+	if (streaming || input || turns.length === 0 || thread.error !== undefined) {
+		const replies = streaming
 			? [...request.messages, ...(request.streamMessage ? [request.streamMessage] : [])]
 			: messages;
 		const last = replies.findLast(message => message.role === "assistant");
 		const createdAt =
-			(running ? (request.userMessage?.timestamp ?? request.timestamp) : input?.timestamp) ?? thread.createdAt;
+			(streaming ? (request.userMessage?.timestamp ?? request.timestamp) : input?.timestamp) ?? thread.createdAt;
 		turns.push({
-			question: running
+			question: streaming
 				? request.input
 				: !input
 					? thread.mainQuestion

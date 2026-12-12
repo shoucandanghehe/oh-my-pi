@@ -292,23 +292,34 @@ TUI and ACP/RPC dispatch the shared built-in registry before `session.prompt(...
 
 The interrupt key (Esc by default), Enter, Space, or Ctrl+C resumes; Ctrl+C does not abort agents.
 
+Once the pause screen is ready, press `q` to save and exit. Reopen the
+session and run `/continue` in Main to resume the parked turns, including
+the participating Agent and BTW threads.
+
+### Queued compaction
+
+`/queue /compact [mode] [focus]` waits for the current run and earlier
+input to finish. Main, Agent and BTW hold subsequent input for that
+conversation until compaction finishes. Editing a queued compaction returns
+it and all later held items to the draft in order. Earlier items stay queued.
+Editing an ordinary message takes back just that message.
+
 ## 11) Built-in command note: `/btw`
 
 `/btw <question>` asks an independent side question about the transcript being
 viewed: the focused subagent's session when one is focused, otherwise the main
-session. It uses that session's active model and context, including partial
-streaming assistant text. In Main's durable workspace, bare `/btw` opens the
-thread pane. Without a workspace, in a focused subagent or as a guest, it opens
-the current view's history with the newest question selected.
+session. In Main's durable workspace, bare `/btw` opens the thread pane.
+The first send freezes Main's last request as described below. In the
+history-only view (a focused subagent, a guest or a session without a
+workspace), bare `/btw` selects the newest question.
 
 In the interactive composer, one leading `?` followed by question text is a
 shortcut for `/btw <question>`. A bare `?` or a draft starting with consecutive
 question marks (`??`) submits as a normal prompt.
 
-Saved side questions are not appended to the main transcript or sent as history
-to unrelated turns. Each new `/btw <question>` remains independent; explicit
-follow-ups include only the selected side conversation alongside the current
-viewed-session context.
+Each question stays outside the main transcript. Follow-ups use the
+selected topic's conversation. In the history-only view they also include
+the current viewed-session context, including partial streaming assistant text.
 
 Previous questions and answers are replayed as separate `user` and `assistant`
 messages, followed by the new user question, rather than embedded in one prompt.
@@ -322,12 +333,10 @@ owning session's conversation and other topics. Successful serialized follow-ups
 after a cancelled, failed, or interrupted turn the next request uses a new
 transport generation, so an unwinding request cannot share its state.
 Standalone ephemeral callers without a conversation key keep per-request IDs.
-Actual cache hits depend on the provider. The viewed session's context is still
-current, not frozen at the first question; advancing or compacting it can change
-the prefix.
-Saved BTW records contain visible answer text, not opaque provider reasoning or
-replay signatures, so restoration preserves the dialogue roles and text rather
-than a byte-for-byte native provider transcript.
+Actual cache hits depend on the provider. In the history-only view, advancing
+or compacting the viewed session can change the prefix. Restored topics
+use their saved native checkpoints when available and replay visible questions
+and answers for older records.
 
 - While an inline BTW is running, `Esc` cancels the request and keeps its partial
   answer visible as `Cancelled`. Press `Esc` again to close the panel.
@@ -421,6 +430,11 @@ An unsent draft on a retired model does not block other threads or Main's `/cont
 The original thread keeps its draft and model reference. Sending or resuming
 that thread reports the missing model instead of substituting Main's model.
 Stopping a paused BTW keeps its history and cancels the pending continuation.
+Closing the thread pane leaves running questions active. A normal exit or
+session switch interrupts them and retains each thread's history. Reopen a
+thread and choose **Retry**, press `F5`, or run `/retry` to retry its last
+interrupted turn. Unsent input returns to that thread's draft and stays
+there during retry.
 When a journal continues in a new file, BTW opens the complete continuation
 even if the previous writer has since recorded a clean exit. Divergent copies
 are kept and reported, and the other topics remain available.
