@@ -33,6 +33,7 @@ export interface BtwManagerOptions {
 	flushEvents?: () => Promise<void>;
 	closeEvents?: () => Promise<void>;
 	removeSession?: (key: string) => Promise<void>;
+	restoreUnsent?: (key: string, input: { text: string; images?: ImageContent[] }) => void;
 	createConversation: (
 		model: BtwThreadModelRef,
 		checkpoint: EphemeralConversationCheckpoint | undefined,
@@ -133,6 +134,7 @@ export class BtwManager {
 	readonly #flushEvents: BtwManagerOptions["flushEvents"];
 	readonly #closeEvents: BtwManagerOptions["closeEvents"];
 	readonly #removeSession: BtwManagerOptions["removeSession"];
+	readonly #restoreUnsent: BtwManagerOptions["restoreUnsent"];
 	readonly #createConversation: BtwManagerOptions["createConversation"];
 	readonly #createSideOptions: BtwManagerOptions["createSideOptions"];
 	readonly #nextKey: BtwManagerOptions["nextKey"];
@@ -152,6 +154,7 @@ export class BtwManager {
 		this.#flushEvents = options.flushEvents;
 		this.#closeEvents = options.closeEvents;
 		this.#removeSession = options.removeSession;
+		this.#restoreUnsent = options.restoreUnsent;
 		this.#createConversation = options.createConversation;
 		this.#createSideOptions = options.createSideOptions;
 		this.#nextKey = options.nextKey;
@@ -524,6 +527,8 @@ export class BtwManager {
 			timestamp: request.timestamp,
 		});
 		this.#onChange?.();
+		// Before admission the pane still owns the input and restores it on rejection.
+		let ownsInput = !onPromptAdmitted;
 		try {
 			await this.#flushEvents?.();
 			await this.session(key);
@@ -534,6 +539,7 @@ export class BtwManager {
 				signal: abortController.signal,
 				expandPromptTemplates: true,
 				onPromptAdmitted: () => {
+					ownsInput = true;
 					request.admission.resolve();
 					onPromptAdmitted?.();
 				},
@@ -569,6 +575,8 @@ export class BtwManager {
 			const aborted = abortController.signal.aborted;
 			thread.phase = aborted ? "ready" : "error";
 			thread.error = aborted ? undefined : error instanceof Error ? error.message : String(error);
+			const unsent = aborted && ownsInput && this.#pendingPrompt(thread);
+			if (unsent) this.#restoreUnsent?.(key, unsent);
 			this.#appendEvent({ version: 1, op: "terminal", key, error: thread.error });
 			await this.#flushEvents?.();
 			throw error;
@@ -582,16 +590,20 @@ export class BtwManager {
 		}
 	}
 
+	#pendingPrompt(thread: BtwThread) {
+		const request = thread.request;
+		if (!request || (request.userMessage && thread.conversation.session?.isMessageRecorded(request.userMessage)))
+			return;
+		return { text: request.input, images: request.images, attribution: "user" as const };
+	}
+
 	prepareForPausedExit(): void {
 		for (const thread of this.#threads.values()) {
 			this.persistDraft(thread.key);
 			if (thread.phase !== "running" || this.#stopping.has(thread.key)) continue;
 			const session = thread.conversation.session;
 			const request = thread.request;
-			const pendingPrompt =
-				request && (!request.userMessage || !session?.isMessageRecorded(request.userMessage))
-					? { text: request.input, images: request.images, attribution: "user" as const }
-					: undefined;
+			const pendingPrompt = this.#pendingPrompt(thread);
 			if (session) {
 				session.recordAgentsPaused([MAIN_AGENT_ID], pendingPrompt);
 			} else {
@@ -605,7 +617,9 @@ export class BtwManager {
 			}
 			request?.admission.reject(PAUSE_SHUTDOWN_ABORT_REASON);
 			thread.request = undefined;
-			thread.abortController?.abort(PAUSE_SHUTDOWN_ABORT_REASON);
+			// A resumed turn runs directly on the session, without a prompt controller.
+			if (thread.abortController) thread.abortController.abort(PAUSE_SHUTDOWN_ABORT_REASON);
+			else if (session?.agent.isPaused) session.abortForPausedExit();
 			thread.abortController = undefined;
 			thread.phase = "ready";
 		}
@@ -651,10 +665,13 @@ export class BtwManager {
 	}
 
 	async dispose(): Promise<void> {
-		this.prepareForPausedExit();
+		// A normal close interrupts live turns. Only the pause barrier can park them.
+		for (const thread of this.#threads.values()) {
+			if (thread.phase === "running") void this.abort(thread.key);
+		}
 		try {
 			await Promise.all(this.#stopping.values());
-			await this.#flushEvents?.();
+			await this.flushEvents();
 		} finally {
 			try {
 				for (const unsubscribe of this.#subscriptions.values()) unsubscribe();
@@ -668,29 +685,12 @@ export class BtwManager {
 
 	/** Stop old-session work after a successful session transition without writing into the new session. */
 	async abandon(): Promise<void> {
-		this.prepareForPausedExit();
-		const threads = [...this.#threads.values()];
-		for (const unsubscribe of this.#subscriptions.values()) unsubscribe();
-		this.#subscriptions.clear();
-		for (const thread of threads) {
-			thread.request = undefined;
-			thread.abortController?.abort();
-			thread.abortController = undefined;
-		}
+		await this.dispose();
 		this.#threads.clear();
 		this.#childKeys.length = 0;
 		this.#preparedPromotions.clear();
 		this.#dirtyDrafts.clear();
 		this.#activeKey = undefined;
-		try {
-			await Promise.all(this.#stopping.values());
-		} finally {
-			try {
-				await Promise.all(threads.map(thread => thread.conversation.disposeExtensionRuntime()));
-			} finally {
-				await this.#closeEvents?.();
-			}
-		}
 	}
 
 	#createEvent(thread: BtwThread): Extract<BtwThreadEvent, { op: "create" }> {

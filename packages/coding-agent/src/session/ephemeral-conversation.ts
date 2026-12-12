@@ -1,4 +1,4 @@
-import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, type AgentTool, PAUSE_SHUTDOWN_ABORT_REASON } from "@oh-my-pi/pi-agent-core";
 import { calculateContextTokens, hasContextTokenUsage } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Effort, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -546,6 +546,7 @@ export class EphemeralConversation {
 			let aborting: Promise<void> | undefined;
 			const abort = (): void => {
 				const reason: unknown = options.signal?.reason;
+				if (reason === PAUSE_SHUTDOWN_ABORT_REASON && session.agent.isPaused) return session.abortForPausedExit();
 				aborting ??= session.abort({
 					reason: reason instanceof Error ? reason.message : reason === undefined ? undefined : String(reason),
 				});
