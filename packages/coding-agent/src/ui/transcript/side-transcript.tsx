@@ -144,7 +144,8 @@ export function SideAssistantBlock(props: {
 				...props.model,
 				expandThinking: display.expanded,
 				textRenderers: () => display.runner()?.getAssistantTextRenderers() ?? [],
-				thinkingRenderers: () => display.runner()?.getAssistantThinkingRenderers() ?? [],
+				thinkingRenderers:
+					props.model.thinkingRenderers ?? (() => display.runner()?.getAssistantThinkingRenderers() ?? []),
 			}}
 		/>
 	);

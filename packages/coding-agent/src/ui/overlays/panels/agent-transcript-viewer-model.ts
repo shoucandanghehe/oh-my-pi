@@ -33,7 +33,6 @@ import type {
 	AgentTranscriptSource,
 } from "../../../modes/view-model/overlays/agent-transcript-viewer";
 import type { ExtensionRunner } from "../../../extensibility/extensions/runner";
-import type { AgentHubSession } from "../../../registry/agent-hub-types";
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
 import {
 	customMessageEntryMessage,
@@ -52,7 +51,12 @@ import { SideTranscriptLinks } from "../../transcript/side-links";
 import { SideToolCalls } from "../../transcript/side-tool-calls";
 import { fileChangeToolCall, type ToolCall, type ToolCallOptions } from "../../transcript/tool-block";
 import type { LineValue } from "./common";
-import { type AgentViewSession, isLocalAgentSession } from "../../../session/agent-session-handle";
+import {
+	type AgentSessionHandle,
+	type AgentViewSession,
+	isAgentViewSession,
+	isLocalAgentSession,
+} from "../../../session/agent-session-handle";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { sendOperatorMessage } from "../../../registry/agent-chat";
 
@@ -69,7 +73,7 @@ export interface ViewerAgentRef {
 	readonly status: ViewerAgentStatus;
 	readonly parentId?: string;
 	readonly sessionFile?: string | null;
-	readonly session?: Pick<AgentHubSession, "getSessionStats"> | null;
+	readonly session?: AgentSessionHandle | null;
 }
 
 /**
@@ -381,12 +385,6 @@ export class AgentTranscriptViewerModel {
 
 	/** The latest progress; a running agent's elapsed time advances from the snapshot's arrival, as snapshots that would only advance the clock are not sent. */
 	progress(): ViewerProgress | undefined {
-		const observed = this.deps.observers?.getSession(this.deps.agentId);
-		const progress = observed?.progress;
-		const elapsed =
-			progress && observed.status === "active" && observed.progressAt !== undefined
-				? progress.durationMs + Math.max(0, Date.now() - observed.progressAt)
-				: progress?.durationMs;
 		const session = this.deps.liveSession?.() ?? this.ref()?.session;
 		if (session && !this.deps.remote) {
 			const stats = session.getSessionStats();
@@ -395,12 +393,13 @@ export class AgentTranscriptViewerModel {
 				contextWindow: stats.contextUsage?.contextWindow,
 				toolCount: stats.toolCalls,
 				cost: stats.cost,
-				durationMs: elapsed ?? 0,
+				durationMs: 0,
 			};
 		}
-		return progress && elapsed !== progress.durationMs && elapsed !== undefined
-			? { ...progress, durationMs: elapsed }
-			: progress;
+		const observed = this.deps.observers?.getSession(this.deps.agentId);
+		const progress = observed?.progress;
+		if (!progress || observed.status !== "active" || observed.progressAt === undefined) return progress;
+		return { ...progress, durationMs: progress.durationMs + Math.max(0, Date.now() - observed.progressAt) };
 	}
 
 	/** What the body says while there are no messages. */
@@ -461,22 +460,24 @@ export class AgentTranscriptViewerModel {
 			this.#refreshLive(live);
 			return;
 		}
-		if (this.#live) {
+		// Hub history retains journal ids for Activity navigation, but uses the selected
+		// session's renderers and link capabilities for as long as that session is live.
+		const ref = this.ref();
+		const session = ref?.session && isAgentViewSession(ref.session) ? ref.session : undefined;
+		if (this.#live || this.live.peek() !== session) {
 			batch(() => {
 				this.#live = undefined;
-				this.live.set(undefined);
+				this.#loading = undefined;
 				this.#links.bind(undefined, undefined);
 				this.#local = undefined;
 				this.#retireRows();
-				this.tools.bind(undefined);
-				this.runner.set(undefined);
-				this.settings.set(this.deps.settings);
+				this.#bindPresentation(session);
 				this.#streamMessage = undefined;
 				this.#streamBlocks.set([]);
 				this.#rebuild([]);
 			});
 		}
-		const file = this.ref()?.sessionFile;
+		const file = ref?.sessionFile;
 		if (!file) {
 			this.#clearLocal("none");
 			return;
@@ -512,15 +513,19 @@ export class AgentTranscriptViewerModel {
 		this.#loadFull(file, stat, allowAsync);
 	}
 
+	#bindPresentation(session: AgentViewSession | undefined): void {
+		this.live.set(session);
+		this.tools.bind(session);
+		this.runner.set(session && isLocalAgentSession(session) ? session.extensionRunner : undefined);
+		this.settings.set(session?.settings ?? this.deps.settings);
+	}
+
 	#refreshLive(session: AgentViewSession): void {
 		batch(() => {
 			if (this.#live?.session !== session) this.#retireRows();
-			this.live.set(session);
+			this.#bindPresentation(session);
 			const cwd = session.sessionManager.getCwd();
 			const linksChanged = this.#links.bind(session, cwd);
-			this.tools.bind(session);
-			this.runner.set(isLocalAgentSession(session) ? session.extensionRunner : undefined);
-			this.settings.set(session.settings);
 			const leaf = session.sessionManager.getLeafId();
 			const count = session.messages.length;
 			const streaming = session.isStreaming;
@@ -704,12 +709,13 @@ export class AgentTranscriptViewerModel {
 	#applyLocalEntries(file: string, entries: readonly AgentTranscriptEntry[], replace: boolean): void {
 		const header = entries.find(entry => entry.type === "session");
 		batch(() => {
+			const session = this.live.peek();
+			if (session) this.#links.bind(session, session.sessionManager.getCwd());
+			else if (replace || header) this.#links.bind(file, header?.cwd);
 			if (replace) {
 				this.model = undefined;
-				this.#links.bind(file, header?.cwd);
 				this.#rebuild(this.#messages(entries));
 			} else {
-				if (header) this.#links.bind(file, header.cwd);
 				const previousModel = this.model;
 				const messages = this.#messages(entries);
 				if (messages.length > 0) this.#append(messages);

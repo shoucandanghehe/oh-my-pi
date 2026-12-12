@@ -3,7 +3,7 @@ import { expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../src/config/settings";
 import type { TranscriptPresenter } from "../src/extensibility/extensions/render-types";
 import { agentTranscriptSource } from "../src/modes/agent-hub-runtime";
@@ -16,12 +16,13 @@ import type {
 import { SessionManager } from "../src/session/session-manager";
 import { JOB_RESULT_CUSTOM_TYPE } from "../src/session/transcript/tool-execution";
 import { captureStreamedToolArgs, restoreStreamedToolArgs } from "../src/thread/session-mirror";
-import { AgentWorkspaceTranscript } from "../src/ui/overlays/panels/agent-transcript-viewer";
+import { AgentTranscriptViewer, AgentWorkspaceTranscript } from "../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
+import { waitFor } from "./collab/helpers/throttled-host";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { mountLayer } from "./helpers/layer-terminal";
 
-function sideSession(label: string) {
+function sideSession(label: string, instanceKey?: string) {
 	const present: TranscriptPresenter = block => {
 		if (block.type !== "toolCall" || !isRecord(block.args)) return undefined;
 		const output = block.result?.content[0];
@@ -36,6 +37,8 @@ function sideSession(label: string) {
 	const previews: ToolStreamUpdateEvent[] = [];
 	const pending: ToolResultMessage[] = [];
 	const session = {
+		instanceKey,
+		getSessionStats: () => ({ toolCalls: 3, cost: 0.25 }),
 		agent: { state, getPendingToolResults: () => pending },
 		get messages() {
 			return saved;
@@ -78,6 +81,99 @@ function sideSession(label: string) {
 		emit: (event: AgentSessionEvent) => listeners.forEach(listener => listener(event)),
 	};
 }
+
+it("updates the worker pane when its host-side thinking translation arrives, but not after switching sessions", () => {
+	const worker = sideSession("worker", "999:worker");
+	const next = sideSession("next");
+	const message = createAssistantMessage("Answer");
+	message.content.unshift({ type: "thinking", thinking: "Worker reasoning" });
+	worker.state.streamMessage = message;
+	let refresh: (() => void) | undefined;
+	let translated: string | undefined;
+	worker.session.extensionRunner!.getAssistantThinkingRenderers = () => [
+		context => {
+			refresh = context.requestRender;
+			return translated ? { type: "replace", component: { render: () => [translated!] } } : undefined;
+		},
+	];
+	let current = worker.session;
+	const model = new AgentTranscriptViewerModel({
+		agentId: "worker",
+		transcript: agentTranscriptSource,
+		registry: { get: () => ({ kind: "sub", status: "running" }) },
+		liveSession: () => current,
+		terminalRows: () => 30,
+		expandKeys: ["ctrl+o"],
+		hubKeys: [],
+		onClose: () => {},
+		onHubClose: () => {},
+	});
+	model.toggleExpanded();
+	const pane = mountLayer(() => (
+		<col>
+			<AgentWorkspaceTranscript model={model} />
+		</col>
+	));
+	try {
+		expect(pane.text()).toContain("Worker reasoning");
+		translated = "Translated worker reasoning";
+		refresh?.();
+		expect(pane.text()).toContain(translated);
+		expect(pane.text()).not.toContain("Worker reasoning");
+		next.saved.push(createAssistantMessage("Replacement session"));
+		current = next.session;
+		model.poll();
+		translated = "Stale translation";
+		refresh?.();
+		expect(pane.text()).toContain("Replacement session");
+		expect(pane.text()).not.toContain(translated);
+	} finally {
+		pane.dispose();
+		model.dispose();
+	}
+});
+
+it("renders Hub journal entries with the live agent's extensions and drops them when the agent parks", async () => {
+	await using dir = await TempDir.create("omp-hub-render-");
+	const sessionFile = dir.join("history.jsonl");
+	const message = createAssistantMessage("Archived answer");
+	message.content.unshift({ type: "thinking", thinking: "Archived reasoning" });
+	await Bun.write(
+		sessionFile,
+		`${JSON.stringify({ type: "message", id: "target", parentId: null, timestamp: new Date(0).toISOString(), message })}\n`,
+	);
+	const { session } = sideSession("hub");
+	session.extensionRunner!.getAssistantThinkingRenderers = () => [
+		({ text }) => ({ render: () => [`Hub translation: ${text}`] }),
+	];
+	let live: AgentViewSession | null = session;
+	const model = new AgentTranscriptViewerModel({
+		agentId: "worker",
+		transcript: agentTranscriptSource,
+		registry: { get: () => ({ kind: "sub", status: live ? "running" : "parked", sessionFile, session: live }) },
+		observers: { getSession: () => ({ progress: { durationMs: 65_000, toolCount: 9, cost: 1 } }) },
+		terminalRows: () => 30,
+		expandKeys: ["ctrl+o"],
+		hubKeys: [],
+		onClose: () => {},
+		onHubClose: () => {},
+		initialEntryId: "target",
+	});
+	const pane = mountLayer(() => <AgentTranscriptViewer model={model} />);
+	try {
+		expect(pane.text()).toContain("Archived answer");
+		expect(model.progress()).toMatchObject({ toolCount: 3, cost: 0.25, durationMs: 0 });
+		expect(pane.text()).toContain("Hub translation: Archived reasoning");
+		live = null;
+		model.poll();
+		await waitFor(() => pane.text().includes("Archived answer"), "parked Hub transcript did not reload", 1000);
+		expect(model.progress()?.durationMs).toBe(65_000);
+		expect(pane.text()).not.toContain("Hub translation");
+	} finally {
+		pane.dispose();
+		model.dispose();
+	}
+});
 
 it("restores the latest edit preview on side-pane attach and routes live previews to the same card", () => {
 	const side = sideSession("side");
