@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
@@ -19,6 +20,7 @@ import {
 	type BtwPaneDraft,
 	type BtwQueueEdit,
 } from "../src/ui/overlays/panels/btw-conversation-pane";
+import { waitFor } from "./collab/helpers/throttled-host";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { keyEvent } from "./helpers/input-harness";
 
@@ -194,6 +196,54 @@ async function mount(cwd: string, initialThreads: readonly BtwThread[], tray = f
 		[Symbol.dispose]: close,
 	};
 }
+
+test("BTW resolves saved links in the displayed topic and gains its own skill links when the session loads", async () => {
+	await using dir = await TempDir.create("omp-btw-links-");
+	const cwd = dir.join("first");
+	const other = dir.join("other");
+	const filePath = dir.join("fixture", "SKILL.md");
+	await Bun.write(path.join(cwd, "notes.md"), "first report");
+	await Bun.write(path.join(other, "notes.md"), "other report");
+	await Bun.write(filePath, "skill");
+	const replyText = "[report](notes.md#L7) and [guide](skill://fixture)";
+	const turns = [{ input: "Links?", timestamp: 1, replyText, assistantMessage: createAssistantMessage(replyText) }];
+	const auth = createInMemoryAuthStorage();
+	const first = topic("first", cwd, turns, {
+		createSession: async sessionManager => ({
+			session: new AgentSession({
+				agent: new Agent(),
+				sessionManager,
+				settings: Settings.isolated(),
+				modelRegistry: new ModelRegistry(auth, dir.join("models.yml")),
+				skills: [
+					{ name: "fixture", description: "guide", source: "user", filePath, baseDir: path.dirname(filePath) },
+				],
+			}),
+		}),
+	});
+	try {
+		using ui = await mount(dir.path(), [first, topic("other", other, turns)]);
+		const transcript = () => {
+			ui.refresh();
+			return JSON.stringify(ui.doc.shape("main"));
+		};
+		const note = (base: string) => `${pathToFileURL(path.join(base, "notes.md")).pathname}#L7`;
+		const guide = pathToFileURL(filePath).pathname;
+		await waitFor(() => transcript().includes(note(cwd)), "saved BTW link stayed relative", 1000);
+		expect(transcript()).toContain("skill://fixture");
+		await first.conversation.initializeExtensionRuntime();
+		ui.update();
+		await waitFor(() => transcript().includes(guide), "BTW did not resolve its newly available skill", 1000);
+		ui.key("tab");
+		await waitFor(() => transcript().includes(note(other)), "the next topic did not use its own cwd", 1000);
+		expect(transcript()).not.toContain(note(cwd));
+		expect(transcript()).not.toContain(guide);
+		expect(transcript()).toContain("skill://fixture");
+	} finally {
+		await first.conversation.disposeExtensionRuntime();
+		auth.close();
+	}
+});
 
 test("the native BTW thread picker searches titles and exposes state and drafts", async () => {
 	const a = topic("alpha", process.cwd());
