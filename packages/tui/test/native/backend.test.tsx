@@ -1096,6 +1096,61 @@ describe("native pacing and transport", () => {
 		expect(doc.shape("main")).toEqual([{ k: "text", p: { text: "again" } }]);
 	});
 
+	it("recovers a missing final reply once per rejected redraw without restoring evicted history", async () => {
+		const compacted = signal(false);
+		const answer = (
+			<text key="answer" ref={settle}>
+				Final reply
+			</text>
+		);
+		const divider = <text key="divider">Compacted</text>;
+		const h = await mount(() => ({
+			main: [
+				<text key="old" ref={settle}>
+					Old history
+				</text>,
+				() => (compacted() ? answer : null),
+				divider,
+			],
+			dock: <editor key="draft" text="Next question" />,
+		}));
+		const doc = h.doc();
+		// Retention reported the old row, but the terminal also lost the target of the next patch.
+		expect(
+			doc.apply([
+				["del", "main/old"],
+				["del", "main/divider"],
+			]),
+		).toEqual([]);
+		h.fire({ ev: "gone", sf: "s:t", ids: ["main/old"] });
+		h.run(() => compacted.set(true));
+		expect(h.tern.errors.splice(0)).toEqual([
+			expect.stringContaining("not a child of main"),
+			expect.stringContaining("main/answer"),
+		]);
+		const frame = h.tern.frames.at(-1)!;
+		const error = {
+			ev: "error",
+			sf: frame.sf,
+			s: frame.s,
+			op: 0,
+			msg: "main/divider is not a child of main",
+		} as const;
+		h.fire({ ...error, sf: "another" });
+		expect(doc.nodes.has("main/answer")).toBe(false);
+		const before = h.frames();
+		h.fire(error, { ...error, op: 1, msg: "unknown id main/answer" });
+		expect(doc.shape("main")).toEqual([
+			{ k: "text", p: { text: "Final reply" } },
+			{ k: "text", p: { text: "Compacted" } },
+		]);
+		expect(doc.nodes.get("dock/draft")?.p.text).toBe("Next question");
+		h.fire(error);
+		h.clock.advance(RESYNC_INTERVAL_MS);
+		h.settle();
+		expect(h.frames() - before).toBe(1);
+	});
+
 	it("reopens a lost surface and redraws it, ignoring late errors for frames from the old surface", async () => {
 		const text = signal("before");
 		const h = await mount(() => ({ main: <text>{text}</text> }));
@@ -1151,8 +1206,9 @@ describe("native pacing and transport", () => {
 				Removed from the new view
 			</text>
 		);
+		const answer = <text key="answer" ref={settle} text={() => (replace() ? "Final reply" : "Previous row")} />;
 		const [a, b, c] = ["a", "b", "c"].map(key => <text key={key}>{block}</text>);
-		const h = await mount(() => ({ main: () => (replace() ? [a, old, b, c] : [removed, old]) }), {
+		const h = await mount(() => ({ main: () => (replace() ? [a, old, b, c, answer] : [removed, old, answer]) }), {
 			credits: 3,
 			autoAck: false,
 		});
@@ -1167,20 +1223,24 @@ describe("native pacing and transport", () => {
 		expect(frameSizes()).toHaveLength(1);
 		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(24 * 1024 * 1024);
 
-		// Retention can remove both a queued insertion anchor and a row about to be deleted.
+		// The terminal still holds the old answer: its replacement is in the unsent batch.
 		const doc = h.doc();
 		expect(
 			doc.apply([
 				["del", "main/old"],
 				["del", "main/removed"],
+				["del", "main/answer"],
 			]),
 		).toEqual([]);
-		h.tern.event({ ev: "gone", sf: "s:t", ids: ["main/old", "main/removed"] });
+		h.tern.event({ ev: "gone", sf: "s:t", ids: ["main/old", "main/removed", "main/answer"] });
 		h.tern.ackAll();
 		h.settle();
 		expect(frameSizes()).toHaveLength(2);
+		h.tern.ackAll();
+		h.settle();
 		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(24 * 1024 * 1024);
-		expect(doc.tree("main").c?.map(node => node.id)).toEqual(["main/a", "main/b", "main/c"]);
+		expect(doc.tree("main").c?.map(node => node.id)).toEqual(["main/a", "main/b", "main/c", "main/answer"]);
+		expect(doc.nodes.get("main/answer")?.p.text).toBe("Final reply");
 	});
 
 	it("chunks frames over the negotiated APC limit", async () => {

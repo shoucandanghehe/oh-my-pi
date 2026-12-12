@@ -355,7 +355,10 @@ export class Reconciler {
 	 * what a lost frame carried: the next frame deletes the regions, then adds them anew.
 	 */
 	resync(): void {
+		// The terminal still owns its retention boundary on this surface.
+		const evicted = this.#evicted;
 		this.reset();
+		this.#evicted = evicted;
 		this.#staleRegions = REGION_IDS;
 	}
 
@@ -382,13 +385,15 @@ export class Reconciler {
 	}
 
 	/** Forget settled `main` subtrees evicted by Tern; record lost ids and next siblings if ops are queued. */
-	forget(ids: readonly string[], gone?: Map<string, string | null>): void {
+	forget(ids: readonly string[], gone?: Map<string, string | null>, replacements?: ReadonlySet<string>): void {
 		let lost = false;
 		for (const id of ids) {
 			const rec = this.#byId.get(id);
-			if (!rec?.node || rec.parent !== this.#main || !rec.settled) continue;
+			const replacing = replacements?.has(id);
+			if (!rec?.node || rec.parent !== this.#main || (!rec.settled && !replacing)) continue;
 			lost = true;
-			(this.#evicted ??= new WeakSet()).add(rec.node);
+			// Discard the stale placement, but let the next pass place its unsent successor afresh.
+			if (!replacing) (this.#evicted ??= new WeakSet()).add(rec.node);
 			this.#release(rec, gone);
 			this.#ids.delete(id);
 		}

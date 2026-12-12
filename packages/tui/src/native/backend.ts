@@ -7,9 +7,8 @@
  * before and the terminal lists `adopt`. A `gone` or the first unknown-surface
  * error reopens it fresh; another rejection before an ack pauses frames until
  * `gone` or restart. {@link NativeBackend.stop} closes a known surface (`x`).
- * An `error` naming no surface is a message the terminal could not take whole
- * (a corrupted frame, a dropped chunk sequence): the next frame deletes the
- * regions and describes the surface again in place, at most once per
+ * A lost message or a rejected patch referencing a missing node leaves the
+ * terminal's document behind. Describe it again in place, at most once per
  * {@link RESYNC_INTERVAL_MS}.
  *
  * Frames: large reconciliations go out as ordered, byte-bounded batches.
@@ -185,6 +184,8 @@ export class NativeBackend {
 	#stalledSince: number | undefined;
 	/** When the surface was last described again after a lost message. */
 	#resyncAt = Number.NEGATIVE_INFINITY;
+	/** A redraw supersedes every patch sent before it, including errors still in transit. */
+	#resyncedThrough = 0;
 	#cancelResync: (() => void) | undefined;
 	#stallResets = 0;
 	/** Unsent changes echo user input (the next frame may overdraw the credits). */
@@ -369,7 +370,8 @@ export class NativeBackend {
 			return;
 		}
 		this.#resyncAt = clock.now();
-		logger.warn("TSP: the terminal lost a message; describing the surface again", { sf: this.id });
+		this.#resyncedThrough = this.#seq;
+		logger.warn("TSP: describing the out-of-sync surface again", { sf: this.id });
 		this.#pending = undefined;
 		this.#reconciler!.resync();
 		this.requestFrame();
@@ -464,15 +466,19 @@ export class NativeBackend {
 			reconciler.forget(ids);
 			return;
 		}
+		const { ops, start } = pending;
+		// A queued replacement reuses its predecessor's id. Only the predecessor was evicted.
+		const replacements = new Set<string>();
+		for (let i = start; i < ops.length; i++) {
+			const op = ops[i]!;
+			if (op[0] === "add" && op[2] === "main") replacements.add(op[1]);
+		}
 		const gone = new Map<string, string | null>();
-		reconciler.forget(ids, gone);
-		// An evicted id the reconciler still holds (a changed settled block queued
-		// as del + add) keeps its ops so the add recreates it; drop the rest.
+		reconciler.forget(ids, gone, replacements);
 		for (const id of ids) if (!gone.has(id) && !reconciler.resolve({ id })) gone.set(id, null);
 		if (gone.size === 0) return;
 		// The terminal can evict between batches. Skip ops for lost nodes and
 		// keep surviving insertions in order if their `before` sibling was lost.
-		const { ops, start } = pending;
 		let end = start;
 		for (let i = start; i < ops.length; i++) {
 			let op = ops[i]!;
@@ -568,12 +574,18 @@ export class NativeBackend {
 					this.#resync();
 					return;
 				}
-				if (
-					event.sf !== this.id ||
-					event.msg !== `unknown surface ${this.id}` ||
-					(event.s !== undefined && !this.#isCurrentFrame(event.s))
-				)
+				if (event.sf !== this.id || (event.s !== undefined && !this.#isCurrentFrame(event.s))) return;
+				if (event.msg !== `unknown surface ${this.id}`) {
+					if (
+						event.op !== undefined &&
+						event.s !== undefined &&
+						event.s > this.#resyncedThrough &&
+						(event.msg.startsWith("unknown id ") || event.msg.includes(" is not a child of "))
+					) {
+						this.#resync();
+					}
 					return;
+				}
 				if (this.#surfaceState === "open") {
 					logger.debug("TSP: terminal does not know the surface; reopening it", { sf: this.id });
 					this.#surfaceState = "reopening";
