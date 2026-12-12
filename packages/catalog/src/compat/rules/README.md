@@ -257,7 +257,7 @@ One object axis carries a computed form: `long-context-cost` accepts either the 
 
 `remote-image-urls #false` marks a provider that rejects remote https image URLs and accepts only inline base64 data URLs. The coding agent's image broker reads it through `rejectsRemoteImageUrls` and never attaches mirror URLs for that provider. Unassigned means the API shape decides.
 
-`prompt-cache-persistent #true` leaves expiry to the provider on its own endpoint (logged-in Codex accounts). The coding agent reads it through `isPromptCachePersistent` and skips timer-based expiry and idle compaction. This does not guarantee a cache hit. A custom `baseUrl` reusing the provider id does not qualify.
+`prompt-cache-persistent #true` leaves expiry to the provider on its own endpoint (logged-in Codex accounts). `isPromptCachePersistent` applies this default to first-party hosts only. An explicit `promptCachePersistent` on the model takes precedence on any host. This skips timed refresh and idle compaction; it does not guarantee a cache hit.
 
 `side-turn-cache` declares when a forked `:side:` turn shares the live conversation's prompt cache (`"always"`, `"turn-end"`, or `"never"`; unassigned defaults to `"always"`). Read through `compat/side-turn-cache.ts` (`resolveSideTurnCache`, `canCacheMidTurnSideTurn`, `canCacheTurnEndSideTurn`). `"turn-end"` gates mid-turn automatic forks (`title-fork`, completion probes, speculative/bridge `handoff`); `"never"` additionally gates turn-end automatic forks (composer/precise predictions, idle recaps, idle-timer `handoff`). User-explicit turns (`/btw`, `/omfg`) are unaffected.
 

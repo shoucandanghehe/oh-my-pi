@@ -295,6 +295,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 			cacheRead: "number",
 			cacheWrite: "number",
 		},
+		"promptCachePersistent?": "boolean",
 		"promptCache?": {
 			"short?": "number",
 			"long?": "number",
@@ -359,6 +360,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 			"cacheRead?": "number",
 			"cacheWrite?": "number",
 		},
+		"promptCachePersistent?": "boolean",
 		"promptCache?": {
 			"short?": "number",
 			"long?": "number",
@@ -457,6 +459,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"api?": ApiSchema,
 		"headers?": { "[string]": "string" },
 		"compat?": ApiCompatSchema,
+		"promptCachePersistent?": "boolean",
 		"remoteCompaction?": RemoteCompactionSchema,
 		"authHeader?": "boolean",
 		"auth?": ProviderAuthSchema,

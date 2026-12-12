@@ -2566,8 +2566,8 @@ export class ModelRegistry {
 			selectProviderModels(this.#runtimeModelOverlays, providerFilter),
 		);
 		const withModelOverrides = this.#applyModelOverrides(collapseBuiltVariants(combined), this.#modelOverrides);
-		const withProviderBedrock = this.#applyProviderBedrockOverrides(withModelOverrides);
-		return this.#applyDiscoveryPolicies(this.#applyRuntimeProviderOverrides(withProviderBedrock));
+		const withProviderFields = this.#applyProviderFieldOverrides(withModelOverrides);
+		return this.#applyDiscoveryPolicies(this.#applyRuntimeProviderOverrides(withProviderFields));
 	}
 
 	#staticProjectionFor(providers: Set<string> | undefined): Model<Api>[] {
@@ -3286,7 +3286,6 @@ export class ModelRegistry {
 				baseUrlApis.add(providerApi);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
-			// Always set overrides when baseUrl/headers/apiKey/authHeader/compat/disableStrictTools/guardrail*/transport are present
 			if (
 				providerConfig.baseUrl ||
 				providerConfig.headers ||
@@ -3296,6 +3295,7 @@ export class ModelRegistry {
 				providerConfig.disableStrictTools ||
 				providerConfig.guardrailIdentifier ||
 				providerConfig.requestMetadata ||
+				providerConfig.promptCachePersistent !== undefined ||
 				providerConfig.remoteCompaction ||
 				providerConfig.transport
 			) {
@@ -3313,6 +3313,7 @@ export class ModelRegistry {
 					apiKey: providerConfig.apiKey,
 					authHeader: providerConfig.authHeader,
 					compat: mergeCompat(providerConfig.compat, disableStrictCompat),
+					promptCachePersistent: providerConfig.promptCachePersistent,
 					remoteCompaction: providerConfig.remoteCompaction,
 					transport: providerConfig.transport,
 					guardrailIdentifier: providerConfig.guardrailIdentifier,
@@ -4870,11 +4871,14 @@ export class ModelRegistry {
 		return built;
 	}
 
-	#applyProviderBedrockOverrides(models: Model<Api>[]): Model<Api>[] {
+	#applyProviderFieldOverrides(models: Model<Api>[]): Model<Api>[] {
 		if (this.#providerOverrides.size === 0) return models;
 		return models.map(model => {
 			const override = this.#providerOverrides.get(model.provider);
 			if (!override) return model;
+			if (model.promptCachePersistent === undefined && override.promptCachePersistent !== undefined) {
+				model = { ...model, promptCachePersistent: override.promptCachePersistent };
+			}
 			const bedrockFields = bedrockProviderFields(override);
 			if (
 				bedrockFields.guardrailIdentifier === undefined &&
@@ -6421,7 +6425,7 @@ export class ModelRegistry {
 							return this.#applyProviderTransportOverrideToModel(model, runtimeTransportOverride);
 						})
 					: nextModels;
-				this.#unprojectedModels = this.#applyProviderBedrockOverrides(nextModelsWithTransport);
+				this.#unprojectedModels = this.#applyProviderFieldOverrides(nextModelsWithTransport);
 				this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 				this.#invalidateProviderModelCache(providerName);
 			}
