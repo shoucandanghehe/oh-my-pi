@@ -518,6 +518,7 @@ export function bindComposerStatus(
 		},
 		{ equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon },
 	);
+	const hasModel = computed(() => statusLine.facts().model !== undefined);
 	composer.setSlots({
 		context: facts.context,
 		chips: <ComposerChips composer={composer} {...(options.annotate ? { annotate: options.annotate } : {})} />,
@@ -572,7 +573,7 @@ export function bindComposerStatus(
 			),
 		effort: () => {
 			const level = facts.effort();
-			if (level === undefined || statusLine.settings().compactThinkingLevel) return undefined;
+			if (!hasModel() || level === undefined || statusLine.settings().compactThinkingLevel) return undefined;
 			return (
 				<row
 					key="effort"

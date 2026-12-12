@@ -12,9 +12,9 @@ import {
 	type JSXNode,
 	type KeyEvent,
 	onCleanup,
-	Show,
 	signal,
 	type Signal,
+	structural,
 	type Surface,
 	untrack,
 } from "@oh-my-pi/pi-tui";
@@ -39,7 +39,6 @@ import { statusLineSettings } from "../../../modes/status-line-host";
 import { bindComposerStatus } from "../../../modes/interactive/frame";
 import { DEFAULT_WORKING_MESSAGE } from "../../../modes/interactive/working";
 import { cfgComposerShape, cfgDisplayShimmer } from "../../../modes/settings";
-import { readStatusLineSettings } from "../../../modes/status-line-host";
 import type { NativeWorkspaceSurface } from "../../../modes/native-workspace/workspace";
 import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import { materializeImageChipLinks } from "../../../modes/utils/ui-helpers";
@@ -206,6 +205,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 	readonly #overlays: Overlays;
 	readonly #selected;
 	readonly #threads;
+	readonly #statusSettings;
 	readonly #expanded = signal(false);
 	readonly #paneFocused = signal(true);
 	#focusGeneration = 0;
@@ -230,6 +230,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		this.#scroll = new NativePaneScroll(options.nativeSupports, options.keybindings, message =>
 			this.#notice.set(message),
 		);
+		this.#statusSettings = signal(statusLineSettings.get(options.settings));
 		this.#selected = computed(() => {
 			options.revision();
 			return options.selected()?.key;
@@ -254,6 +255,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 					newThread: () => this.#action("new"),
 				});
 		this.surface = createSurface(() => {
+			onCleanup(statusLineSettings.listen(options.settings, this.#statusSettings.set));
 			effect(() => {
 				const key = this.#selected();
 				if (key !== undefined) untrack(() => options.loadPresentation(key));
@@ -321,40 +323,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			const size = () => ({ rows: options.rows(), columns: options.columns() });
 			const above = <PaneExtensionWidgets runner={presentation} placement="aboveEditor" size={size} />;
 			const below = <PaneExtensionWidgets runner={presentation} placement="belowEditor" size={size} />;
-			const ansiStatus = !options.nativeSupports && (
-				<Show when={() => this.#displayed()?.conversation.session ?? options.mainSession}>
-					{session => {
-						const status = new SessionStatusLine(session, { workspacePane: true });
-						onCleanup(() => status.dispose());
-						onCleanup(statusLineSettings.listen(session.settings, () => status.reloadSettings()));
-						const line = createStatusLine({
-							settings: status.settings,
-							facts: () => {
-								const facts = status.facts();
-								const displayed = this.#displayed();
-								const hooks = displayed?.conversation.extensionStatuses;
-								return {
-									...facts,
-									sessionName: displayed?.title ?? facts.sessionName,
-									hooks: hooks
-										? [...hooks].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text)
-										: facts.hooks,
-								};
-							},
-							placement: () => ({ bar: "none", gap: false, autocomplete: this.#composer.completing() }),
-						});
-						effect(() => {
-							const composer = this.#composer;
-							composer.setStatus(line.chrome.composerStatus);
-							const focused =
-								(options.ansiWorkspace?.active() ?? "btw") === "btw" &&
-								this.surface.focused() === composer.field;
-							composer.setBorderColor(focused ? "accent" : "muted");
-						});
-						return line.panel;
-					}}
-				</Show>
-			);
+			const ansiStatus = !options.nativeSupports && (() => this.#ansiStatus());
 			return {
 				main: () => {
 					const transcript = (
@@ -549,7 +518,42 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 		}
 	}
 
-	readonly #nativeFacts = computed((): StatusFacts => {
+	#ansiStatus(): JSXNode {
+		const selected = structural(() => this.#displayed()?.conversation.session);
+		const live = structural(() => {
+			const session = selected();
+			if (!session) return undefined;
+			const status = new SessionStatusLine(session, { workspacePane: true });
+			onCleanup(() => status.dispose());
+			onCleanup(statusLineSettings.listen(session.settings, () => status.reloadSettings()));
+			return status;
+		});
+		const line = createStatusLine({
+			settings: () => live()?.settings() ?? this.#statusSettings(),
+			facts: () => {
+				const facts = live()?.facts();
+				if (!facts) return this.#threadFacts();
+				const displayed = this.#displayed();
+				const hooks = displayed?.conversation.extensionStatuses;
+				return {
+					...facts,
+					sessionName: displayed?.title ?? facts.sessionName,
+					hooks: hooks ? [...hooks].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text) : facts.hooks,
+				};
+			},
+			placement: () => ({ bar: "none", gap: false, autocomplete: this.#composer.completing() }),
+		});
+		effect(() => {
+			const composer = this.#composer;
+			composer.setStatus(line.chrome.composerStatus);
+			const focused =
+				(this.options.ansiWorkspace?.active() ?? "btw") === "btw" && this.surface.focused() === composer.field;
+			composer.setBorderColor(focused ? "accent" : "muted");
+		});
+		return line.panel;
+	}
+
+	readonly #threadFacts = computed((): StatusFacts => {
 		const thread = this.#displayed();
 		const { mainSession } = this.options;
 		const conversation = thread?.conversation;
@@ -577,8 +581,11 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 						name: threadDisplayModel(thread, undefined),
 						thinking: Boolean(savedEffort),
 					},
-			thinkingLevel: session?.thinkingLevel ?? savedEffort?.thinkingLevel ?? mainSession?.thinkingLevel,
-			autoThinking: session?.isAutoThinking ?? mainSession?.isAutoThinking,
+			thinkingLevel:
+				session?.thinkingLevel ??
+				savedEffort?.thinkingLevel ??
+				(thread?.started ? undefined : mainSession?.thinkingLevel),
+			autoThinking: session?.isAutoThinking ?? (thread?.started ? undefined : mainSession?.isAutoThinking),
 			autoResolvedLevel: session?.autoResolvedThinkingLevel(),
 			sessionName: thread?.started ? thread.title : undefined,
 			sessionId: conversation?.sessionManager.getSessionId(),
@@ -595,7 +602,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 				: false,
 			context: { window, tokens: context?.tokens ?? 0, percent: context?.percent ?? (window ? 0 : null) },
 			autoCompact: false,
-			cwd: this.options.cwd,
+			cwd: conversation?.sessionManager.getCwd() ?? this.options.cwd,
 			now: Date.now(),
 			subagents: 0,
 			jobs: 0,
@@ -688,7 +695,7 @@ export class BtwConversationPane implements NativeWorkspaceSurface {
 			composer.setShape(shape());
 			bindComposerStatus(
 				composer,
-				{ settings: () => readStatusLineSettings(options.settings), facts: this.#nativeFacts },
+				{ settings: this.#statusSettings, facts: this.#threadFacts },
 				{ shape, clickable: false, controls: this.#newThreadButton },
 			);
 		}

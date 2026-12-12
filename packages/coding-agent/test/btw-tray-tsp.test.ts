@@ -11,6 +11,7 @@ import { FakeTern, ManualClock } from "../../tui/test/native/fake-tern";
 import { KeybindingsManager } from "../src/config/keybindings/keybindings";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import { cfgStatusLineCompactThinkingLevel } from "../src/modes/settings";
 import { AgentSession } from "../src/session/agent-session";
 import { BtwThread } from "../src/session/btw-manager";
 import { EphemeralConversation, type EphemeralConversationTurn } from "../src/session/ephemeral-conversation";
@@ -528,9 +529,11 @@ test("with no BTW threads, the tray is absent but the composer + creates the fir
 	const dock = ui.doc.tree("dock");
 	expect([...visibleNodes(dock)].some(node => node.p?.role === "omp.tray")).toBe(false);
 	const bar = withRole(composer(dock), "omp.composer.bar", "composer bar");
+	expect([...visibleNodes(bar)].some(node => node.p?.role === "omp.composer.model")).toBe(false);
 	ui.actNode(withLabel(bar, "+").id);
 	expect(ui.selected()).toBe("new-1");
 	expect(trayCards(ui.doc.tree("dock")).map(card => card.p?.ref)).toEqual(["new-1"]);
+	expect(visibleText(withRole(ui.doc.tree("dock"), "omp.composer.model", "new topic model"))).toContain("mock");
 });
 
 test("live Tern feature changes swap the BTW tray for the working legacy thread picker and back", async () => {
@@ -648,6 +651,12 @@ test("the Tern BTW composer prompts for a side question and keeps its model, eff
 	const cost = withRole(frame, "omp.composer.usage", "composer cost");
 	expect(cost.p).toMatchObject({ spend: { paid: 0.125, subscription: 0 } });
 	expect(textValue(editor?.p?.placeholder)).toBe("Ask a side question…");
+	cfgStatusLineCompactThinkingLevel.set(live.session.settings, false);
+	await Promise.resolve();
+	ui.refresh();
+	const changed = composer(ui.doc.tree(ui.doc.root));
+	expect(visibleText(withRole(changed, "omp.composer.effort", "separate effort chip"))).toContain("high");
+	expect([...visibleNodes(changed)].some(node => node.p?.role === "omp.composer.model.effort")).toBe(false);
 });
 
 test("the Tern BTW fallback composer uses the side-question placeholder without Read-only", async () => {
