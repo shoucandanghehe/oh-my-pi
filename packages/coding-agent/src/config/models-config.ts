@@ -44,6 +44,7 @@ export interface ProviderValidationConfig {
 	oauthConfigured?: boolean;
 	discovery?: ProviderDiscovery;
 	compat?: ModelSpec<Api>["compat"];
+	promptCachePersistent?: boolean;
 	remoteCompaction?: unknown;
 	disableStrictTools?: boolean;
 	guardrailIdentifier?: string;
@@ -224,12 +225,13 @@ function validateProviderHasSettings(
 		!config.disableStrictTools &&
 		!config.guardrailIdentifier &&
 		!config.requestMetadata &&
+		config.promptCachePersistent === undefined &&
 		!config.remoteCompaction &&
 		!hasModelOverrides &&
 		!config.discovery
 	) {
 		throw new Error(
-			`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "auth: none", "compat", "disableStrictTools", "guardrailIdentifier", "requestMetadata", "remoteCompaction", "modelOverrides", "discovery", or "models"`,
+			`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "auth: none", "compat", "disableStrictTools", "guardrailIdentifier", "requestMetadata", "promptCachePersistent", "remoteCompaction", "modelOverrides", "discovery", or "models"`,
 		);
 	}
 }
@@ -331,6 +333,7 @@ function providerValidationConfig(providerConfig: ModelsConfigProvider): Provide
 		auth: (providerConfig.auth ?? "apiKey") as ProviderAuthMode,
 		discovery: providerConfig.discovery as ProviderDiscovery | undefined,
 		compat: providerConfig.compat,
+		promptCachePersistent: providerConfig.promptCachePersistent,
 		remoteCompaction: providerConfig.remoteCompaction,
 		disableStrictTools: providerConfig.disableStrictTools,
 		guardrailIdentifier: providerConfig.guardrailIdentifier,
