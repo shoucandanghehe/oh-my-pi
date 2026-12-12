@@ -403,11 +403,11 @@ describe("snapcompact archive read by another model", () => {
 	});
 
 	it.each([
-		["no installed font covers it", (capacity: number) => "abcd0123\u0378".repeat(4 * capacity)],
+		["no installed font covers it", (capacity: number) => "abcd0123\u{40000}".repeat(4 * capacity)],
 		[
 			"its frames would hold the glyphs no font covers",
 			(capacity: number) =>
-				`${"abcd0123".repeat((35 * capacity) / 8)}${"\u0378".repeat(capacity / 2)}${"abcd0123".repeat(capacity / 8)}`,
+				`${"abcd0123".repeat((35 * capacity) / 8)}${"\u{40000}".repeat(capacity / 2)}${"abcd0123".repeat(capacity / 8)}`,
 		],
 	])(
 		"sends a model that reads another frame shape the archive as text within its window share when %s",

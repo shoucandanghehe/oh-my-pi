@@ -11,7 +11,7 @@ import { createTestRegistry, createTestSession, disposeTestSessions } from "./he
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { assistantMsg, userMsg } from "./utilities";
 
-const UNRENDERABLE = "\u{378}".repeat(100);
+const UNRENDERABLE = "\u{40000}".repeat(100);
 const QWEN = "alibaba/qwen3-coder-480b-a35b-instruct";
 const AIML_CLAUDE = "claude-sonnet-4-5-20250929";
 

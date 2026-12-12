@@ -251,10 +251,10 @@ describe("scanRenderability", () => {
 		expect(await scanRenderability(text)).toMatchObject({ isSafe, unrenderableRatio: isSafe ? 0 : 1 });
 	});
 
-	// U+0378 is unassigned: no face has a glyph for it, so it prints as ? up to 5% of the transcript.
+	// Unifont can cover unassigned BMP characters. U+40000 is in a reserved plane and isn't a noncharacter.
 	it.each([
-		[`${"a".repeat(200)}\u{378}`, true, 1 / 201],
-		[`${"a".repeat(10)}${"\u{378}".repeat(5)}`, false, 5 / 15],
+		[`${"a".repeat(200)}\u{40000}`, true, 1 / 201],
+		[`${"a".repeat(10)}${"\u{40000}".repeat(5)}`, false, 5 / 15],
 	])("counts the glyphs %j prints as ?", async (text, isSafe, ratio) => {
 		const res = await scanRenderability(text);
 		expect(res.isSafe).toBe(isSafe);
@@ -900,7 +900,7 @@ describe("compact", () => {
 	});
 
 	it("keeps the entire transcript as text when too many characters cannot be covered", async () => {
-		const text = `${"readable history ".repeat(100)}${"\u{378}".repeat(200)}`;
+		const text = `${"readable history ".repeat(100)}${"\u{40000}".repeat(200)}`;
 		const options = { shape: SHAPES.openai, frameSize: 64, maxFrames: 1 };
 		expect(await frames(text, options)).toBe(0);
 		expect(await renderMany(text, options)).toEqual([]);
@@ -920,11 +920,11 @@ describe("compact", () => {
 		expect(archive.text).not.toMatch(/\p{Co}/u);
 	});
 	it("frames a history whose few uncoverable characters print as ? without rewriting its text", async () => {
-		const archive = archiveOf(await compactWith([user(`${"readable history ".repeat(200)}\u{378} tail`)]))!;
+		const archive = archiveOf(await compactWith([user(`${"readable history ".repeat(200)}\u{40000} tail`)]))!;
 		expect(archive.frames.length).toBeGreaterThan(0);
 		// The stored source and the plain-text edge keep the character; only frame pixels fall back.
-		expect(archive.text).toContain("\u{378} tail");
-		expect(archive.textTail).toContain("\u{378} tail");
+		expect(archive.text).toContain("\u{40000} tail");
+		expect(archive.textTail).toContain("\u{40000} tail");
 	});
 
 	it("re-renders later compactions from the kept source text, keeping the original head", async () => {
