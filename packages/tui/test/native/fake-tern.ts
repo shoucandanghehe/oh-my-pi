@@ -125,7 +125,9 @@ export class ModelDocument {
 				if (node.id !== id) return "id mismatch";
 				const error = this.#mount(node, parentId);
 				if (error) return error;
-				return this.#insert(parent, id, before);
+				const rejected = this.#insert(parent, id, before);
+				if (rejected) this.#remove(id);
+				return rejected;
 			}
 			case "set": {
 				const node = this.nodes.get(op[1]);
