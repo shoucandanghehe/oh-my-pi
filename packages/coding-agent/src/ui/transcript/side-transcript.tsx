@@ -28,6 +28,7 @@ export interface SideTranscriptDisplay {
 	readonly runner: Accessor<ExtensionRunner | undefined>;
 	readonly settings: Accessor<Settings | undefined>;
 	readonly expanded: Accessor<boolean>;
+	readonly obfuscator?: AssistantMessageModel["obfuscator"];
 	readonly presentation: (block: TranscriptBlock) => TranscriptPresentation;
 }
 
@@ -36,6 +37,7 @@ export function sideTranscriptDisplay(
 	runner: Accessor<ExtensionRunner | undefined>,
 	settings: Accessor<Settings | undefined>,
 	expanded: Accessor<boolean>,
+	obfuscator?: AssistantMessageModel["obfuscator"],
 ): SideTranscriptDisplay {
 	const revision = signal(0);
 	onCleanup(onTranscriptPresentersChanged(() => revision.update(value => value + 1)));
@@ -44,6 +46,7 @@ export function sideTranscriptDisplay(
 		runner,
 		settings,
 		expanded,
+		obfuscator,
 		presentation: block => resolveTranscriptPresentation(presenters(), block),
 	};
 }
@@ -143,9 +146,11 @@ export function SideAssistantBlock(props: {
 		<AssistantMessageBlock
 			model={{
 				...props.model,
+				obfuscator: props.model.obfuscator ?? display.obfuscator,
 				expandThinking: display.expanded,
 				textRenderers: () => display.runner()?.getAssistantTextRenderers() ?? [],
-				thinkingRenderers: () => display.runner()?.getAssistantThinkingRenderers() ?? [],
+				thinkingRenderers:
+					props.model.thinkingRenderers ?? (() => display.runner()?.getAssistantThinkingRenderers() ?? []),
 			}}
 		/>
 	);

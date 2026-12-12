@@ -94,6 +94,8 @@ function Block(props: {
 						actionMessage: () => block.view().actionMessage,
 						linkTargets: model.linkTargets,
 						usageItems: model.deps.settings ? usageItems(model.deps.settings) : undefined,
+						// A worker exposes the host-side thinking renderer used when focused.
+						thinkingRenderers: () => model.live()?.extensionRunner?.getAssistantThinkingRenderers() ?? [],
 						finalized: () => !block.view().transient,
 						transient: () => block.view().transient,
 						reacts: () => block.view().recorded,

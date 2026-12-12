@@ -10,7 +10,6 @@
  * read-only.
  */
 import type * as fs from "node:fs";
-import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getPreservedArchive } from "@oh-my-pi/snapcompact";
@@ -27,8 +26,6 @@ import { formatDuration, logger } from "@oh-my-pi/pi-utils";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../../atoms";
 import type { Settings } from "../../../config/settings";
-import { resolveMarkdownLinkHrefs } from "../../../internal-urls/hyperlink-targets";
-import { extractUriScheme } from "../../../internal-urls";
 import type { AgentHubRemote } from "../../../modes/view-model/overlays/agent-hub";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import type { SentPrompt } from "../../transcript/messages/user-message";
@@ -37,7 +34,6 @@ import type {
 	AgentTranscriptSource,
 } from "../../../modes/view-model/overlays/agent-transcript-viewer";
 import type { ExtensionRunner } from "../../../extensibility/extensions/runner";
-import type { AgentHubSession } from "../../../registry/agent-hub-types";
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
 import {
 	customMessageEntryMessage,
@@ -52,11 +48,16 @@ import {
 	sameAssistantTurn,
 	splitAssistantMessageToolTimeline,
 } from "../../../session/transcript/transcript-render-helpers";
-import { type LinkTargetHost, refreshAssistantMessageLinkTargets } from "../../../session/transcript/link-targets";
+import { SideTranscriptLinks } from "../../transcript/side-links";
 import { SideToolCalls } from "../../transcript/side-tool-calls";
 import { fileChangeToolCall, type ToolCall, type ToolCallOptions } from "../../transcript/tool-block";
 import type { LineValue } from "./common";
-import { type AgentViewSession, isLocalAgentSession } from "../../../session/agent-session-handle";
+import {
+	type AgentSessionHandle,
+	type AgentViewSession,
+	isAgentViewSession,
+	isLocalAgentSession,
+} from "../../../session/agent-session-handle";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { sendOperatorMessage } from "../../../registry/agent-chat";
 
@@ -73,7 +74,7 @@ export interface ViewerAgentRef {
 	readonly status: ViewerAgentStatus;
 	readonly parentId?: string;
 	readonly sessionFile?: string | null;
-	readonly session?: Pick<AgentHubSession, "getSessionStats"> | null;
+	readonly session?: AgentSessionHandle | null;
 }
 
 /**
@@ -222,14 +223,6 @@ interface LocalState extends LocalSource {
 	readonly sentinels: readonly Sentinel[];
 }
 
-interface ViewerLinks {
-	readonly owner: AgentViewSession | string;
-	readonly cwd: string;
-	readonly host: LinkTargetHost;
-	readonly pending: Set<AssistantMessage>;
-	running: boolean;
-}
-
 function readRange(source: AgentTranscriptSource["fs"], file: string, offset: number, length: number): Buffer {
 	const buffer = Buffer.alloc(Math.max(0, length));
 	if (length <= 0) return buffer;
@@ -270,8 +263,9 @@ export class AgentTranscriptViewerModel {
 	readonly rev = signal(0);
 	readonly blocks = signal<readonly ViewerBlock[]>([]);
 	readonly live = signal<AgentViewSession | undefined>(undefined);
-	readonly cwd = signal<string | undefined>(undefined);
-	readonly linkTargets = signal<ReadonlyMap<string, string>>(new Map());
+	readonly #links = new SideTranscriptLinks();
+	readonly cwd = this.#links.cwd;
+	readonly linkTargets = this.#links.targets;
 	#streamMessage: AssistantMessage | undefined;
 	readonly #streamBlocks = signal<readonly ViewerBlock[]>([], {
 		equals: (left, right) => left.length === right.length && left.every((row, index) => row === right[index]),
@@ -312,7 +306,6 @@ export class AgentTranscriptViewerModel {
 	#remoteFile: TranscriptFileIdentity | undefined;
 
 	#local: LocalState | undefined;
-	#links: ViewerLinks | undefined;
 	#live:
 		| {
 				session: AgentViewSession;
@@ -392,12 +385,6 @@ export class AgentTranscriptViewerModel {
 
 	/** The latest progress; a running agent's elapsed time advances from the snapshot's arrival, as snapshots that would only advance the clock are not sent. */
 	progress(): ViewerProgress | undefined {
-		const observed = this.deps.observers?.getSession(this.deps.agentId);
-		const progress = observed?.progress;
-		const elapsed =
-			progress && observed.status === "active" && observed.progressAt !== undefined
-				? progress.durationMs + Math.max(0, Date.now() - observed.progressAt)
-				: progress?.durationMs;
 		const session = this.deps.liveSession?.() ?? this.ref()?.session;
 		if (session && !this.deps.remote) {
 			const stats = session.getSessionStats();
@@ -406,12 +393,13 @@ export class AgentTranscriptViewerModel {
 				contextWindow: stats.contextUsage?.contextWindow,
 				toolCount: stats.toolCalls,
 				cost: stats.cost,
-				durationMs: elapsed ?? 0,
+				durationMs: 0,
 			};
 		}
-		return progress && elapsed !== progress.durationMs && elapsed !== undefined
-			? { ...progress, durationMs: elapsed }
-			: progress;
+		const observed = this.deps.observers?.getSession(this.deps.agentId);
+		const progress = observed?.progress;
+		if (!progress || observed.status !== "active" || observed.progressAt === undefined) return progress;
+		return { ...progress, durationMs: progress.durationMs + Math.max(0, Date.now() - observed.progressAt) };
 	}
 
 	/** What the body says while there are no messages. */
@@ -438,6 +426,7 @@ export class AgentTranscriptViewerModel {
 		this.#disposed = true;
 		this.#retireRows();
 		this.tools.dispose();
+		this.#links.dispose();
 		this.#stopPolling();
 		this.#remoteToken++;
 	}
@@ -471,22 +460,24 @@ export class AgentTranscriptViewerModel {
 			this.#refreshLive(live);
 			return;
 		}
-		if (this.#live) {
+		// Hub history retains journal ids for Activity navigation, but uses the selected
+		// session's renderers and link capabilities for as long as that session is live.
+		const ref = this.ref();
+		const session = ref?.session && isAgentViewSession(ref.session) ? ref.session : undefined;
+		if (this.#live || this.live.peek() !== session) {
 			batch(() => {
 				this.#live = undefined;
-				this.live.set(undefined);
-				this.#bindLinks(undefined, undefined);
+				this.#loading = undefined;
+				this.#links.bind(undefined, undefined);
 				this.#local = undefined;
 				this.#retireRows();
-				this.tools.bind(undefined);
-				this.runner.set(undefined);
-				this.settings.set(this.deps.settings);
+				this.#bindPresentation(session);
 				this.#streamMessage = undefined;
 				this.#streamBlocks.set([]);
 				this.#rebuild([]);
 			});
 		}
-		const file = this.ref()?.sessionFile;
+		const file = ref?.sessionFile;
 		if (!file) {
 			this.#clearLocal("none");
 			return;
@@ -522,15 +513,19 @@ export class AgentTranscriptViewerModel {
 		this.#loadFull(file, stat, allowAsync);
 	}
 
+	#bindPresentation(session: AgentViewSession | undefined): void {
+		this.live.set(session);
+		this.tools.bind(session);
+		this.runner.set(session && isLocalAgentSession(session) ? session.extensionRunner : undefined);
+		this.settings.set(session?.settings ?? this.deps.settings);
+	}
+
 	#refreshLive(session: AgentViewSession): void {
 		batch(() => {
 			if (this.#live?.session !== session) this.#retireRows();
-			this.live.set(session);
+			this.#bindPresentation(session);
 			const cwd = session.sessionManager.getCwd();
-			const linksChanged = this.#bindLinks(session, cwd);
-			this.tools.bind(session);
-			this.runner.set(isLocalAgentSession(session) ? session.extensionRunner : undefined);
-			this.settings.set(session.settings);
+			const linksChanged = this.#links.bind(session, cwd);
 			const leaf = session.sessionManager.getLeafId();
 			const count = session.messages.length;
 			const streaming = session.isStreaming;
@@ -576,8 +571,8 @@ export class AgentTranscriptViewerModel {
 			this.tools.syncExecution();
 			const previous = this.#streamMessage;
 			if (stream && (linksChanged || stream !== previous)) {
-				this.#links?.pending.add(stream);
-				this.#resolveLinks();
+				this.#links.add(stream);
+				this.#links.flush();
 			}
 			if (stream && stream !== previous) {
 				const reuse = previous && sameAssistantTurn(previous, stream) ? this.#streamBlocks.peek() : [];
@@ -595,7 +590,7 @@ export class AgentTranscriptViewerModel {
 			return;
 		this.#localReadError = undefined;
 		this.#local = undefined;
-		this.#bindLinks(undefined, undefined);
+		this.#links.bind(undefined, undefined);
 		this.#localUnavailable = reason;
 		this.model = undefined;
 		this.#rebuild([]);
@@ -714,12 +709,13 @@ export class AgentTranscriptViewerModel {
 	#applyLocalEntries(file: string, entries: readonly AgentTranscriptEntry[], replace: boolean): void {
 		const header = entries.find(entry => entry.type === "session");
 		batch(() => {
+			const session = this.live.peek();
+			if (session) this.#links.bind(session, session.sessionManager.getCwd());
+			else if (replace || header) this.#links.bind(file, header?.cwd);
 			if (replace) {
 				this.model = undefined;
-				this.#bindLinks(file, header?.cwd);
 				this.#rebuild(this.#messages(entries));
 			} else {
-				if (header) this.#bindLinks(file, header.cwd);
 				const previousModel = this.model;
 				const messages = this.#messages(entries);
 				if (messages.length > 0) this.#append(messages);
@@ -906,7 +902,7 @@ export class AgentTranscriptViewerModel {
 					break;
 				}
 				case "assistant": {
-					this.#links?.pending.add(message);
+					this.#links.add(message);
 					const usage = this.#tally.add(message);
 					const reuse = persisted === entry ? this.#streamBlocks.peek() : [];
 					added.push(...this.#replyBlocks(message, entry.id, true, reuse, usage));
@@ -960,72 +956,8 @@ export class AgentTranscriptViewerModel {
 			}
 		}
 		if (added.length > 0) this.blocks.set([...untrack(this.blocks), ...added]);
-		this.#resolveLinks();
+		this.#links.flush();
 		this.touch();
-	}
-
-	#bindLinks(owner: AgentViewSession | string | undefined, cwd: string | undefined): boolean {
-		if (typeof cwd !== "string" || !path.isAbsolute(cwd)) {
-			cwd = undefined;
-			owner = undefined;
-		}
-		if (this.#links?.owner === owner && this.#links?.cwd === cwd) return false;
-		this.cwd.set(cwd);
-		this.linkTargets.set(new Map());
-		this.#links =
-			owner && cwd
-				? {
-						owner,
-						cwd,
-						host: {
-							viewSession: {},
-							resolveAssistantMessageLinkHrefs: hrefs => {
-								if (typeof owner === "string") {
-									// A persisted header locates files; it does not supply live internal-URL capabilities.
-									return resolveMarkdownLinkHrefs(
-										hrefs.filter(href => {
-											const scheme = extractUriScheme(href);
-											return !scheme || scheme === "file";
-										}),
-										{ cwd },
-									);
-								}
-								const manager = owner.sessionManager;
-								return resolveMarkdownLinkHrefs(hrefs, {
-									cwd,
-									sessionFile: owner.sessionFile,
-									settings: owner.settings,
-									localProtocolOptions: {
-										getArtifactsDir: () => manager.getArtifactsDir(),
-										getSessionId: () => manager.getSessionId(),
-									},
-									skills: owner.skills,
-									rules: owner.ttsrManager?.getRules(),
-								});
-							},
-						},
-						pending: new Set(),
-						running: false,
-					}
-				: undefined;
-		return true;
-	}
-
-	#resolveLinks(): void {
-		const source = this.#links;
-		if (!source || source.running || source.pending.size === 0) return;
-		const messages = [...source.pending];
-		source.pending.clear();
-		source.running = true;
-		void refreshAssistantMessageLinkTargets(source.host, messages)
-			.then(targets => {
-				if (!this.#disposed && this.#links === source) this.linkTargets.set(targets);
-			})
-			.catch(error => logger.debug("transcript viewer: link resolution failed", { error: String(error) }))
-			.finally(() => {
-				source.running = false;
-				if (!this.#disposed && this.#links === source) this.#resolveLinks();
-			});
 	}
 
 	/** The same reactive rows display previews and are adopted by saved history. */
