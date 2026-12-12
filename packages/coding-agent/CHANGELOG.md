@@ -8,6 +8,7 @@
 
 ### Added
 
+- Set `promptCachePersistent: true` on a provider or model in `models.yml` to skip idle compaction and cache refreshes on gateways with persistent prompt caching.
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 - Set `openaiReasoningSummary` to control visible reasoning summaries on supported OpenAI, Azure OpenAI, and Codex routes ([#8006](https://github.com/can1357/oh-my-pi/issues/8006)).

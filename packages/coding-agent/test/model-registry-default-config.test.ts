@@ -3,6 +3,7 @@ import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
 import { promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { CacheWarmer, promptCacheTtlMs } from "../src/session/cache-warmer";
 import { offlineFetch, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
@@ -121,6 +122,38 @@ describe("ModelRegistry default custom models config", () => {
 		});
 		afterEach(() => {
 			vi.useRealTimers();
+		});
+
+		test("a Codex proxy can keep its cache across idle gaps with an expiring model exception", async () => {
+			await writeProviders(fx.dir.join("models.yml"), {
+				"openai-codex": {
+					baseUrl: "https://proxy.example.com/backend-api",
+					promptCachePersistent: true,
+					modelOverrides: { "gpt-5.6-sol": { promptCachePersistent: false } },
+				},
+			});
+			const registry = new ModelRegistry(fx.auth);
+			const proxy = registry.find("openai-codex", "gpt-6.3-astra")!;
+			expect(proxy.baseUrl).toBe("https://proxy.example.com/backend-api");
+			expect(isPromptCachePersistent(proxy)).toBe(true);
+			expect(isPromptCachePersistent(registry.find("openai-codex", "gpt-5.6-sol")!)).toBe(false);
+		});
+
+		test("a provider can opt out of first-party persistence with just an explicit false", async () => {
+			await writeProviders(fx.dir.join("models.yml"), { "openai-codex": { promptCachePersistent: false } });
+			const registry = new ModelRegistry(fx.auth);
+			expect(isPromptCachePersistent(registry.find("openai-codex", "gpt-6.3-astra")!)).toBe(false);
+		});
+
+		test("a persistent model overrides timed expiry and skips the provider's scheduled replay", async () => {
+			await writeProviders(fx.dir.join("models.yml"), {
+				"amazon-bedrock": bedrock(undefined, {
+					promptCachePersistent: false,
+					models: [{ id: OPUS, promptCachePersistent: true }],
+				}),
+			});
+			const registry = new ModelRegistry(fx.auth);
+			expect(promptCacheRefresh(registry.find("amazon-bedrock", OPUS)!)).toBeUndefined();
 		});
 
 		const override = (config: Record<string, unknown>) => ({ modelOverrides: { [OPUS]: config } });

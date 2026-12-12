@@ -577,16 +577,31 @@ and transcripts record the concrete provider/model that executed the turn.
 
 Provider defaults vs per-model overrides:
 
-- Provider `headers`, `compat`, and `remoteCompaction` are baselines.
+- Provider `headers`, `compat`, `promptCachePersistent`, and `remoteCompaction` are baselines.
 - Model `headers` override provider header keys.
 - `modelOverrides` can override model metadata (`name`, `api`, `kind`, `reasoning`, `thinking`, `input`,
-  `imageInputDecoder`, `imageCountBudget`, `snapcompactShape`, `tokenizer`, `supportsTools`, `cost`, `promptCache`, `premiumMultiplier`, `voice`, `speechFormats`, `contextWindow`,
+  `imageInputDecoder`, `imageCountBudget`, `snapcompactShape`, `tokenizer`, `supportsTools`, `cost`, `promptCache`, `promptCachePersistent`, `premiumMultiplier`, `voice`, `speechFormats`, `contextWindow`,
   `maxContextWindow`, `maxTokens`, `omitMaxOutputTokens`, `preferWebsockets`, `headers`, `compat`,
   `contextPromotionTarget`, `compactionModel`, and `remoteCompaction`).
 - `compat` is deep-merged for nested routing blocks (`openRouterRouting`, `vercelGatewayRouting`,
   `extraBody`, and `whenThinking`).
 
 ## Prompt cache lifetimes
+
+Set `promptCachePersistent: true` in `models.yml` when the endpoint keeps prompt-cache entries indefinitely.
+OMP then skips timed refreshes and idle compaction, and the cache marker has no expiry countdown.
+Switching models still checks whether the new model can reuse the prefix.
+
+```yaml
+providers:
+   openai-codex:
+      baseUrl: https://proxy.example.com/backend-api
+      promptCachePersistent: true
+```
+
+`modelOverrides` takes precedence over a `models` entry, then the provider setting.
+Set `false` to use timed expiry. Omit the field for automatic detection: first-party Codex
+defaults to persistent caching, and custom endpoints default to timed expiry.
 
 `promptCache` states how long the provider keeps a prompt cache entry alive for each retention tier
 OMP can request (`short` is normally the default; Anthropic OAuth subscriber requests default to

@@ -23,6 +23,7 @@ export interface ProviderOverride {
 	apiKey?: string;
 	authHeader?: boolean;
 	compat?: ModelSpec<Api>["compat"];
+	promptCachePersistent?: boolean;
 	remoteCompaction?: RemoteCompactionConfig<Api>;
 	transport?: Model<Api>["transport"];
 	guardrailIdentifier?: Model<Api>["guardrailIdentifier"];
@@ -242,6 +243,7 @@ export interface ModelPatch {
 	supportsTools?: boolean;
 	cost?: Partial<Model<Api>["cost"]>;
 	promptCache?: Model<Api>["promptCache"];
+	promptCachePersistent?: boolean;
 	contextWindow?: number;
 	/** Registry-only window preference; never patches the provider-advertised maximum. */
 	maxContextWindow?: number;
@@ -288,6 +290,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.imageCountBudget !== undefined) result.imageCountBudget = patch.imageCountBudget;
 	if (patch.snapcompactShape !== undefined) result.snapcompactShape = patch.snapcompactShape;
 	if (patch.supportsTools !== undefined) result.supportsTools = patch.supportsTools;
+	if (patch.promptCachePersistent !== undefined) result.promptCachePersistent = patch.promptCachePersistent;
 	if (patch.promptCache !== undefined) {
 		result.promptCache = patch.promptCache;
 		result.promptCacheConfig = patch.promptCache;
@@ -330,6 +333,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		compat = patch.compat;
 		// A same-id definition that omits a lifetime or kind must not carry the
 		// previous route's configuration; buildModel reapplies policy for the new route.
+		if (patch.promptCachePersistent === undefined) delete result.promptCachePersistent;
 		if (patch.promptCache === undefined) {
 			delete result.promptCache;
 			delete result.promptCacheConfig;

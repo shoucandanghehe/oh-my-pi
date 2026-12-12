@@ -1945,6 +1945,8 @@ export interface Model<TApi extends Api = Api> {
 	 * Custom models and provider overrides opt in via models.yml `promptCache`.
 	 */
 	promptCache?: ModelPromptCache;
+	/** Explicit cache persistence for this endpoint. Omit to follow the catalog's first-party policy. */
+	promptCachePersistent?: boolean;
 	/**
 	 * Verbatim configured lifetimes (models.yml, `modelOverrides`, runtime
 	 * registrations). `buildModel` applies them over catalog `prompt-cache`
