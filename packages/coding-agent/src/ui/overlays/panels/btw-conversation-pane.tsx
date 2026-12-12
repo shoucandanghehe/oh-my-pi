@@ -79,6 +79,7 @@ import { createStatusLine } from "../../status/status-line";
 import type { WorkingSpec } from "../../dock/working";
 import type { StatusFacts } from "../../status/facts";
 import { UserMessage } from "../../transcript/messages/user-message";
+import { SideTranscriptLinks } from "../../transcript/side-links";
 import { SideToolCalls } from "../../transcript/side-tool-calls";
 import {
 	SideMessage,
@@ -1556,6 +1557,9 @@ function ThreadTranscriptBody(props: {
 	);
 	const messages = signal<readonly AgentMessage[]>([]);
 	const stream = signal<AssistantMessage | undefined>(undefined);
+	const links = new SideTranscriptLinks();
+	links.bind(session ?? thread.key, conversation.sessionManager.getCwd());
+	onCleanup(() => links.dispose());
 	const eventRevision = signal(0);
 	const tools = new SideToolCalls({
 		expanded: props.expanded,
@@ -1579,6 +1583,7 @@ function ThreadTranscriptBody(props: {
 					for (let i = append ? previous.length : 0; i < projected.length; i++) {
 						const message = projected[i]!;
 						if (message.role === "assistant") {
+							links.add(message);
 							for (const part of message.content) {
 								if (part.type === "toolCall") tools.commit(part, message);
 							}
@@ -1588,6 +1593,8 @@ function ThreadTranscriptBody(props: {
 					}
 				}
 				const live = tools.stream(session?.agent.state.streamMessage ?? thread.request?.streamMessage, projected);
+				if (live && live !== stream()) links.add(live);
+				links.flush();
 				tools.syncExecution();
 				messages.set(projected);
 				stream.set(live);
@@ -1610,6 +1617,7 @@ function ThreadTranscriptBody(props: {
 						message={message}
 						options={props.options}
 						tools={tools}
+						links={links}
 						display={display}
 						onAction={onAction}
 						canRetry={() => props.canRetry() && thread.phase !== "running" && last() === message}
@@ -1620,6 +1628,7 @@ function ThreadTranscriptBody(props: {
 				message={stream}
 				tools={tools}
 				display={display}
+				linkTargets={links.targets}
 				live
 				hideThinking={props.options.hideThinking}
 				proseOnlyThinking={props.options.proseOnlyThinking()}
@@ -1660,6 +1669,7 @@ function ThreadMessage(props: {
 	options: BtwPaneOptions;
 	tools: SideToolCalls;
 	display: SideTranscriptDisplay;
+	links: SideTranscriptLinks;
 	onAction(act: string, text?: string): void;
 	canRetry(): boolean;
 }): JSXNode {
@@ -1689,6 +1699,7 @@ function ThreadMessage(props: {
 			message={() => message}
 			tools={props.tools}
 			display={props.display}
+			linkTargets={props.links.targets}
 			onAction={props.onAction}
 			allowAction={act => act === "copy-answer" || act === "copy-error" || (act === "retry" && props.canRetry())}
 			hideThinking={props.options.hideThinking}
