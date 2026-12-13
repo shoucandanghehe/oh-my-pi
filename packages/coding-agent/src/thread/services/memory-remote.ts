@@ -23,6 +23,8 @@ export class RemoteHindsightClient
 		reflect: "call",
 		createBank: "call",
 		listMemories: "call",
+		getMemory: "call",
+		getChunk: "call",
 		listDocuments: "call",
 		getDocument: "call",
 		updateDocument: "call",

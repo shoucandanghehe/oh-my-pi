@@ -104,7 +104,7 @@ export class MemoryRecallTool implements AgentTool<MemoryRecallSchema> {
 				});
 			}
 			if (results.length === 0) return undefined;
-			return { count: results.length, formatted: formatMemories(results) };
+			return { count: results.length, formatted: formatMemories(results, true) };
 		});
 	}
 }

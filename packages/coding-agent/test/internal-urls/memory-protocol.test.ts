@@ -435,6 +435,7 @@ function hindsightChild(cwd: string, id: string) {
 	const sessionFile = path.join(cwd, `${id}.jsonl`);
 	const session = {
 		sessionFile,
+		getHindsightSessionState: () => undefined,
 		sessionManager: {
 			getCwd: () => cwd,
 			getArtifactsDir: () => null,
@@ -658,8 +659,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 		}));
 		expect(bound?.items.map(item => item.value)).toContain("memory://<memory-id>");
 
-		// Typing into the child instead binds to its hindsight backend, which has
-		// no addressable ids and no file-backed root, so it is offered nothing.
+		// The child has selected Hindsight but has no bank bound yet.
 		const childBound = await getInternalUrlSuggestions("memory://", undefined, undefined, () => ({
 			cwd: sharedCwd,
 			sessionFile: childSessionFile,
@@ -688,7 +688,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 				cwd: dbDir.path(),
 				sessionFile: childSessionFile,
 			}),
-		).rejects.toThrow("Hindsight memories are not addressable via memory://");
+		).rejects.toThrow("requires a live session with a bound bank");
 	});
 
 	it("fails closed when the named caller is no longer registered", async () => {
@@ -711,9 +711,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 });
 
 /**
- * Register a live session simulating memory.backend=hindsight: it exposes a
- * Hindsight state but no mnemopi state, so the handler must treat memory://<id>
- * as unaddressable and return a corrective pointer (issue #7587).
+ * A live Hindsight peer must never supply its bank to an unbound caller.
  */
 function registerHindsightSession() {
 	const session = {
@@ -733,9 +731,7 @@ describe("MemoryProtocolHandler — hindsight (issue #7587)", () => {
 	it("returns a corrective error for memory://<id> when hindsight is active", async () => {
 		registerHindsightSession();
 		const router = InternalUrlRouter.instance();
-		await expect(router.resolve("memory://a1b2c3d4e5f6")).rejects.toThrow(
-			/Hindsight memories are not addressable via memory:\/\/.*use `recall`.*`reflect`/s,
-		);
+		await expect(router.resolve("memory://a1b2c3d4e5f6")).rejects.toThrow(/requires a live session.*recall/);
 	});
 
 	it("uses the calling session backend when hindsight and mnemopi sessions coexist", async () => {
@@ -744,7 +740,7 @@ describe("MemoryProtocolHandler — hindsight (issue #7587)", () => {
 		const router = InternalUrlRouter.instance();
 		const settings = Settings.isolated({ "memory.backend": "hindsight" });
 		await expect(router.resolve("memory://a1b2c3d4e5f6", { settings })).rejects.toThrow(
-			/Hindsight memories are not addressable via memory:\/\//,
+			/requires a live session with a bound bank/,
 		);
 	});
 });

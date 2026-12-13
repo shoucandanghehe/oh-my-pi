@@ -55,6 +55,19 @@ export interface BankScope {
 	recallTagsMatch?: RecallTagsMatch;
 }
 
+/** Mirror recall's tag filter for endpoints returning individual items without a server-side filter. */
+export function visibleInScope(
+	tags: readonly string[],
+	filter?: readonly string[],
+	match: RecallTagsMatch = "any",
+): boolean {
+	if (!filter?.length) return true;
+	if (!tags.length) return match === "any" || match === "all";
+	return match === "all" || match === "all_strict"
+		? filter.every(tag => tags.includes(tag))
+		: filter.some(tag => tags.includes(tag));
+}
+
 /** Compose the prefixed base bank id (no project segment). */
 function baseBankId(config: HindsightConfig): string {
 	const base = config.bankId?.trim() || DEFAULT_BANK_NAME;

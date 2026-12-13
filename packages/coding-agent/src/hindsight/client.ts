@@ -58,6 +58,26 @@ export interface RecallResult {
 	[key: string]: unknown;
 }
 
+/** The stored unit, including provenance omitted from ranked hits. */
+export interface HindsightMemory {
+	id: string;
+	text?: string | null;
+	type?: string | null;
+	mentioned_at?: string | null;
+	tags: string[];
+	state: "valid" | "invalidated";
+	document_id?: string | null;
+	chunk_id?: string | null;
+	source_memory_ids?: string[] | null;
+}
+
+export interface HindsightChunk {
+	bank_id: string;
+	document_id: string;
+	chunk_id: string;
+	chunk_text: string;
+}
+
 export interface RecallResponse {
 	results: RecallResult[];
 	[key: string]: unknown;
@@ -273,6 +293,8 @@ export interface HindsightClientApi {
 	reflect(bankId: string, query: string, options?: ReflectOptions): Promise<ReflectResponse>;
 	createBank(bankId: string, options?: CreateBankOptions): Promise<BankProfileResponse>;
 	listMemories(bankId: string, options?: ListMemoriesOptions): Promise<ListMemoriesResponse>;
+	getMemory(bankId: string, memoryId: string): Promise<HindsightMemory | null>;
+	getChunk(chunkId: string): Promise<HindsightChunk | null>;
 	listDocuments(bankId: string, options?: ListDocumentsOptions): Promise<ListDocumentsResponse>;
 	getDocument(bankId: string, documentId: string): Promise<DocumentResponse | null>;
 	updateDocument(bankId: string, documentId: string, options: UpdateDocumentOptions): Promise<DocumentResponse>;
@@ -451,6 +473,26 @@ export class HindsightApi implements HindsightClientApi {
 					offset: options?.offset,
 				},
 				signal: options?.signal,
+			},
+		);
+	}
+
+	async getMemory(bankId: string, memoryId: string): Promise<HindsightMemory | null> {
+		return this.#request<HindsightMemory | null>(
+			"GET",
+			`/v1/default/banks/${encodeURIComponent(bankId)}/memories/${encodeURIComponent(memoryId)}`,
+			"getMemory",
+			{ allow404: true },
+		);
+	}
+
+	async getChunk(chunkId: string): Promise<HindsightChunk | null> {
+		return this.#request<HindsightChunk | null>(
+			"GET",
+			`/v1/default/chunks/${encodeURIComponent(chunkId)}`,
+			"getChunk",
+			{
+				allow404: true,
 			},
 		);
 	}
