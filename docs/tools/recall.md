@@ -30,6 +30,15 @@
 | ------- | -------- | -------: | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `query` | `string` |      Yes | Natural-language search query. The tool passes it through unchanged except Mnemopi `per-project-tagged` may run an internal shared-bank fallback query. |
 
+Hindsight also accepts these optional per-call filters:
+
+- `scope`: on project-tagged banks, `project` requires the active project tag (additional tags are fine); `global` selects only untagged entries. Omit it to keep the session's scope.
+- `types`: one or more of `world`, `experience`, `observation`. Use `observation` to compare consolidated knowledge with individual facts.
+- `since`, `until`: ISO dates (midnight UTC) or timestamps with an offset, inclusive start and exclusive end on `mentioned_at`. Undated hits are excluded. With both bounds, Hindsight also gets a temporal ranking hint. These filters narrow the ranked candidate set; they do not scan the bank.
+- `budget`: `low`, `mid` or `high` retrieval effort. The session's output token budget still applies.
+
+Example: `recall -j '{"query":"build requirements","scope":"project","types":["world","observation"],"since":"2026-10-01","until":"2026-11-01","budget":"high"}'`.
+
 ## Outputs
 
 Returns a single-shot tool result.
@@ -76,7 +85,7 @@ When no matches exist:
 
 ## Modes / Variants
 
-- Tool path: explicit query-only recall. It does not compose context from recent turns.
+- Tool path: explicit recall uses the supplied query without appending recent turns.
 - Backend auto-recall has a richer query-composition path in `HindsightSessionState.beforeAgentStartPrompt(...)` / `maybeRecallOnAgentStart(...)` and `MnemopiSessionState.beforeAgentStartPrompt(...)` / `maybeRecallOnAgentStart(...)`.
 - Hindsight bank scoping:
    - `global` — no tag filter.

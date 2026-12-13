@@ -4,4 +4,8 @@ Use when the current conversation lacks context that past sessions likely hold: 
 
 `recall`: specific facts or entries. `reflect`: synthesized answer with Hindsight; formatted recalled context with Mnemopi.
 
+{% if hindsight %}
+Omit filters for the session defaults (usually project + global, world + experience). For a decision that changed over time, compare dated facts with `observation` summaries. Dates use UTC midnight; include an offset for local times. Time bounds narrow ranked matches, not an exhaustive history.
+{% else %}
 Results: content preview. Leading or trailing `…`: truncation.{% if memoryEditAvailable %} Before any `memory_edit update`, MUST fetch full row: `read memory://<id>`.{% endif %}
+{% endif %}
