@@ -8,7 +8,14 @@ import { AUTOMATIC_RECALL_TIMEOUT_MS, filterRelevantMemories, resolveMemoryJudge
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, ensureBankExists, type HindsightBankSet, visibleInScope } from "./bank";
-import type { HindsightClientApi, HindsightChunk, HindsightMemory, MentalModelSummary, RecallResult, RetainResponse } from "./client";
+import type {
+	HindsightClientApi,
+	HindsightChunk,
+	HindsightMemory,
+	MentalModelSummary,
+	RecallResult,
+	RetainResponse,
+} from "./client";
 import relevanceGuide from "./relevance-guide.md" with { type: "text" };
 import type { HindsightConfig } from "./config";
 import {
@@ -21,7 +28,6 @@ import {
 	truncateRecallQuery,
 } from "./content";
 import {
-	ensureMentalModels,
 	MENTAL_MODEL_FIRST_TURN_DEADLINE_MS,
 	type MentalModelsSnapshot,
 	resolveSeedsForScope,
@@ -1029,15 +1035,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// is idempotent (PUT) and skips after the first call via `banksSet`.
 			await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
 
-			// Bootstrap creates missing models only; existing models retain their server-side configuration.
-			if (this.config.mentalModelAutoSeed) {
-				const seeds = resolveSeedsForScope(scope, this.config.scoping, this.config.mentalModelMaxTokens);
-				if (seeds.length > 0) {
-					await ensureMentalModels(this.client, this.bankId, seeds, this.config.debug);
-				}
-			}
-
-			await this.#loadAndPublishMentalModels(generation, previousSnippet, "MM load");
+			await this.#loadAndPublishMentalModels(generation, previousSnippet, "MM load", scope);
 		})();
 		await this.#settleMentalModelsLoadWithinDeadline(bootstrap, generation, previousSnippet);
 	}
@@ -1089,17 +1087,19 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		generation: number,
 		previousSnippet: MentalModelsSnapshot,
 		reason: "MM load" | "MM reload" | "MM transcript reload",
+		bootstrapScope?: BankScope,
 	): Promise<void> {
 		const request = ++this.#mentalModelsListRequest;
 		// An unshown older list may name a model that has been refreshed since.
 		this.#failedMentalModels = [];
-		const seeds = resolveSeedsForScope({ bankId: this.bankId, retainTags: this.retainTags }, this.config.scoping);
+		const seeds = resolveSeedsForScope(bootstrapScope ?? this, this.config.scoping, this.config.mentalModelMaxTokens);
 		const result = await tryLoadMentalModelsBlock(
 			this.client,
 			this.bankId,
 			this.config.mentalModelMaxRenderChars,
 			this.recallTags,
 			seeds.find(seed => seed.name === "Project Conventions"),
+			bootstrapScope && this.config.mentalModelAutoSeed ? { seeds, debug: this.config.debug } : undefined,
 		);
 		// Kept even when the load missed the first-turn deadline: the warning never touches the prompt.
 		if (result.ok && request === this.#mentalModelsListRequest) this.#failedMentalModels = result.failed;

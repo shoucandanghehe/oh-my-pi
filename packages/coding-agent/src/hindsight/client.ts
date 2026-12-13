@@ -216,10 +216,10 @@ export interface MentalModelSummary {
 	/** When the latest refresh finally failed; automatic refreshes stay off until one succeeds. Absent on older servers. */
 	last_refresh_failed_at?: string | null;
 	created_at?: string | null;
-	source_query?: string;
-	content?: string;
-	max_tokens?: number;
-	trigger?: MentalModelTrigger;
+	source_query?: string | null;
+	content?: string | null;
+	max_tokens?: number | null;
+	trigger?: MentalModelTrigger | null;
 	[key: string]: unknown;
 }
 

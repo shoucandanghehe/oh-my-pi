@@ -170,6 +170,8 @@ By default, Hindsight uses `per-project-tagged` scoping: writes go to a shared b
 
 Both project-scoped modes name the project the same way: take the repository's primary checkout root (so every linked worktree of one repository resolves to the same directory), then lowercase its basename. A checkout at `~/code/General` therefore tags `project:general`. Tags are matched literally, so this fold is what keeps one repository in one memory scope no matter how the path is capitalised.
 
+In a project-tagged bank, OMP lists mental-model metadata once and fetches bodies for the current project and untagged summaries. It checks the returned tags again before rendering. Bootstrap also uses this inventory to identify missing seeds. Existing summaries retain their server-side settings.
+
 By default the agent searches on demand when a task needs missing historical context. First turns, resume and compaction skip automatic search and injection of earlier recall results. Mental models and retention are independent. Set `hindsight.autoRecall: true` to opt back into automatic search and replay of the transcript's recorded first-turn results.
 
 The primary session automatically retains completed conversation turns every three user turns by default. `/memory enqueue` flushes queued tool retains and forces retention of the current session. At agent end, the primary state schedules cadence-based retention and flushes the retain queue; session disposal drains that queue before releasing the state. Request failures and configured timeouts are logged and leave the coding session usable. Subagents alias the parent's client, bank, and scope for explicit memory tools, but do not run their own automatic recall or retention.
