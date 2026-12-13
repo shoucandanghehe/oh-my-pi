@@ -214,10 +214,10 @@ export interface MentalModelSummary {
 	tags?: string[];
 	last_refreshed_at?: string | null;
 	created_at?: string | null;
-	source_query?: string;
-	content?: string;
-	max_tokens?: number;
-	trigger?: MentalModelTrigger;
+	source_query?: string | null;
+	content?: string | null;
+	max_tokens?: number | null;
+	trigger?: MentalModelTrigger | null;
 	[key: string]: unknown;
 }
 

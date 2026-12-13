@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { BankScope } from "@oh-my-pi/pi-coding-agent/hindsight/bank";
-import type { HindsightApi, MentalModelSummary } from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { HindsightApi, type MentalModelSummary } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import {
 	diffMentalModelContent,
 	ensureMentalModels,
@@ -170,16 +170,39 @@ describe("loadMentalModelsBlock", () => {
 		}
 	});
 
-	it("filters other projects without excluding untagged models", async () => {
-		const { api } = fakeApi([
-			mental("User Preferences", "global preference"),
-			mental("Project A", "a convention", { tags: ["project:a"] }),
-			mental("Project B", "b convention", { tags: ["project:b"] }),
-		]);
+	it("downloads only visible bodies, keeps global preferences and rechecks tags changed after listing", async () => {
+		const models = [
+			mental("preferences", "global preference"),
+			mental("a", "a convention", { tags: ["project:a"] }),
+			mental("b", "b convention", { tags: ["project:b", "extra"] }),
+			mental("moved", "moved convention", { tags: ["project:b"] }),
+		];
+		const downloads: string[] = [];
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(req) {
+				const url = new URL(req.url);
+				if (url.pathname === "/v1/default/banks/omp/mental-models") {
+					if (url.searchParams.get("detail") === "metadata") {
+						return Response.json({ items: models.map(m => ({ ...m, content: null })) });
+					}
+					downloads.push(...models.map(m => m.id));
+					return Response.json({ items: models });
+				}
+				const item = models.find(m => url.pathname === `/v1/default/banks/omp/mental-models/${m.id}`);
+				if (!item) return new Response(null, { status: 404 });
+				downloads.push(item.id);
+				return Response.json(item.id === "moved" ? { ...item, tags: ["project:a"] } : item);
+			},
+		});
+		const api = new HindsightApi({ baseUrl: server.url.origin });
 		const block = await loadMentalModelsBlock(api, bank, undefined, ["project:b"]);
 		expect(block).toContain("global preference");
 		expect(block).toContain("b convention");
 		expect(block).not.toContain("a convention");
+		expect(block).not.toContain("moved convention");
+		expect(downloads).not.toContain("a");
 	});
 });
 

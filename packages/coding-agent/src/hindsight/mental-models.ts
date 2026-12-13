@@ -39,8 +39,9 @@
  */
 
 import { logger } from "@oh-my-pi/pi-utils";
+import { mapWithConcurrencyLimit } from "../task/parallel";
 import { type BankScope, visibleInScope } from "./bank";
-import type { HindsightClientApi, MentalModelListResponse, MentalModelSummary, MentalModelTrigger } from "./client";
+import type { HindsightClientApi, MentalModelSummary, MentalModelTrigger } from "./client";
 import type { HindsightScoping } from "./config";
 import seedsData from "./seeds.json" with { type: "json" };
 
@@ -142,13 +143,12 @@ export async function ensureMentalModels(
 	bankId: string,
 	seeds: MentalModelSeed[],
 	debug: boolean,
+	existing?: readonly MentalModelSummary[],
 ): Promise<void> {
 	if (seeds.length === 0) return;
 
-	let existing: MentalModelSummary[];
 	try {
-		const list = await client.listMentalModels(bankId, { detail: "metadata" });
-		existing = list.items ?? [];
+		existing ??= (await client.listMentalModels(bankId, { detail: "metadata" })).items;
 	} catch (err) {
 		logger.debug("Hindsight: ensureMentalModels list failed", { bankId, error: String(err) });
 		return;
@@ -215,16 +215,31 @@ export async function tryLoadMentalModelsBlock(
 	budgetChars: number = MENTAL_MODEL_RENDER_BUDGET_CHARS_DEFAULT,
 	visibleTags?: readonly string[],
 	conventionsSeed?: MentalModelSeed,
+	autoSeed?: { seeds: MentalModelSeed[]; debug: boolean },
 ): Promise<MentalModelsBlockLoadResult> {
-	let response: MentalModelListResponse;
+	let items: MentalModelSummary[];
 	try {
-		response = await client.listMentalModels(bankId, { detail: "content" });
+		// The list endpoint's tag filter excludes untagged preferences. Keep a full
+		// inventory for seed identity, but fetch bodies only for visible models.
+		const scoped = Boolean(visibleTags?.length);
+		const inventory = await client.listMentalModels(bankId, { detail: scoped ? "metadata" : "content" });
+		items = inventory.items;
+		if (autoSeed) await ensureMentalModels(client, bankId, autoSeed.seeds, autoSeed.debug, items);
+		if (scoped) {
+			const visible = items.filter(m => visibleInScope(m.tags ?? [], visibleTags));
+			// Fetch the built-in set in parallel without unbounded fan-out on custom banks.
+			const { results } = await mapWithConcurrencyLimit(visible, 4, async (m, _, signal) =>
+				m.content != null ? m : client.getMentalModel(bankId, m.id, { detail: "content", signal }),
+			);
+			items = results.filter(m => m != null);
+		}
 	} catch (err) {
-		logger.debug("Hindsight: loadMentalModelsBlock list failed", { bankId, error: String(err) });
+		logger.debug("Hindsight: mental-model load failed", { bankId, error: String(err) });
 		return { ok: false };
 	}
 
-	const models = (response.items ?? []).filter(m => {
+	// An operator can change tags or delete a model between the inventory and the detail read.
+	const models = items.filter(m => {
 		if (!visibleInScope(m.tags ?? [], visibleTags) || typeof m.content !== "string") return false;
 		const content = m.content.trim();
 		return content.length > 0 && content !== "None recorded.";

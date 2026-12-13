@@ -21,7 +21,6 @@ import {
 	truncateRecallQuery,
 } from "./content";
 import {
-	ensureMentalModels,
 	MENTAL_MODEL_FIRST_TURN_DEADLINE_MS,
 	type MentalModelsSnapshot,
 	resolveSeedsForScope,
@@ -996,15 +995,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// is idempotent (PUT) and skips after the first call via `banksSet`.
 			await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
 
-			// Bootstrap creates missing models only; existing models retain their server-side configuration.
-			if (this.config.mentalModelAutoSeed) {
-				const seeds = resolveSeedsForScope(scope, this.config.scoping, this.config.mentalModelMaxTokens);
-				if (seeds.length > 0) {
-					await ensureMentalModels(this.client, this.bankId, seeds, this.config.debug);
-				}
-			}
-
-			await this.#loadAndPublishMentalModels(generation, previousSnippet, "MM load");
+			await this.#loadAndPublishMentalModels(generation, previousSnippet, "MM load", scope);
 		})();
 		await this.#settleMentalModelsLoadWithinDeadline(bootstrap, generation, previousSnippet);
 	}
@@ -1056,14 +1047,16 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		generation: number,
 		previousSnippet: MentalModelsSnapshot,
 		reason: "MM load" | "MM reload" | "MM transcript reload",
+		bootstrapScope?: BankScope,
 	): Promise<void> {
-		const seeds = resolveSeedsForScope({ bankId: this.bankId, retainTags: this.retainTags }, this.config.scoping);
+		const seeds = resolveSeedsForScope(bootstrapScope ?? this, this.config.scoping, this.config.mentalModelMaxTokens);
 		const result = await tryLoadMentalModelsBlock(
 			this.client,
 			this.bankId,
 			this.config.mentalModelMaxRenderChars,
 			this.recallTags,
 			seeds.find(seed => seed.name === "Project Conventions"),
+			bootstrapScope && this.config.mentalModelAutoSeed ? { seeds, debug: this.config.debug } : undefined,
 		);
 		if (generation !== this.#mentalModelsLoadGeneration) return;
 		if (!result.ok) {
