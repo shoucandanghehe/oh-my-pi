@@ -268,7 +268,7 @@ const sessionTranscriptRows = (state: MnemopiSessionState) => {
 
 describe("memory tool factories", () => {
 	it.each([
-		[{ "memory.backend": "hindsight", "hindsight.apiUrl": "http://localhost:8888" }, [true, true, true, false]],
+		[{ "memory.backend": "hindsight", "hindsight.apiUrl": "http://localhost:8888" }, [true, true, true, true]],
 		[{ "memory.backend": "mnemopi" }, [true, true, true, true]],
 		[{ "memory.backend": "local", "memories.enabled": false }, [false, false, false, false]],
 		[{ "memory.backend": "off", "memories.enabled": false }, [false, false, false, false]],

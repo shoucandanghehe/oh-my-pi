@@ -59,7 +59,7 @@ import { DSM_REFERENCES, type DsmReferenceOwner } from "../disasm/reference-owne
 import { AskTool } from "./ask";
 import { AstEditTool } from "./ast-edit";
 import { AstGrepTool } from "./ast-grep";
-import { O2CTL_COMMAND } from "../o2ctl";
+import { O2CTL_COMMAND, o2ctlNamespaces } from "../o2ctl";
 import { BashTool } from "./bash";
 import { type BuiltinToolName, type HiddenToolName, normalizeToolName, normalizeToolNames } from "./builtin-names";
 import { type CheckpointState, CheckpointTool, type CompletedRewindState, RewindTool } from "./checkpoint";
@@ -833,12 +833,9 @@ async function buildBuiltinToolPlan(
 			requestedTools.push("ast_edit");
 		}
 		if (["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings))) {
-			for (const name of ["recall", "retain", "reflect"]) {
+			for (const name of ["recall", "retain", "reflect", "memory_edit"]) {
 				if (!requestedTools.includes(name)) requestedTools.push(name);
 			}
-		}
-		if (cfgMemoryBackend.get(session.settings) === "mnemopi" && !requestedTools.includes("memory_edit")) {
-			requestedTools.push("memory_edit");
 		}
 		if (externalThinkingActive && !requestedTools.includes("think")) {
 			requestedTools.push("think");
@@ -897,10 +894,9 @@ async function buildBuiltinToolPlan(
 				cfgCheckpointEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
 			);
-		if (name === "retain" || name === "recall" || name === "reflect") {
+		if (name === "retain" || name === "recall" || name === "reflect" || name === "memory_edit") {
 			return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings));
 		}
-		if (name === "memory_edit") return cfgMemoryBackend.get(session.settings) === "mnemopi";
 		if (name === "manage_skill")
 			return (
 				cfgAutolearnEnabled.get(session.settings) &&
@@ -960,8 +956,7 @@ export function createToolCommandState(
 		get mcpDiscovery() {
 			return (
 				cfgToolsCommandDocs.get(session.settings) === "services" &&
-				session.mcpManager !== undefined &&
-				session.enableMCP !== false &&
+				o2ctlNamespaces(session).mcp &&
 				!this.mountedNames.has(O2CTL_COMMAND)
 			);
 		},

@@ -31,9 +31,7 @@ export class MemoryRecallTool implements AgentTool<MemoryRecallSchema> {
 	get description(): string {
 		return prompt.render(recallDescription, {
 			hindsight: cfgMemoryBackend.get(this.session.settings) === "hindsight",
-			memoryEditAvailable:
-				cfgMemoryBackend.get(this.session.settings) === "mnemopi" &&
-				this.session.isToolActive?.("memory_edit") === true,
+			memoryEditAvailable: this.session.isToolActive?.("memory_edit") === true,
 		});
 	}
 	get parameters(): MemoryRecallSchema {
