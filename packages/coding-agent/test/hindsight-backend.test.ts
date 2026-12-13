@@ -21,9 +21,13 @@ import {
 	cfgHindsightScoping,
 } from "@oh-my-pi/pi-coding-agent/hindsight/settings";
 import { HindsightRetainQueue, type HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
-import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
+import { MEMORY_RECALL_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import type { AgentSession, AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { memoryRelevanceJudge } from "./helpers/memory-relevance-judge";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 interface FakeSessionDeps {
 	sessionId: string;
@@ -228,6 +232,9 @@ describe("hindsightBackend.preCompactionContext", () => {
 });
 
 describe("hindsightBackend first-turn injection", () => {
+	const recallRecords = (session: AgentSession) =>
+		session.sessionManager.getEntries().filter(e => e.type === "custom" && e.customType === MEMORY_RECALL_ENTRY_TYPE);
+
 	it("returns a tagged block for the current first turn that marks recall only on commit", async () => {
 		const session = await startSession(hsSettings(), {
 			sessionId: "s8",
@@ -244,6 +251,55 @@ describe("hindsightBackend first-turn injection", () => {
 		block?.commit();
 		expect(state(session).hasRecalledForFirstTurn).toBe(true);
 		expect(state(session).lastRecallSnippet).toBe(block?.context);
+	});
+
+	it("filters dated automatic context and journals only what was delivered, leaving explicit search intact", async () => {
+		await using kit = new LeanSessionKit();
+		const settings = hsSettings({ "hindsight.recallRelevance": "on", "hindsight.mentalModelsEnabled": false });
+		const session = await kit.start({ settings, toolNames: ["read", "recall"] });
+		await session.settleMemoryBackend();
+		const query = "What did we decide about the build in October?";
+		const results = [
+			{ id: "old", text: "Use the canary build.", type: "experience", mentioned_at: "2026-08-27" },
+			{ id: "accepted", text: "Pin the stable build.", type: "world", mentioned_at: "2026-10-30" },
+			{ id: "unrelated", text: "Deploys run on Fridays." },
+		];
+		vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({ results });
+		const judge = memoryRelevanceJudge(preview =>
+			preview.includes("2026-10-30") ? "relevant" : preview.includes("experience") ? "uncertain" : "irrelevant",
+		);
+		vi.spyOn(ChainJudge.prototype, "withCandidate").mockImplementation(judge.withCandidate);
+		const first = await hindsightBackend.beforeAgentStartPrompt?.(session, query);
+		expect(first?.context).toContain("Pin the stable build.");
+		expect(first?.context).not.toContain("canary");
+		expect(first?.context).not.toContain("Fridays");
+		expect(recallRecords(session)).toHaveLength(0);
+		expect(first?.commit()).toBe(true);
+		expect(recallRecords(session)).toMatchObject([
+			{ data: { query, text: first?.context, memories: [{ id: "accepted", text: "Pin the stable build." }] } },
+		]);
+		const compact = await hindsightBackend.preCompactionContext?.(userMessages(query), settings, session);
+		expect(compact).toBe(first?.context);
+		const search = await session.getToolByName("recall")!.execute("manual", { query });
+		const text = search.content.find(part => part.type === "text")?.text;
+		expect(text).toContain("Use the canary build.");
+		expect(text).toContain("Deploys run on Fridays.");
+		expect(judge.requests).toEqual([3, 3]);
+	});
+
+	it("skips automatic injection on judge failure without persisting a false empty search", async () => {
+		await using kit = new LeanSessionKit();
+		const settings = hsSettings({ "hindsight.recallRelevance": "on", "hindsight.mentalModelsEnabled": false });
+		const session = await kit.start({ settings, toolNames: ["read", "recall"] });
+		await session.settleMemoryBackend();
+		stubRecall("This raw hit must not leak into the prompt.");
+		vi.spyOn(ChainJudge.prototype, "withCandidate").mockRejectedValue(new Error("judge unavailable"));
+		const notice = vi.spyOn(session, "emitNotice");
+		const first = await hindsightBackend.beforeAgentStartPrompt?.(session, "How did we ship the release?");
+		expect(first?.context).toBeUndefined();
+		expect(first?.commit()).toBe(true);
+		expect(notice).toHaveBeenCalledWith("warning", expect.stringContaining("judge unavailable"), "Hindsight");
+		expect(recallRecords(session)).toHaveLength(0);
 	});
 
 	it("does not let agent_start preempt first-turn recall injection (#7568)", async () => {

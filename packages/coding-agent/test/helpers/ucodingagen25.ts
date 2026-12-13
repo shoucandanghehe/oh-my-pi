@@ -99,6 +99,7 @@ export const hindsightConfig = (overrides: Partial<HindsightConfig> = {}): Hinds
 	recallBudget: "mid",
 	recallMaxTokens: 1024,
 	recallTypes: ["world", "experience"],
+	recallRelevance: "off",
 	recallContextTurns: 1,
 	recallMaxQueryChars: 800,
 	recallPromptPreamble: "preamble",
