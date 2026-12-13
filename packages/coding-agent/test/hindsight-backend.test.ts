@@ -333,6 +333,7 @@ describe("hindsightBackend first-turn injection", () => {
 	it("follows recall links from an observation to a scoped fact and its original passage", async () => {
 		await using kit = new LeanSessionKit();
 		const tag = `project:${path.basename(kit.dir.path()).toLowerCase()}`;
+		const writes: string[] = [];
 		using server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -347,6 +348,7 @@ describe("hindsightBackend first-turn injection", () => {
 					});
 				}
 				const base = "/v1/default/banks/shared/memories/";
+				if (req.method !== "GET" && route !== `${base}recall`) writes.push(route);
 				const record = { state: "valid", tags: [tag], type: "world" };
 				switch (route) {
 					case `${base}recall`:
@@ -402,6 +404,22 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(source).toContain("User: pin Bun for CI only.");
 		await expect(call("read", { path: "memory://foreign/source" })).rejects.toThrow(/current scope/);
 		await expect(call("read", { path: "memory://mismatch/source" })).rejects.toThrow(/Source chunk unavailable/);
+
+		const correction = {
+			op: "propose",
+			id: "obs",
+			content: "Pin Bun in CI only.",
+			source_id: "fact",
+			quote: "pin Bun for CI only",
+		};
+		const draft = await call("memory_edit", correction);
+		expect(draft).toContain("Pin Bun.");
+		expect(draft).toContain(correction.content);
+		expect(draft).toContain(correction.quote);
+		expect(draft).toContain("memory://fact/source");
+		await expect(call("memory_edit", { ...correction, quote: "pin Bun everywhere" })).rejects.toThrow(/verbatim/);
+		await expect(call("memory_edit", { ...correction, id: "foreign" })).rejects.toThrow(/current scope/);
+		expect(writes).toEqual([]);
 	});
 
 	it("filters dated automatic context and journals only what was delivered, leaving explicit search intact", async () => {

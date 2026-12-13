@@ -404,7 +404,7 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 				if (!state) throw new Error(HINDSIGHT_UNBOUND);
 				let content: string;
 				if (url.pathname === "/source") {
-					content = (await state.getMemorySource(namespace)).chunk_text;
+					content = (await state.getMemorySource(namespace)).chunk.chunk_text;
 				} else if (isBareMemoryUrl(url)) {
 					const memory = await state.getScopedMemory(namespace);
 					const lines = [

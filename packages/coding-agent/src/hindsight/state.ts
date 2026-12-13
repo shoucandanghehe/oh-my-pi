@@ -438,7 +438,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		return memory;
 	}
 
-	async getMemorySource(id: string): Promise<HindsightChunk> {
+	async getMemorySource(id: string): Promise<{ memory: HindsightMemory; chunk: HindsightChunk }> {
 		const memory = await this.getScopedMemory(id);
 		if (!memory.chunk_id || !memory.document_id) {
 			throw new Error(`No direct source chunk for ${id}. Read memory://${id} for supporting facts.`);
@@ -452,7 +452,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		) {
 			throw new Error(`Source chunk unavailable for Hindsight memory ${id}.`);
 		}
-		return chunk;
+		return { memory, chunk };
 	}
 
 	async recallForContext(query: string, signal?: AbortSignal): Promise<RecallOutcome> {
