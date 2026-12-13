@@ -3,6 +3,7 @@
  * `subscribe` we dispatch manually; HindsightApi is spied on its prototype.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -327,6 +328,80 @@ describe("hindsightBackend first-turn injection", () => {
 			},
 			{ tags: [], tags_match: "exact", types: ["world", "experience"] },
 		]);
+	});
+
+	it("follows recall links from an observation to a scoped fact and its original passage", async () => {
+		await using kit = new LeanSessionKit();
+		const tag = `project:${path.basename(kit.dir.path()).toLowerCase()}`;
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(req) {
+				const route = new URL(req.url).pathname;
+				if (route === "/v1/default/chunks/ch") {
+					return Response.json({
+						bank_id: "shared",
+						document_id: "doc",
+						chunk_id: "ch",
+						chunk_text: "User: pin Bun for CI only.",
+					});
+				}
+				const base = "/v1/default/banks/shared/memories/";
+				const record = { state: "valid", tags: [tag], type: "world" };
+				switch (route) {
+					case `${base}recall`:
+						return Response.json({ results: [{ id: "obs", type: "observation", text: "Pin Bun." }] });
+					case `${base}obs`:
+						return Response.json({
+							...record,
+							id: "obs",
+							type: "observation",
+							text: "Pin Bun.",
+							source_memory_ids: ["fact"],
+						});
+					case `${base}fact`:
+						return Response.json({
+							...record,
+							id: "fact",
+							tags: [tag, "chat"],
+							text: "CI uses pinned Bun.",
+							document_id: "doc",
+							chunk_id: "ch",
+						});
+					case `${base}foreign`:
+						return Response.json({
+							...record,
+							id: "foreign",
+							tags: ["project:other"],
+							document_id: "doc",
+							chunk_id: "ch",
+						});
+					case `${base}mismatch`:
+						return Response.json({ ...record, id: "mismatch", document_id: "elsewhere", chunk_id: "ch" });
+					default:
+						return new Response(null, { status: 404 });
+				}
+			},
+		});
+		const settings = hsSettings({
+			"hindsight.bankId": "shared",
+			"hindsight.apiUrl": server.url.origin,
+			"hindsight.mentalModelsEnabled": false,
+			"hindsight.autoRetain": false,
+		});
+		const session = await kit.start({ settings, toolNames: ["read", "recall"] });
+		await session.settleMemoryBackend();
+		const call = async (name: string, args: Record<string, unknown>) => {
+			const result = await session.getToolByName(name)!.execute(name, args);
+			return result.content.find(part => part.type === "text")?.text ?? "";
+		};
+		const summary = await call("recall", { query: "Bun", types: ["observation"] });
+		const obs = await call("read", { path: summary.match(/memory:\/\/obs/)?.[0] });
+		const fact = await call("read", { path: obs.match(/memory:\/\/fact/)?.[0] });
+		const source = await call("read", { path: fact.match(/memory:\/\/fact\/source/)?.[0] });
+		expect(source).toContain("User: pin Bun for CI only.");
+		await expect(call("read", { path: "memory://foreign/source" })).rejects.toThrow(/current scope/);
+		await expect(call("read", { path: "memory://mismatch/source" })).rejects.toThrow(/Source chunk unavailable/);
 	});
 
 	it("filters dated automatic context and journals only what was delivered, leaving explicit search intact", async () => {

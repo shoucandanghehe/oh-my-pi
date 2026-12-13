@@ -14,8 +14,10 @@ import type {
 	CreateMentalModelResponse,
 	DocumentResponse,
 	GetMentalModelOptions,
+	HindsightChunk,
 	HindsightClientApi,
 	HindsightRequestOptions,
+	HindsightMemory,
 	ListDocumentsOptions,
 	ListDocumentsResponse,
 	ListMemoriesOptions,
@@ -67,6 +69,8 @@ export type HindsightClientProtocol = {
 	reflect: RpcMethod<[bankId: string, query: string, options?: ReflectOptions], ReflectResponse>;
 	createBank: RpcMethod<[bankId: string, options?: CreateBankOptions], BankProfileResponse>;
 	listMemories: RpcMethod<[bankId: string, options?: ListMemoriesOptions], ListMemoriesResponse>;
+	getMemory: RpcMethod<[bankId: string, memoryId: string], HindsightMemory | null>;
+	getChunk: RpcMethod<[chunkId: string], HindsightChunk | null>;
 	listDocuments: RpcMethod<[bankId: string, options?: ListDocumentsOptions], ListDocumentsResponse>;
 	getDocument: RpcMethod<[bankId: string, documentId: string], DocumentResponse | null>;
 	updateDocument: RpcMethod<[bankId: string, documentId: string, options: UpdateDocumentOptions], DocumentResponse>;

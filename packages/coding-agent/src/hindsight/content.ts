@@ -19,6 +19,7 @@ export interface HindsightMessage {
 }
 
 export interface RecallResultLike {
+	id?: string;
 	text: string;
 	type?: string | null;
 	mentioned_at?: string | null;
@@ -65,13 +66,14 @@ export function hasSubstantiveContent(content: string): boolean {
 }
 
 /** Format recall results into a bullet list for context injection. */
-export function formatMemories(results: RecallResultLike[]): string {
+export function formatMemories(results: RecallResultLike[], linkIds = false): string {
 	if (results.length === 0) return "";
 	return results
 		.map(r => {
 			const typeStr = r.type ? ` [${r.type}]` : "";
 			const dateStr = r.mentioned_at ? ` (${r.mentioned_at})` : "";
-			return `- ${r.text}${typeStr}${dateStr}`;
+			const link = linkIds && r.id ? ` memory://${r.id}` : "";
+			return `- ${r.text}${typeStr}${dateStr}${link}`;
 		})
 		.join("\n\n");
 }

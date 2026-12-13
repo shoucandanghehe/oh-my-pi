@@ -57,11 +57,12 @@ The agent can read memory files directly using `memory://` URLs with the `read` 
 | `memory://root/MEMORY.md`              | Full long-term memory document                                                                                                           |
 | `memory://root/learned.md`             | Lessons captured by the `learn` tool                                                                                                     |
 | `memory://root/skills/<name>/SKILL.md` | A generated skill playbook                                                                                                               |
-| `memory://<memory-id>`                 | Full Mnemopi memory row (working or episodic) with a YAML frontmatter metadata header; only available when `memory.backend` is `mnemopi` |
+| `memory://<memory-id>`                 | Scoped Hindsight unit with links to supporting facts, or full Mnemopi row with YAML metadata |
+| `memory://<fact-id>/source`            | Original Hindsight text chunk retained for a fact with a direct source |
 
-The `memory://<memory-id>` form returns the full stored row rather than the clipped recall preview (recall content that exceeds the preview cap ends with a trailing `…`); agents are instructed to read it before any `memory_edit update`.
+Hindsight links [recall results](./tools/recall.md) to stored units. For an observation, open a supporting fact, then follow its source link. Mnemopi agents read the full row before `memory_edit update` to avoid replacing it with a clipped preview.
 
-The `memory://root[/…]` rows are file-backed and only exist with `memory.backend: local`, which populates the on-disk memory root via the consolidation pipeline. Under `hindsight` or `mnemopi` the root is never written, so those URLs do not resolve — use `recall`/`reflect` (and `read memory://<memory-id>` on `mnemopi`) instead.
+The `memory://root[/…]` rows are file-backed and only exist with `memory.backend: local`, which populates the on-disk memory root via the consolidation pipeline.
 
 ### `/memory` slash command
 

@@ -39,7 +39,7 @@
  */
 
 import { logger } from "@oh-my-pi/pi-utils";
-import type { BankScope } from "./bank";
+import { type BankScope, visibleInScope } from "./bank";
 import type { HindsightClientApi, MentalModelListResponse, MentalModelSummary, MentalModelTrigger } from "./client";
 import type { HindsightScoping } from "./config";
 import seedsData from "./seeds.json" with { type: "json" };
@@ -231,7 +231,7 @@ export async function tryLoadMentalModelsBlock(
 		return { ok: false };
 	}
 
-	const visible = (response.items ?? []).filter(m => modelVisibleForTags(m, visibleTags));
+	const visible = (response.items ?? []).filter(m => visibleInScope(m.tags ?? [], visibleTags));
 	const failed = visible.filter(hasMentalModelRefreshFailed);
 	const models = visible.filter(m => {
 		const content = m.content?.trim();
@@ -281,13 +281,6 @@ export async function loadMentalModelsBlock(
 ): Promise<string | undefined> {
 	const result = await tryLoadMentalModelsBlock(client, bankId, budgetChars, visibleTags);
 	return result.ok ? result.block : undefined;
-}
-
-function modelVisibleForTags(model: MentalModelSummary, visibleTags?: readonly string[]): boolean {
-	if (!visibleTags || visibleTags.length === 0) return true;
-	const tags = model.tags ?? [];
-	if (tags.length === 0) return true;
-	return tags.some(tag => visibleTags.includes(tag));
 }
 
 const TRUNCATION_MARKER = "\n\n…[mental-model snapshot truncated at render budget]";

@@ -29,15 +29,8 @@ import { cfgMemoryBackend } from "../memory-backend/settings";
 const DEFAULT_MEMORY_FILE = "memory_summary.md";
 const MEMORY_NAMESPACE = "root";
 
-/**
- * Hindsight keeps memories server-side and exposes no `memory://<id>`
- * addressing, yet the shared `recall` tool description still steers a
- * follow-up `read memory://<id>`. This corrective pointer lets that stray read
- * self-correct in one turn instead of derailing on the generic namespace
- * error (issue #7587).
- */
-const HINDSIGHT_UNADDRESSABLE =
-	"Hindsight memories are not addressable via memory://. Recall results are final — use `recall` to search or `reflect` to synthesize. `read memory://<id>` is only available with memory.backend=mnemopi.";
+const HINDSIGHT_UNBOUND =
+	"Reading a Hindsight id requires a live session with a bound bank. Use `recall` in that session.";
 
 /**
  * Snapshot of memory roots for every registered session, deduped.
@@ -251,7 +244,7 @@ function callerMnemopiState(session: AgentSessionHandle): MnemopiSessionStateApi
 
 function unknownNamespaceError(namespace: string): Error {
 	return new Error(
-		`Unknown memory namespace: ${namespace}. Supported: ${MEMORY_NAMESPACE} (file-backed memory summary), or a mnemopi memory id when memory.backend=mnemopi is active.`,
+		`Unknown memory namespace: ${namespace}. Supported: ${MEMORY_NAMESPACE} (file-backed memory summary), or an id from recall with Hindsight or Mnemopi.`,
 	);
 }
 
@@ -404,14 +397,37 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 			throw new Error("memory:// URL requires a namespace: memory://root or memory://<memory-id>");
 		}
 
-		// Mnemopi rows live in SQLite banks per session, keyed by memory id.
-		// Any host other than the file-backed `root` namespace is treated as a
-		// mnemopi memory id lookup. This is the read counterpart to
-		// `memory_edit update` and lets agents inspect the full content of a
-		// clipped recall preview before overwriting it (issue #4443).
 		if (namespace !== MEMORY_NAMESPACE) {
+			if (backend === "hindsight") {
+				const state =
+					caller.session && isLocalAgentSession(caller.session) && caller.session.getHindsightSessionState();
+				if (!state) throw new Error(HINDSIGHT_UNBOUND);
+				let content: string;
+				if (url.pathname === "/source") {
+					content = (await state.getMemorySource(namespace)).chunk_text;
+				} else if (isBareMemoryUrl(url)) {
+					const memory = await state.getScopedMemory(namespace);
+					const lines = [
+						`memory://${memory.id} [${memory.type}] ${memory.state}`,
+						memory.mentioned_at && `Mentioned: ${memory.mentioned_at}`,
+						memory.document_id && `Document: ${memory.document_id}`,
+						memory.chunk_id && `Source: memory://${memory.id}/source`,
+						...Array.from(memory.source_memory_ids ?? [], id => `Supporting fact: memory://${id}`),
+					];
+					content = `${lines.filter(Boolean).join("\n")}\n\n${memory.text ?? ""}`;
+				} else {
+					throw new Error("Use memory://<id> or memory://<id>/source.");
+				}
+				return {
+					url: url.href,
+					content,
+					contentType: "text/plain",
+					size: Buffer.byteLength(content),
+					notes: [],
+					immutable: false,
+				};
+			}
 			if (!caller.legacy) {
-				if (backend === "hindsight") throw new Error(HINDSIGHT_UNADDRESSABLE);
 				if (backend === "mnemopi") {
 					const hit = caller.session
 						? await callerMnemopiState(caller.session)?.getScopedMemory(namespace)
@@ -425,16 +441,13 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 			}
 
 			const mnemopiStates = mnemopiSessionStatesFromRegistry();
-			const hindsightActive =
-				backend === "hindsight" ||
-				(mnemopiStates.length === 0 &&
+			if (mnemopiStates.length === 0) {
+				if (
 					AgentRegistry.global()
 						.list()
-						.some(ref => ref.session?.hindsightActive === true));
-			if (hindsightActive) {
-				throw new Error(HINDSIGHT_UNADDRESSABLE);
-			}
-			if (mnemopiStates.length === 0) {
+						.some(ref => ref.session?.hindsightActive)
+				)
+					throw new Error(HINDSIGHT_UNBOUND);
 				throw unknownNamespaceError(namespace);
 			}
 			const hit = await tryResolveMnemopiMemory(namespace);
@@ -483,6 +496,12 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 		const completions: UrlCompletion[] = [];
 		if (caller.backend === "local") {
 			completions.push({ value: MEMORY_NAMESPACE, description: "Project memory summary" });
+		}
+		if (caller.backend === "hindsight") {
+			if (caller.session?.hindsightActive) {
+				completions.push({ value: "<memory-id>", description: "Hindsight memory and sources by id from recall" });
+			}
+			return completions;
 		}
 		const mnemopiAvailable = caller.legacy
 			? mnemopiSessionStatesFromRegistry().length > 0
