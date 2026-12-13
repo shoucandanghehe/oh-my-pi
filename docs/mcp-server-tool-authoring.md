@@ -44,10 +44,11 @@ tool-format providers generally do not.
 - max 100 chars
 - groups of `[a-zA-Z0-9_.:-]` separated by single spaces; no leading/trailing or repeated spaces (for example `cloudflare:cloudflare-api` or `MaaS Slack`)
 
-Connected servers' initialization instructions are appended to the system prompt
-under `MCP Server Instructions`, with a server-controlled/unverified notice.
-Each server's text is capped at 4,000 characters. Set `instructions: false` to
-exclude that server's instruction block; this does not disable its tools.
+By default the agent sees mounted servers by name, so use a descriptive server name.
+`o2ctl mcp tools <server>` returns the server's initialization instructions and current commands.
+Instructions included directly in the system prompt are marked server-controlled/unverified
+and capped at 4,000 characters per server. Set `instructions: false` to omit instructions
+from both surfaces while keeping the tools.
 
 ### Transport pitfalls
 

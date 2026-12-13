@@ -28,8 +28,8 @@ import {
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 // Contract: a deferred interactive (`hasUI`) session runs MCP discovery off the
-// first-paint path; the later `refreshMCPTools` rebuild adds one bounded route
-// section for every mounted MCP tool plus any server instructions.
+// first-paint path; the later rebuild advertises a server index by default,
+// or per-tool routes and server instructions in explicit catalog mode.
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "instructions-mcp.ts");
 const MCP_TOOL_NAME = "mcp__instr_do_thing";
 /** Route line for the fixture's backtick-named tool: escaped label, normalized mount path. */
@@ -155,30 +155,57 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		}
 	}, 20_000);
 
-	it("keeps other servers' instructions when one server opts out", async () => {
+	it("discovers only the selected server's commands and honors its instructions setting", async () => {
 		writeServers({ instr: { ...server(), instructions: false }, other: server("--other") });
-		await withSession({}, async session => {
-			const prompt = promptOf(session);
-			expect(prompt).toContain(`### other\n${SERVER_INSTRUCTIONS}`);
-			expect(prompt).not.toContain("### instr");
-			expect(prompt.split(SERVER_INSTRUCTIONS)).toHaveLength(2);
+		await withSession({ toolNames: ["bash"] }, async session => {
+			const bash = session.getToolByName("bash")!;
+			const first = textOf(await bash.execute("first", { command: "o2ctl mcp tools instr" }));
+			expect(first).toContain(MCP_TOOL_NAME);
+			expect(first).not.toContain(SERVER_INSTRUCTIONS);
+			const other = textOf(await bash.execute("other", { command: "o2ctl mcp tools other" }));
+			expect(other).toContain(SERVER_INSTRUCTIONS);
+			expect(other).not.toContain(MCP_TOOL_NAME);
+			expect(other).toContain("mcp__other_do_thing");
 		});
 	}, 20_000);
 
-	it("folds server instructions and routes into the prompt once deferred discovery connects", async () => {
+	it("discovers deferred commands by server and runs the normalized name from the live catalog", async () => {
 		await withSession({ hasUI: true }, async session => {
-			expect(promptOf(session)).not.toContain(SERVER_INSTRUCTIONS);
-			const prompt = await eventually(
-				() => promptOf(session),
-				text => text.includes(SERVER_INSTRUCTIONS) && text.includes(DO_THING_ROUTE),
+			await session.startPendingMCPDiscovery();
+			const prompt = promptOf(session);
+			expect(prompt).toContain('"instr"');
+			expect(prompt).toContain("o2ctl mcp tools");
+			expect(prompt).not.toContain(SERVER_INSTRUCTIONS);
+			expect(prompt).not.toContain(MCP_TOOL_NAME);
+			expect(session.getToolByName("eval")?.description).not.toContain(MCP_TOOL_NAME);
+			expect(session.getToolForEvalBridge(MCP_TOOL_NAME)?.name).toBe(MCP_TOOL_NAME);
+			const bash = session.getToolByName("bash")!;
+			const catalog = textOf(await bash.execute("catalog", { command: "o2ctl mcp tools instr" }));
+			expect(catalog).toContain(SERVER_INSTRUCTIONS);
+			expect(catalog).toContain("do`thing");
+			const command = catalog?.match(/mcp__\w+/)?.[0];
+			expect(command).toBe(MCP_TOOL_NAME);
+			expect(textOf(await bash.execute("run", { command }))).toContain(TOOL_RESULT);
+		});
+	}, 20_000);
+
+	it("keeps commands beyond the old route limit discoverable without listing them at startup", async () => {
+		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
+		await withSession({}, async session => {
+			const bash = session.getToolByName("bash")!;
+			const catalog = textOf(await bash.execute("catalog", { command: "o2ctl mcp tools instr" }));
+			expect(catalog?.match(/→ mcp-instr row_\w+/g)).toHaveLength(BOUNDED_GUIDANCE_TOOL_COUNT);
+			expect(textOf(await bash.execute("member", { command: "mcp-instr row_aa --help" }))).toContain(
+				"Bounded guidance fixture tool aa",
 			);
-			expect(prompt).toContain(SERVER_INSTRUCTIONS);
-			expect(prompt).toContain(DO_THING_ROUTE);
+			expect(promptOf(session)).not.toContain("mcp__instr_row_");
+			expect(session.getAdvertisedEvalToolNames()).not.toContain("mcp__instr_row_cm");
 		});
 	}, 20_000);
 
 	it("keeps the user append prompt out of the MCP instructions section", async () => {
-		await withSession({ appendSystemPrompt: USER_APPEND_MARKER }, async session => {
+		const settings = Settings.isolated({ "tools.commandDocs": "catalog", "mcp.startupTimeoutMs": 0 });
+		await withSession({ settings, appendSystemPrompt: USER_APPEND_MARKER }, async session => {
 			const prompt = promptOf(session);
 			const boundary = prompt.indexOf("\n## User Instructions\n\n");
 			expect(boundary).toBeGreaterThan(prompt.indexOf(SERVER_INSTRUCTIONS));
@@ -189,7 +216,8 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 
 	it("renders a mounted Context Mode route when initialize omits instructions", async () => {
 		writeServers({ "context-mode": server(CONTEXT_MODE_NO_INSTRUCTIONS_MODE) });
-		await withSession({ hasUI: true }, async session => {
+		const settings = Settings.isolated({ "tools.commandDocs": "catalog" });
+		await withSession({ settings, hasUI: true }, async session => {
 			expect(promptOf(session)).not.toContain(CONTEXT_MODE_ROUTE);
 			const prompt = await eventually(
 				() => promptOf(session),
@@ -205,7 +233,7 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 
 	it("bounds mounted route guidance deterministically and lists the live command inventory", async () => {
 		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
-		const settings = Settings.isolated({ "mcp.namespaceThreshold": 0 });
+		const settings = Settings.isolated({ "mcp.namespaceThreshold": 0, "tools.commandDocs": "catalog" });
 		await withSession({ hasUI: true, settings }, async session => {
 			const prompt = await eventually(
 				() => promptOf(session),
@@ -239,7 +267,8 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 	it("collapses a server above the namespace threshold into one bash command", async () => {
 		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
 		const command = mcpCommandName(mcpToolNameParts("instr", "row_aa").server);
-		await withSession({ hasUI: true }, async session => {
+		const settings = Settings.isolated({ "tools.commandDocs": "catalog" });
+		await withSession({ hasUI: true, settings }, async session => {
 			const prompt = await eventually(
 				() => promptOf(session),
 				text => text.includes(SERVER_INSTRUCTIONS) && text.includes(`- \`${command}\``),
@@ -330,7 +359,8 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			let section = "";
 			try {
 				for (const name of connectOrder) await manager.connectServers({ [name]: server() }, {}, undefined, 0);
-				await withSession({ settings: Settings.isolated({}), mcpManager: manager }, async session => {
+				const settings = Settings.isolated({ "tools.commandDocs": "catalog" });
+				await withSession({ settings, mcpManager: manager }, async session => {
 					section = promptOf(session).slice(promptOf(session).indexOf(INSTRUCTIONS_SECTION));
 				});
 			} finally {
