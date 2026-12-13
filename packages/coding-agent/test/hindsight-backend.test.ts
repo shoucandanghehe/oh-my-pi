@@ -57,7 +57,12 @@ afterEach(async () => {
 });
 
 const hsSettings = (overrides: Record<string, unknown> = {}) =>
-	Settings.isolated({ "memory.backend": "hindsight", "hindsight.apiUrl": "http://localhost:8888", ...overrides });
+	Settings.isolated({
+		"memory.backend": "hindsight",
+		"hindsight.apiUrl": "http://localhost:8888",
+		"hindsight.autoRecall": true,
+		...overrides,
+	});
 
 function makeFakeSession(deps: FakeSessionDeps) {
 	const listeners = new Set<AgentSessionEventListener>();
@@ -234,6 +239,26 @@ describe("hindsightBackend.preCompactionContext", () => {
 describe("hindsightBackend first-turn injection", () => {
 	const recallRecords = (session: AgentSession) =>
 		session.sessionManager.getEntries().filter(e => e.type === "custom" && e.customType === MEMORY_RECALL_ENTRY_TYPE);
+
+	it("keeps fresh sessions and compaction free of automatic searches while letting the agent recall on demand", async () => {
+		await using kit = new LeanSessionKit();
+		const settings = Settings.isolated({
+			"memory.backend": "hindsight",
+			"hindsight.mentalModelsEnabled": false,
+			"hindsight.autoRetain": false,
+		});
+		const session = await kit.start({ settings, toolNames: ["recall"] });
+		await session.settleMemoryBackend();
+		const recall = stubRecall("We chose the stable release.");
+		expect(await hindsightBackend.beforeAgentStartPrompt?.(session, "Hello")).toBeUndefined();
+		expect(await hindsightBackend.preCompactionContext?.(userMessages("Hello"), settings, session)).toBeUndefined();
+		expect(recall).not.toHaveBeenCalled();
+		const result = await session.getToolByName("recall")!.execute("manual", { query: "Which release?" });
+		expect(result.content).toContainEqual(
+			expect.objectContaining({ type: "text", text: expect.stringContaining("stable release") }),
+		);
+		expect(recallRecords(session)).toHaveLength(0);
+	});
 
 	it("returns a tagged block for the current first turn that marks recall only on commit", async () => {
 		const session = await startSession(hsSettings(), {
