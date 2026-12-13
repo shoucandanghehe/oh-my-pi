@@ -366,7 +366,9 @@ describe("hindsightBackend first-turn injection", () => {
 	it("places the <mental_models> block above the <memories> recall block in developer instructions", async () => {
 		const settings = hsSettings({ "hindsight.mentalModelsEnabled": true });
 		const session = await startSession(settings, { sessionId: "s-order" });
-		state(session).mentalModelsSnippet = "<mental_models>\n# User Preferences\nprefers tabs\n</mental_models>";
+		state(session).mentalModelsSnapshot = {
+			block: "<mental_models>\n# User Preferences\nprefers tabs\n</mental_models>",
+		};
 		state(session).lastRecallSnippet = "<memories>\nrecalled fact\n</memories>";
 
 		const prompt = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session as never);
@@ -374,6 +376,44 @@ describe("hindsightBackend first-turn injection", () => {
 		const mmIdx = prompt!.indexOf("<mental_models>\n");
 		expect(mmIdx).toBeGreaterThanOrEqual(0);
 		expect(mmIdx).toBeLessThan(prompt!.indexOf("<memories>\n"));
+	});
+
+	it("defers project conventions only when the session can read the same frozen snapshot", async () => {
+		await using kit = new LeanSessionKit();
+		const models = [
+			{
+				id: "project-conventions",
+				bank_id: "b",
+				name: "Project Conventions",
+				content: "Use the historical build profile.",
+			},
+			{ id: "project-decisions", bank_id: "b", name: "Project Decisions", content: "Keep releases atomic." },
+			{ id: "notes", bank_id: "b", name: "Notes", content: "None recorded." },
+		];
+		const list = vi
+			.spyOn(HindsightApi.prototype, "listMentalModels")
+			.mockResolvedValue({ items: models, total: models.length });
+		const settings = hsSettings({ "hindsight.scoping": "per-project", "hindsight.mentalModelAutoSeed": false });
+		const session = await kit.start({ settings });
+		await session.settleMemoryBackend();
+		await state(session).mentalModelsLoadPromise;
+		const prompt = session.baseSystemPrompt.join("\n");
+		expect(prompt).toContain("Keep releases atomic.");
+		expect(prompt).not.toContain("None recorded.");
+		expect(prompt).not.toContain("Use the historical build profile.");
+		const url = prompt.match(/help:\/\/recall\/conventions/)?.[0];
+		expect(url).toBeDefined();
+		list.mockClear();
+		const result = await session.getToolByName("read")!.execute("conventions", { path: url });
+		expect(result.content).toContainEqual(
+			expect.objectContaining({ type: "text", text: expect.stringContaining("Use the historical build profile.") }),
+		);
+		expect(list).not.toHaveBeenCalled();
+
+		const noReader = await kit.start({ settings, toolNames: ["recall"] });
+		await noReader.settleMemoryBackend();
+		await state(noReader).mentalModelsLoadPromise;
+		expect(noReader.baseSystemPrompt.join("\n")).toContain("Use the historical build profile.");
 	});
 
 	it("reloadMentalModelsForSession refreshes the cached snippet and base prompt", async () => {

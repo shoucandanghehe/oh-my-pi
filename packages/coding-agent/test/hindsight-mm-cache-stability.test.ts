@@ -66,7 +66,7 @@ describe("HindsightSessionState mental-model freeze", () => {
 	it("does not reload the snippet on agent_end even long past the old TTL window", () => {
 		const { state, listeners, listMentalModels } = makeState();
 		const flush = vi.spyOn(state, "flushRetainQueue").mockResolvedValue();
-		state.mentalModelsSnippet = "<mental_models>frozen</mental_models>";
+		state.mentalModelsSnapshot = { block: "<mental_models>frozen</mental_models>" };
 		// Loaded well beyond any previous refresh interval — the timer path is gone.
 		state.mentalModelsLoadedAt = Date.now() - 60 * 60 * 1000;
 

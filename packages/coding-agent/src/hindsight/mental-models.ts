@@ -195,8 +195,14 @@ function sameStringSet(left: readonly string[], right: readonly string[]): boole
  */
 export const MENTAL_MODEL_RENDER_BUDGET_CHARS_DEFAULT = 16_000;
 
+/** Both views belong to one frozen transcript snapshot, including during a reload rollback. */
+export interface MentalModelsSnapshot {
+	block: string | undefined;
+	onDemand?: { conventions: string; inlineBlock: string };
+}
+
 /** Outcome of loading a rendered mental-model block with fetch failure kept distinct from empty content. */
-export type MentalModelsBlockLoadResult = { ok: true; block: string | undefined } | { ok: false };
+export type MentalModelsBlockLoadResult = ({ ok: true } & MentalModelsSnapshot) | { ok: false };
 
 /**
  * Pull the current mental-model snapshot while preserving whether the server
@@ -208,6 +214,7 @@ export async function tryLoadMentalModelsBlock(
 	bankId: string,
 	budgetChars: number = MENTAL_MODEL_RENDER_BUDGET_CHARS_DEFAULT,
 	visibleTags?: readonly string[],
+	conventionsSeed?: MentalModelSeed,
 ): Promise<MentalModelsBlockLoadResult> {
 	let response: MentalModelListResponse;
 	try {
@@ -217,14 +224,29 @@ export async function tryLoadMentalModelsBlock(
 		return { ok: false };
 	}
 
-	const models = (response.items ?? []).filter(
-		m => modelVisibleForTags(m, visibleTags) && typeof m.content === "string" && m.content.trim().length > 0,
-	);
+	const models = (response.items ?? []).filter(m => {
+		if (!modelVisibleForTags(m, visibleTags) || typeof m.content !== "string") return false;
+		const content = m.content.trim();
+		return content.length > 0 && content !== "None recorded.";
+	});
 	if (models.length === 0) return { ok: true, block: undefined };
 
 	models.sort((a, b) => a.name.localeCompare(b.name));
 	const block = renderMentalModelsBlock(models, budgetChars);
-	return { ok: true, block: block || undefined };
+	const conventions =
+		conventionsSeed && models.find(m => m.name === conventionsSeed.name && seedAlreadyExists(conventionsSeed, [m]));
+	if (!block || !conventions?.content) return { ok: true, block: block || undefined };
+	return {
+		ok: true,
+		block,
+		onDemand: {
+			conventions: conventions.content,
+			inlineBlock: renderMentalModelsBlock(
+				models.filter(m => m !== conventions),
+				budgetChars,
+			),
+		},
+	};
 }
 
 /**
@@ -300,7 +322,12 @@ export function renderMentalModelsBlock(models: MentalModelSummary[], budgetChar
 	// to recall-only context.
 	if (budgetChars < minRenderBudgetChars()) return "";
 
-	const entries = models.map(model => ({ header: sectionHeader(model), body: (model.content ?? "").trim() }));
+	const entries = models.map(model => {
+		const header = sectionHeader(model);
+		const body = (model.content ?? "").trim();
+		// Reflect sometimes writes the model's own heading into its content.
+		return { header, body: body.startsWith(header) ? body.slice(header.length) : body };
+	});
 	const complete = `<mental_models>\n${entries.map(({ header, body }) => `${header}${body}`).join(SECTION_SEPARATOR)}\n</mental_models>`;
 	if (complete.length <= budgetChars) return complete;
 
