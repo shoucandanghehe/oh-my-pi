@@ -23,6 +23,7 @@ import {
 import {
 	ensureMentalModels,
 	MENTAL_MODEL_FIRST_TURN_DEADLINE_MS,
+	type MentalModelsSnapshot,
 	resolveSeedsForScope,
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
@@ -461,8 +462,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	hasRecalledForFirstTurn: boolean;
 	lastRecallSnippet?: string;
 	#recallGeneration = 0;
-	/** Cached `<mental_models>` block injected into developer instructions. */
-	mentalModelsSnippet?: string;
+	mentalModelsSnapshot: MentalModelsSnapshot = { block: undefined };
+	/** Aliases may lack a reader; they inherit the complete budgeted block. */
+	get mentalModelsSnippet(): string | undefined {
+		return this.mentalModelsSnapshot.block;
+	}
 	/** When the current bootstrap/boundary load settled; gates the first-turn race. */
 	mentalModelsLoadedAt?: number;
 	/**
@@ -957,7 +961,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async runMentalModelLoad(scope: BankScope): Promise<void> {
 		if (!this.config.mentalModelsEnabled) return;
 		const generation = ++this.#mentalModelsLoadGeneration;
-		const previousSnippet = this.mentalModelsSnippet;
+		const previousSnippet = this.mentalModelsSnapshot;
 		this.mentalModelsLoadedAt = undefined;
 
 		const bootstrap = (async () => {
@@ -988,7 +992,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	beginMentalModelsTranscriptReload(): void {
 		if (!this.config.mentalModelsEnabled) return;
 		const generation = ++this.#mentalModelsLoadGeneration;
-		const previousSnippet = this.mentalModelsSnippet;
+		const previousSnippet = this.mentalModelsSnapshot;
 		this.mentalModelsLoadedAt = undefined;
 		const reload = this.#settleMentalModelsLoadWithinDeadline(
 			this.#loadAndPublishMentalModels(generation, previousSnippet, "MM transcript reload"),
@@ -996,7 +1000,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			previousSnippet,
 		).catch(error => {
 			if (generation === this.#mentalModelsLoadGeneration) {
-				this.mentalModelsSnippet = previousSnippet;
+				this.mentalModelsSnapshot = previousSnippet;
 				this.mentalModelsLoadedAt = Date.now();
 			}
 			logger.debug("Hindsight: mental-model transcript reload failed", { error: String(error) });
@@ -1007,7 +1011,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async #settleMentalModelsLoadWithinDeadline(
 		load: Promise<void>,
 		generation: number,
-		previousSnippet: string | undefined,
+		previousSnippet: MentalModelsSnapshot,
 	): Promise<void> {
 		const outcome = await Promise.race([
 			load,
@@ -1019,20 +1023,22 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// SessionTools checks the same generation before committing a prompt build,
 		// so a queued publication cannot rewrite the prefix after this deadline.
 		this.#mentalModelsLoadGeneration++;
-		this.mentalModelsSnippet = previousSnippet;
+		this.mentalModelsSnapshot = previousSnippet;
 		this.mentalModelsLoadedAt = Date.now();
 	}
 
 	async #loadAndPublishMentalModels(
 		generation: number,
-		previousSnippet: string | undefined,
+		previousSnippet: MentalModelsSnapshot,
 		reason: "MM load" | "MM reload" | "MM transcript reload",
 	): Promise<void> {
+		const seeds = resolveSeedsForScope({ bankId: this.bankId, retainTags: this.retainTags }, this.config.scoping);
 		const result = await tryLoadMentalModelsBlock(
 			this.client,
 			this.bankId,
 			this.config.mentalModelMaxRenderChars,
 			this.recallTags,
+			seeds.find(seed => seed.name === "Project Conventions"),
 		);
 		if (generation !== this.#mentalModelsLoadGeneration) return;
 		if (!result.ok) {
@@ -1040,13 +1046,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			return;
 		}
 
-		this.mentalModelsSnippet = result.block;
+		this.mentalModelsSnapshot = result;
 		const published = await this.#proposeHeadRefreshAfter(
 			reason,
 			() => generation === this.#mentalModelsLoadGeneration,
 		);
 		if (generation !== this.#mentalModelsLoadGeneration) return;
-		if (!published) this.mentalModelsSnippet = previousSnippet;
+		if (!published) this.mentalModelsSnapshot = previousSnippet;
 		this.mentalModelsLoadedAt = Date.now();
 	}
 
@@ -1054,7 +1060,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (this.aliasOf) return false;
 		if (!this.config.mentalModelsEnabled) return false;
 		const generation = ++this.#mentalModelsLoadGeneration;
-		const previousSnippet = this.mentalModelsSnippet;
+		const previousSnippet = this.mentalModelsSnapshot;
 		await this.#loadAndPublishMentalModels(generation, previousSnippet, "MM reload");
 		return generation === this.#mentalModelsLoadGeneration;
 	}

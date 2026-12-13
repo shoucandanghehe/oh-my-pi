@@ -13,7 +13,7 @@
 		{
 			"id": "project-conventions",
 			"name": "Project Conventions",
-			"source_query": "What conventions does this project follow for code style, build, testing, release, and review that are not already stated in its AGENTS.md, CLAUDE.md, CONTRIBUTING, or other rule files the agent loads directly? Prefer concrete commands, paths, and tool versions, and cover all remaining recorded conventions. Omit headings and remarks for topics without eligible records. If no conventions remain, answer with the single line `None recorded.` Exclude general working habits that are not specific to this project, task progress, and one-off approvals.",
+			"source_query": "Which durable project conventions for code, build, testing, release or review are missing from AGENTS.md, CLAUDE.md, CONTRIBUTING and project skills? State each once, with the reason where known. For changing requirements, identify the authoritative file or command to check. Exclude installed versions, transient environment state, superseded advice, general habits, task progress and one-off approvals. Omit empty topics. If nothing remains, answer with the single line `None recorded.`",
 			"scopes": ["per-project", "per-project-tagged"],
 			"projectTagged": true,
 			"max_tokens": 1000,
@@ -22,7 +22,7 @@
 		{
 			"id": "project-decisions",
 			"name": "Project Decisions",
-			"source_query": "What durable architectural or product decisions have been made for this project? Cover every recorded decision not already stated in the project's rule files, and include rationale or trade-offs where recorded. Omit headings and remarks for topics without eligible records. If no decisions remain, answer with the single line `None recorded.` Exclude general working habits that are not specific to this project, transient plans, unresolved ideas, active task state, and per-action approvals.",
+			"source_query": "What architectural and product decisions still guide this project? Summarize each current decision once with its rationale or trade-off where recorded. Exclude superseded choices, rules already in project files, general habits, transient plans, unresolved ideas, active task state and per-action approvals. Omit empty topics. If nothing remains, answer with the single line `None recorded.`",
 			"scopes": ["per-project", "per-project-tagged"],
 			"projectTagged": true,
 			"max_tokens": 1000,

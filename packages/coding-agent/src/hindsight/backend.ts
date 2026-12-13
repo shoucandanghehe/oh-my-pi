@@ -86,12 +86,19 @@ export const hindsightBackend: MemoryBackend = {
 		const state = session?.getHindsightSessionState();
 		const primary = state?.aliasOf ?? state;
 		const recallSnippet = primary?.lastRecallSnippet;
-		const mentalModelsSnippet = primary?.mentalModelsSnippet;
+		const deferred = state?.mentalModelsSnapshot.onDemand;
+		const enabled = deferred && session?.getEnabledToolNames();
+		const canReadConventions =
+			enabled?.includes("read") &&
+			enabled.includes("recall") &&
+			session?.hasBuiltInTool("read") &&
+			session.hasBuiltInTool("recall");
+		const mentalModelsSnippet = deferred && canReadConventions ? deferred.inlineBlock : primary?.mentalModelsSnippet;
 
 		// Order: static instructions → mental models (stable, curated) → recall
 		// (volatile per turn). Stable context first so the LLM's prior is
 		// anchored on curated knowledge.
-		const parts = [prompt.render(hindsightInstructions)];
+		const parts = [prompt.render(hindsightInstructions, { canReadConventions })];
 		if (mentalModelsSnippet) parts.push(mentalModelsSnippet);
 		if (recallSnippet) parts.push(recallSnippet);
 		return parts.join("\n\n");
