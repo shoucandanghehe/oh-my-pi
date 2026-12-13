@@ -1,22 +1,35 @@
 # memory_edit
 
-> Update, forget, or invalidate Mnemopi long-term memories by id.
+> Propose a source-backed Hindsight correction or edit a Mnemopi memory by id.
+
+## Hindsight: propose a correction
+
+`memory_edit` is available with a configured Hindsight backend. Its only operation there is `propose`. It reads the target and supporting evidence in the calling session's scope, then returns a review draft in the tool result. The draft shows the current statement, suggested wording, quote, and source identifiers. No change is queued or sent to Hindsight. Normal session history and transcript retention settings still apply.
+
+1. Follow a [recall](./recall.md) hit with `read memory://<id>`. For an observation, follow a supporting fact.
+2. Read `memory://<fact-id>/source`. Check the subject, project, time and scope. Choose a short, non-sensitive quote.
+3. Call `memory_edit -j '{"op":"propose","id":"<target-id>","content":"Pin Bun in CI only.","source_id":"<fact-id>","quote":"pin Bun for CI only"}'`.
+
+The target and evidence must be active. `source_id` can be the target itself or another fact with a direct source chunk. The tool verifies an exact quote against that chunk; the user reviews whether the evidence supports the conclusion. A successful result has `details.status = "proposed"`.
 
 ## Source
 
 - Entry: `packages/coding-agent/src/tools/memory-edit.ts`
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/memory-edit.md`
-- Backend collaborator: `packages/coding-agent/src/mnemopi/state.ts` (`editScopedMemory(...)`)
+- Backend collaborators: `packages/coding-agent/src/hindsight/state.ts` and `packages/coding-agent/src/mnemopi/state.ts`.
 
 ## Registration / Visibility
 
-- Tool metadata: `approval = "read"`, `strict = true`, `loadMode = "discoverable"`, even though successful calls mutate local memory.
-- Registration requires `memory.backend = "mnemopi"`; the tool is absent for `"off"`, `"local"`, and `"hindsight"`.
-- In an unrestricted session with an explicit tool list, registration auto-includes `memory_edit` for Mnemopi. Restricted lists are not widened.
+- Tool metadata: `approval = "read"`, `strict = true`, `loadMode = "discoverable"`. Only Mnemopi operations can mutate stored memories.
+- Registration requires configured Hindsight or Mnemopi. Unrestricted sessions include `memory_edit` for both. Restricted lists are not widened.
 - In an ordinary `tools.commands` session with `bash` active, discoverable built-ins are presented as tool commands (`memory_edit --help`, `memory_edit <args>` in `bash`); an explicitly requested tool remains top-level.
-- Execution is synchronous and single-shot, with no progress callback or cancellation parameter.
+- Execution is single-shot. Hindsight uses read-only network requests; Mnemopi operates on local storage.
 
-## Inputs
+## Mnemopi: edit stored memories
+
+The remaining sections describe the local Mnemopi operations.
+
+### Inputs
 
 | Field            | Type                                   | Required | Description                                             |
 | ---------------- | -------------------------------------- | -------: | ------------------------------------------------------- |
@@ -36,7 +49,7 @@
 
 ## Flow
 
-1. `MemoryEditTool.createIf(...)` exposes the tool only when `memory.backend == "mnemopi"`.
+1. `MemoryEditTool.createIf(...)` selects the Mnemopi operations when `memory.backend == "mnemopi"`.
 2. `execute(...)` fetches `session.getMnemopiSessionState()` and fails if the backend is not initialized.
 3. `update` requires at least one of `content` or `importance`.
 4. `importance` is clamped to `0..1` before the backend call.
