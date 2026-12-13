@@ -2,11 +2,14 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { shortenPath } from "../utils/render-utils";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
-import { findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
+import { judgeGateOpen } from "../judgment";
+import { findPersistedRecall, type PersistedRecall, persistRecall } from "../memory-backend/recall-entry";
+import { AUTOMATIC_RECALL_TIMEOUT_MS, filterRelevantMemories, resolveMemoryJudge } from "../memory-backend/relevance";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import type { HindsightClientApi, RetainResponse } from "./client";
+import type { HindsightClientApi, RecallResult, RetainResponse } from "./client";
+import relevanceGuide from "./relevance-guide.md" with { type: "text" };
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -50,10 +53,8 @@ const MENTAL_MODEL_LOAD_TIMED_OUT = Symbol("mental-model-load-timed-out");
 type RetainKind = "auto" | "remaining" | "forced";
 const RETAIN_KIND_RANK: Record<RetainKind, number> = { auto: 0, remaining: 1, forced: 2 };
 
-interface RecallOutcome {
-	context: string | null;
-	ok: boolean;
-}
+type RecallOutcome = { ok: true; context: string | null; results: RecallResult[] } | { ok: false; context: null };
+
 /**
  * What a subagent alias reads from its parent state: the routing it copies and the
  * snippets the developer prompt shows. A subagent worker holds a remote implementation
@@ -564,11 +565,23 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				signal,
 			});
 			if (signal?.aborted) return { context: null, ok: false };
-			const results = response.results ?? [];
-			if (results.length === 0) return { context: null, ok: true };
+			let results = response.results ?? [];
+			const { settings, modelRegistry, model } = this.session;
+			const mode = this.config.recallRelevance;
+			if (results.length && judgeGateOpen(mode, settings, modelRegistry, model)) {
+				const candidates = results.map(result => ({ result, content: formatMemories([result]) }));
+				const selected = await filterRelevantMemories(query, candidates, resolveMemoryJudge(this.session), {
+					signal,
+					timeoutMs: AUTOMATIC_RECALL_TIMEOUT_MS,
+					nativeOnly: mode === "auto",
+					guidance: relevanceGuide,
+				});
+				results = selected.map(candidate => candidate.result);
+			}
+			if (results.length === 0) return { context: null, ok: true, results };
 			const formatted = formatMemories(results);
 			const block = `<memories>\n${this.config.recallPromptPreamble}\n\n${formatted}\n</memories>`;
-			return { context: block, ok: true };
+			return { context: block, ok: true, results };
 		} catch (err) {
 			// A cancelled turn (Esc) is not a failure.
 			if (signal?.aborted) return { context: null, ok: false };
@@ -867,13 +880,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const latestPrompt = promptText.trim();
 		if (!latestPrompt) return undefined;
 		const generation = ++this.#recallGeneration;
-		// Reuse this transcript's recall so a resumed session sends the same prompt. Hindsight
-		// memories cannot be looked up by id, so changes since are not reported.
+		// The delivered block is transcript history. Resuming must not re-rank or re-judge it.
 		const persisted = findPersistedRecall(this.session.sessionManager, this.#recallScope());
 		if (persisted !== undefined) {
 			return {
 				context: persisted.text || undefined,
-				commit: () => this.#commitRecall(generation, persisted.text, false),
+				commit: () => this.#commitRecall(generation, persisted, false),
 			};
 		}
 
@@ -886,24 +898,29 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			this.config.recallMaxQueryChars,
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
-		const { context, ok } = await this.recallForContext(truncated, signal);
+		const outcome = await this.recallForContext(truncated, signal);
 		// A cancelled turn sends nothing, so the next prompt is still the first turn.
 		if (signal?.aborted) return undefined;
 		// A failed recall still consumes the first turn: a later success would change the cached system prompt (#21424).
-		if (!ok) return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
+		if (!outcome.ok) return { context: undefined, commit: () => this.#commitRecall(generation, undefined, false) };
 
+		const record: PersistedRecall = {
+			text: outcome.context ?? "",
+			query: truncated,
+			memories: outcome.results.flatMap(({ id, text }) => (id ? [{ id, text }] : [])),
+		};
 		return {
-			context: context ?? undefined,
-			commit: () => this.#commitRecall(generation, context ?? "", true),
+			context: outcome.context ?? undefined,
+			commit: () => this.#commitRecall(generation, record, true),
 		};
 	}
 
 	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
-	#commitRecall(generation: number, context: string, persist: boolean): boolean {
+	#commitRecall(generation: number, record: PersistedRecall | undefined, persist: boolean): boolean {
 		if (this.#recallGeneration !== generation) return false;
 		this.hasRecalledForFirstTurn = true;
-		if (context) this.lastRecallSnippet = context;
-		if (persist) persistRecall(this.session.sessionManager, this.#recallScope(), { text: context, memories: [] });
+		if (record?.text) this.lastRecallSnippet = record.text;
+		if (persist && record) persistRecall(this.session.sessionManager, this.#recallScope(), record);
 		return true;
 	}
 

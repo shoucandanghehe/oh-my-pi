@@ -28,7 +28,7 @@ import type { MemoryPromptPreparation } from "@oh-my-pi/pi-coding-agent/memory-b
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
-import { filterRelevantMemories } from "@oh-my-pi/pi-coding-agent/mnemopi/relevance";
+import { filterRelevantMemories } from "../src/memory-backend/relevance";
 import {
 	getMnemopiScopedDbPaths,
 	getMnemopiSessionState,
