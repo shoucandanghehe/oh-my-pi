@@ -195,15 +195,17 @@ function sameStringSet(left: readonly string[], right: readonly string[]): boole
  */
 export const MENTAL_MODEL_RENDER_BUDGET_CHARS_DEFAULT = 16_000;
 
-/**
- * Outcome of loading a rendered mental-model block with fetch failure kept distinct from empty content.
- * `failed` lists the visible models whose last refresh failed, whether or not they have content.
- */
+/** Both views belong to one frozen transcript snapshot, including during a reload rollback. */
+export interface MentalModelsSnapshot {
+	block: string | undefined;
+	onDemand?: { conventions: string; inlineBlock: string };
+}
+
+/** A refresh can fail even for a visible model with no content. */
 export type MentalModelsBlockLoadResult =
-	| { ok: true; block: string | undefined; failed: MentalModelSummary[] }
+	| ({ ok: true; failed: MentalModelSummary[] } & MentalModelsSnapshot)
 	| { ok: false };
 
-/** Whether the last refresh failed after the last success. Hindsight then skips automatic refreshes, if the model has any. */
 function hasMentalModelRefreshFailed(model: MentalModelSummary): boolean {
 	if (!model.last_refresh_failed_at) return false;
 	return !model.last_refreshed_at || Date.parse(model.last_refresh_failed_at) > Date.parse(model.last_refreshed_at);
@@ -219,6 +221,7 @@ export async function tryLoadMentalModelsBlock(
 	bankId: string,
 	budgetChars: number = MENTAL_MODEL_RENDER_BUDGET_CHARS_DEFAULT,
 	visibleTags?: readonly string[],
+	conventionsSeed?: MentalModelSeed,
 ): Promise<MentalModelsBlockLoadResult> {
 	let response: MentalModelListResponse;
 	try {
@@ -230,12 +233,29 @@ export async function tryLoadMentalModelsBlock(
 
 	const visible = (response.items ?? []).filter(m => modelVisibleForTags(m, visibleTags));
 	const failed = visible.filter(hasMentalModelRefreshFailed);
-	const models = visible.filter(m => typeof m.content === "string" && m.content.trim().length > 0);
+	const models = visible.filter(m => {
+		const content = m.content?.trim();
+		return content && content !== "None recorded.";
+	});
 	if (models.length === 0) return { ok: true, block: undefined, failed };
 
 	models.sort((a, b) => a.name.localeCompare(b.name));
 	const block = renderMentalModelsBlock(models, budgetChars);
-	return { ok: true, block: block || undefined, failed };
+	const conventions =
+		conventionsSeed && models.find(m => m.name === conventionsSeed.name && seedAlreadyExists(conventionsSeed, [m]));
+	if (!block || !conventions?.content) return { ok: true, block: block || undefined, failed };
+	return {
+		ok: true,
+		failed,
+		block,
+		onDemand: {
+			conventions: conventions.content,
+			inlineBlock: renderMentalModelsBlock(
+				models.filter(m => m !== conventions),
+				budgetChars,
+			),
+		},
+	};
 }
 
 /**
@@ -311,7 +331,12 @@ export function renderMentalModelsBlock(models: MentalModelSummary[], budgetChar
 	// to recall-only context.
 	if (budgetChars < minRenderBudgetChars()) return "";
 
-	const entries = models.map(model => ({ header: sectionHeader(model), body: (model.content ?? "").trim() }));
+	const entries = models.map(model => {
+		const header = sectionHeader(model);
+		const body = (model.content ?? "").trim();
+		// Reflect sometimes writes the model's own heading into its content.
+		return { header, body: body.startsWith(header) ? body.slice(header.length) : body };
+	});
 	const complete = `<mental_models>\n${entries.map(({ header, body }) => `${header}${body}`).join(SECTION_SEPARATOR)}\n</mental_models>`;
 	if (complete.length <= budgetChars) return complete;
 

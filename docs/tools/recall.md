@@ -125,6 +125,6 @@ When no matches exist:
 ## Notes
 
 - Shared backend details are in `docs/tools/retain.md`: storage, subagent aliasing, bank scoping, mission setup, and mental-model behavior.
-- Hindsight mental models are not fetched by this tool. They may already be present in the agent's developer instructions because the backend caches a `<mental_models>` block separately from recall results.
+- Hindsight caches mental models separately from recall results. In primary sessions with the built-in `read` and `recall` tools, `read help://recall/conventions` opens the built-in Project Conventions summary from the same snapshot without a server request. Use current project rules and live tools for current requirements and installed versions. Without this reader, the summary stays in the budgeted `<mental_models>` block. `/memory mm reload` refreshes both views.
 - Mnemopi developer instructions may include a `<memories>` block from auto-recall; this explicit tool does not update that block.
 - The tool returns memory hits; it does not synthesize across them. Use `reflect` for remote Hindsight synthesis; Mnemopi's `reflect` variant is local recall plus formatting.

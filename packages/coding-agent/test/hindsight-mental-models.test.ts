@@ -104,10 +104,13 @@ describe("renderMentalModelsBlock", () => {
 	const truncation = "[mental-model snapshot truncated at render budget]";
 	it("retains complete bodies and wrappers when they fit", () => {
 		const long = "L".repeat(9_000);
-		const block = renderMentalModelsBlock([mental("User Preferences", "short"), mental("Project", long)], 16_000);
+		const block = renderMentalModelsBlock(
+			[mental("User Preferences", "# User Preferences\nshort"), mental("Project", long)],
+			16_000,
+		);
 		expect(block).toStartWith("<mental_models>\n");
 		expect(block).toEndWith("\n</mental_models>");
-		expect(block).toContain("# User Preferences\n");
+		expect(block.match(/^# User Preferences$/gm)).toHaveLength(1);
 		expect(block).toContain("short");
 		expect(block).toContain(long);
 		expect(block).not.toContain(truncation);

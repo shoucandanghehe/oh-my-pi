@@ -31,6 +31,12 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 
 	constructor(private readonly session: ToolSession) {}
 
+	docTopics(): Record<string, string> {
+		if (this.session.sessionManager?.isMemoryDisabled?.()) return {};
+		const deferred = this.session.getHindsightSessionState?.()?.mentalModelsSnapshot.onDemand;
+		return deferred ? { conventions: deferred.conventions } : {};
+	}
+
 	static createIf(session: ToolSession): MemoryRecallTool | null {
 		if (session.sessionManager?.isMemoryDisabled?.()) return null;
 		return hasRecallBackend(session) ? new MemoryRecallTool(session) : null;
