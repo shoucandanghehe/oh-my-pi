@@ -1,10 +1,28 @@
 import { type AnswerFor, type ChoiceQuestion, judgeQuestions, renderQuestion } from "@oh-my-pi/pi-ai";
 import { stripRetentionProtocolMarkers } from "../hindsight/content";
-import type { ChainJudge } from "../judgment";
+import { type ChainJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
+import type { AgentSession } from "../session/agent-session";
 import questionFile from "../prompts/judge/memory-relevance.json" with { type: "json" };
-import guidance from "./relevance-guide.md" with { type: "text" };
+import defaultGuidance from "./relevance-guide.md" with { type: "text" };
 
 const QUESTION = judgeQuestions(questionFile).relevance;
+
+/** Limit the time optional background context can add to the start of a turn. */
+export const AUTOMATIC_RECALL_TIMEOUT_MS = 10_000;
+
+export function resolveMemoryJudge(session: AgentSession): ChainJudge {
+	return resolveJudge({
+		settings: session.settings,
+		registry: session.modelRegistry,
+		sessionModel: session.model,
+		sessionId: session.sessionId,
+		metadataResolver: provider => session.agent.metadataForProvider(provider),
+		purpose: "memory-relevance",
+		onUsage: journalJudgmentUsage(session.sessionManager),
+		telemetry: session.agent.telemetry,
+		cache: sharedJudgmentCache(),
+	});
+}
 
 export interface RelevanceFilterOptions {
 	/** The caller's cancellation: once it fires the judgment throws. */
@@ -13,6 +31,8 @@ export interface RelevanceFilterOptions {
 	timeoutMs: number;
 	/** Refuse every judge that is not a native judgment backend. */
 	nativeOnly?: boolean;
+	/** A backend can give the judge the semantics of its dated, attributed facts. */
+	guidance?: string;
 }
 
 /**
@@ -25,7 +45,7 @@ export async function filterRelevantMemories<T extends { content: string }>(
 	task: string,
 	candidates: readonly T[],
 	judge: Pick<ChainJudge, "withCandidate">,
-	{ signal, timeoutMs, nativeOnly = false }: RelevanceFilterOptions,
+	{ signal, timeoutMs, nativeOnly = false, guidance = defaultGuidance }: RelevanceFilterOptions,
 ): Promise<T[]> {
 	signal?.throwIfAborted();
 	if (!task.trim() || candidates.length === 0) return [];

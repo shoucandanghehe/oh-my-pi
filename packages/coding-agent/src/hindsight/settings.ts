@@ -134,6 +134,26 @@ export const cfgHindsightAutoRecall = register({
 	},
 });
 
+export const cfgHindsightRecallRelevance = register({
+	id: "hindsight.recallRelevance",
+	type: "enum",
+	values: ["auto", "on", "off"] as const,
+	default: "off",
+	ui: {
+		tab: "memory",
+		group: "Hindsight",
+		label: "Hindsight Recall Relevance",
+		description:
+			"Send the query and dated memory candidates to the judge role before automatic injection. Explicit recall is unchanged.",
+		condition: "hindsightActive",
+		options: [
+			{ value: "auto", label: "Auto", description: "Filter only with a native judgment backend." },
+			{ value: "on", label: "On", description: "Filter with the configured judge, including online models." },
+			{ value: "off", label: "Off", description: "Use Hindsight results without a second model call." },
+		],
+	},
+});
+
 export const cfgHindsightAutoRetain = register({
 	id: "hindsight.autoRetain",
 	env: "HINDSIGHT_AUTO_RETAIN",

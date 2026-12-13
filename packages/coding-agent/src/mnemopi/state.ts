@@ -17,7 +17,7 @@ import {
 	truncateRecallQuery,
 } from "../hindsight/content";
 import { countUserTurns, extractMessages } from "../hindsight/transcript";
-import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
+import { type ChainJudge, judgeGateOpen } from "../judgment";
 import {
 	findPersistedRecall,
 	type MemoryRecallChangesDetails,
@@ -35,7 +35,7 @@ import mnemopiInstructions from "../prompts/system/mnemopi-instructions.md" with
 import { MnemopiBank } from "./bank";
 import { type MnemopiBackendConfig, type MnemopiScoping, truncateApproxTokens } from "./config";
 import { requireMnemopi, requireMnemopiCore } from "./module";
-import { filterRelevantMemories } from "./relevance";
+import { AUTOMATIC_RECALL_TIMEOUT_MS, filterRelevantMemories, resolveMemoryJudge } from "../memory-backend/relevance";
 import { cfgMnemopiAutoRetain, cfgMnemopiInjectionTokenLimit, cfgMnemopiRecallRelevance } from "./settings";
 import type { MnemopiRetentionCursorRow, MnemopiStoredMemoryRow } from "./store-protocol";
 
@@ -48,13 +48,6 @@ interface RecallBlock {
 
 /** A recall result, possibly cut to the prefix the injection budget leaves visible. */
 type RecallCandidate = RecallResult & { cut?: boolean };
-
-/**
- * Bound optional context selection so a busy embedder or an unavailable judge cannot hold the
- * user turn indefinitely: automatic recall waits this long for its query embedding, then for
- * its relevance check.
- */
-const AUTOMATIC_RECALL_TIMEOUT_MS = 10_000;
 
 const kMnemopiSessionState = Symbol("mnemopi.sessionState");
 
@@ -633,7 +626,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const deadline = AbortSignal.timeout(this.#automaticRecallTimeoutMs);
 		const recalled = await this.#collectRecall(query, signal ? AbortSignal.any([signal, deadline]) : deadline);
 		if (signal?.aborted) return undefined;
-		const results: RecallCandidate[] | undefined = this.#relevanceFilterActive()
+		const { settings, modelRegistry, model } = this.session;
+		const mode = cfgMnemopiRecallRelevance.get(settings);
+		const results: RecallCandidate[] | undefined = judgeGateOpen(mode, settings, modelRegistry, model)
 			? await this.#filterAutomaticRecall(query, budget ? visibleCandidates(recalled, budget) : recalled, signal)
 			: recalled;
 		if (!results) return undefined;
@@ -660,22 +655,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	): Promise<T[] | undefined> {
 		if (signal?.aborted) return undefined;
 		if (candidates.length === 0) return candidates;
-		const { settings, modelRegistry } = this.session;
-		const nativeOnly = cfgMnemopiRecallRelevance.get(settings) === "auto";
+		const nativeOnly = cfgMnemopiRecallRelevance.get(this.session.settings) === "auto";
 		try {
-			const judge =
-				this.#automaticRecallJudge ??
-				resolveJudge({
-					settings,
-					registry: modelRegistry,
-					sessionModel: this.session.model,
-					sessionId: this.sessionId,
-					metadataResolver: provider => this.session.agent.metadataForProvider(provider),
-					purpose: "memory-relevance",
-					onUsage: journalJudgmentUsage(this.session.sessionManager),
-					telemetry: this.session.agent.telemetry,
-					cache: sharedJudgmentCache(),
-				});
+			const judge = this.#automaticRecallJudge ?? resolveMemoryJudge(this.session);
 			return await filterRelevantMemories(query, candidates, judge, {
 				signal,
 				timeoutMs: this.#automaticRecallTimeoutMs,
@@ -692,13 +674,6 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			}
 			return undefined;
 		}
-	}
-
-	/** `off`, and `auto` without a native judge, recall exactly as before relevance filtering existed. */
-	#relevanceFilterActive(): boolean {
-		const { settings, modelRegistry, model } = this.session;
-		const mode = cfgMnemopiRecallRelevance.get(settings);
-		return mode === "on" || (mode === "auto" && hasNativeJudge(settings, modelRegistry, model));
 	}
 
 	/**

@@ -23,6 +23,7 @@ const config = {
 	recallBudget: "mid",
 	recallMaxTokens: 1024,
 	recallTypes: [],
+	recallRelevance: "off",
 	recallContextTurns: 1,
 	recallMaxQueryChars: 800,
 	recallPromptPreamble: "preamble",

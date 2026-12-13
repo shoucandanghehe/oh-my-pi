@@ -25,6 +25,7 @@ import {
 	cfgHindsightRecallContextTurns,
 	cfgHindsightRecallMaxQueryChars,
 	cfgHindsightRecallMaxTokens,
+	cfgHindsightRecallRelevance,
 	cfgHindsightRecallTimeoutMs,
 	cfgHindsightRecallTypes,
 	cfgHindsightReflectTimeoutMs,
@@ -64,6 +65,7 @@ export interface HindsightConfig {
 	recallBudget: "low" | "mid" | "high";
 	recallMaxTokens: number;
 	recallTypes: string[];
+	recallRelevance: "auto" | "on" | "off";
 	recallContextTurns: number;
 	recallMaxQueryChars: number;
 	recallPromptPreamble: string;
@@ -124,6 +126,7 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		recallBudget: cfgHindsightRecallBudget.get(settings),
 		recallMaxTokens: cfgHindsightRecallMaxTokens.get(settings),
 		recallTypes: [...cfgHindsightRecallTypes.get(settings)],
+		recallRelevance: cfgHindsightRecallRelevance.get(settings),
 		recallContextTurns: cfgHindsightRecallContextTurns.get(settings),
 		recallMaxQueryChars: cfgHindsightRecallMaxQueryChars.get(settings),
 		recallPromptPreamble: DEFAULT_PREAMBLE,
