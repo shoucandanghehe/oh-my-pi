@@ -7,8 +7,8 @@ import { findPersistedRecall, type PersistedRecall, persistRecall } from "../mem
 import { AUTOMATIC_RECALL_TIMEOUT_MS, filterRelevantMemories, resolveMemoryJudge } from "../memory-backend/relevance";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
-import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import type { HindsightClientApi, RecallResult } from "./client";
+import { type BankScope, ensureBankExists, type HindsightBankSet, visibleInScope } from "./bank";
+import type { HindsightClientApi, HindsightChunk, HindsightMemory, RecallResult } from "./client";
 import relevanceGuide from "./relevance-guide.md" with { type: "text" };
 import type { HindsightConfig } from "./config";
 import {
@@ -428,6 +428,31 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	async flushRetainQueue(): Promise<void> {
 		await this.retainQueue.flush();
+	}
+
+	async getScopedMemory(id: string): Promise<HindsightMemory> {
+		const memory = await this.client.getMemory(this.bankId, id);
+		if (!memory || memory.id !== id || !visibleInScope(memory.tags, this.recallTags, this.recallTagsMatch)) {
+			throw new Error(`Hindsight memory ${id} not found in the current scope. Use recall to find available ids.`);
+		}
+		return memory;
+	}
+
+	async getMemorySource(id: string): Promise<HindsightChunk> {
+		const memory = await this.getScopedMemory(id);
+		if (!memory.chunk_id || !memory.document_id) {
+			throw new Error(`No direct source chunk for ${id}. Read memory://${id} for supporting facts.`);
+		}
+		// Chunk URLs have no bank segment. Verify the complete relationship before exposing any text.
+		const chunk = await this.client.getChunk(memory.chunk_id);
+		if (
+			chunk?.bank_id !== this.bankId ||
+			chunk.document_id !== memory.document_id ||
+			chunk.chunk_id !== memory.chunk_id
+		) {
+			throw new Error(`Source chunk unavailable for Hindsight memory ${id}.`);
+		}
+		return chunk;
 	}
 
 	async recallForContext(query: string, signal?: AbortSignal): Promise<RecallOutcome> {

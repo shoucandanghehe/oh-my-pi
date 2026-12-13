@@ -51,7 +51,7 @@ When matches exist:
 
 Hindsight bullet format comes from `formatMemories(...)`:
 
-- each bullet is `- <text> [<type>] (<mentioned_at>)`; the type and timestamp suffixes appear only when those fields are present.
+- Each bullet is `- <text> [<type>] (<mentioned_at>) memory://<id>`, omitting unavailable fields. Open the link with `read` to inspect the stored unit. Observations link to their supporting facts. A fact with a document and chunk links to `memory://<id>/source`, the original passage retained by Hindsight.
 
 Mnemopi bullet format comes from `formatScopedRecallWithIds(...)`:
 

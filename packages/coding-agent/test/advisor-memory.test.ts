@@ -1,9 +1,10 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { getMemoryRoot } from "@oh-my-pi/pi-coding-agent/memories";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -23,6 +24,7 @@ let session: AgentSession | undefined;
 
 afterAll(() => authStorage.close());
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await session?.dispose();
 	session = undefined;
 	await tempDir.remove().catch(() => {});
@@ -33,6 +35,7 @@ async function startAdvised(backend: string, inMemory = false) {
 		"advisor.enabled": true,
 		"compaction.enabled": false,
 		"memory.backend": backend,
+		"hindsight.mentalModelsEnabled": false,
 		"mnemopi.noEmbeddings": true,
 		"mnemopi.llmMode": "none",
 		"mnemopi.autoRecall": false,
@@ -104,9 +107,16 @@ describe("advisor memory context", () => {
 			}
 
 			if (backend === "hindsight") {
-				await expect(call("read", { path: "memory://some-id" })).rejects.toThrow(
-					"Hindsight memories are not addressable via memory://",
-				);
+				await session.settleMemoryBackend();
+				vi.spyOn(HindsightApi.prototype, "getMemory").mockResolvedValue({
+					id: "some-id",
+					text: "Shared project preference",
+					state: "valid",
+					type: "world",
+					tags: [],
+				});
+				const result = await call("read", { path: "memory://some-id" });
+				expect(JSON.stringify(result.content)).toContain("Shared project preference");
 				return;
 			}
 			for (let attempt = 0; !session.getMnemopiSessionState() && attempt < 100; attempt++) await Bun.sleep(10);
