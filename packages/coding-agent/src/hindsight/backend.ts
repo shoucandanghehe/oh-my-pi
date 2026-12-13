@@ -153,7 +153,7 @@ export const hindsightBackend: MemoryBackend = {
 		if (!isHindsightConfigured(config)) return undefined;
 
 		const state = session?.getHindsightSessionState();
-		if (!state) return undefined;
+		if (!state?.config.autoRecall || state.aliasOf) return undefined;
 
 		const flat = flattenMessagesForRecall(messages);
 		return await state.recallForCompaction(flat, signal);

@@ -124,12 +124,12 @@ export const cfgHindsightAutoRecall = register({
 	id: "hindsight.autoRecall",
 	env: "HINDSIGHT_AUTO_RECALL",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "memory",
 		group: "Hindsight",
 		label: "Hindsight Auto Recall",
-		description: "Recall memories on the first turn of each session",
+		description: "Automatically recall on the first turn and during compaction. Off keeps recall on demand.",
 		condition: "hindsightActive",
 	},
 });

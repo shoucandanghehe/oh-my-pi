@@ -16,6 +16,7 @@ import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-ut
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { cfgCompactionMethodOrder } from "../session/context-settings";
+import { cfgHindsightAutoRecall } from "../hindsight/settings";
 import { cfgToolsCommandDocs } from "../tools/settings";
 import { cfgSteeringTarget, cfgTuiMaxFps } from "./settings";
 
@@ -95,6 +96,12 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 		before: "Both fullscreen and inline views redraw at most 30 times a second.",
 		now: "Fullscreen redraws as needed. Inline keeps its 30 fps limit.",
 		why: "Scrolling and dragging can feel smoother in fullscreen.",
+	}),
+	changed(cfgHindsightAutoRecall, true, {
+		about: "When omp searches Hindsight for relevant memories.",
+		before: "omp searches automatically on the first turn and during compaction.",
+		now: "omp searches on demand.",
+		why: "Routine turns can start without waiting for a memory search.",
 	}),
 	changed(cfgToolsCommandDocs, "catalog", {
 		about: "How omp discovers mounted MCP commands.",
