@@ -796,6 +796,24 @@ describe("hindsightBackend live bank routing (#1902)", () => {
 		expect(session.listenerCount()).toBe(0);
 	});
 
+	it("reads summaries without a bank write when seeding is off, then ensures the bank on first retain", async () => {
+		const create = vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({});
+		vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({
+			items: [{ id: "prefs", bank_id: "omp", name: "Preferences", content: "Prefer Bun." }],
+		});
+		const retain = stubRetainBatch();
+		const session = await startSession(
+			hsSettings({ "hindsight.mentalModelAutoSeed": false, "hindsight.scoping": "global" }),
+			{ sessionId: "read-first" },
+		);
+		await state(session).mentalModelsLoadPromise;
+		expect(state(session).mentalModelsSnippet).toContain("Prefer Bun.");
+		expect(create).not.toHaveBeenCalled();
+		await retainAndFlush(session, "Remember this decision");
+		expect(create).toHaveBeenCalledTimes(1);
+		expect(retain).toHaveBeenCalledTimes(1);
+	});
+
 	it.each([undefined, 6144])("creates the bank before seeding with generation budget override %s", async maxTokens => {
 		const callOrder: string[] = [];
 		vi.spyOn(HindsightApi.prototype, "createBank").mockImplementation(async () => {
