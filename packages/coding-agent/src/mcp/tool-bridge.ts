@@ -6,6 +6,7 @@
 import * as path from "node:path";
 import { formatMCPProgress, MCP_TOOL_NAME_PREFIX, type MCPToolDetails } from "../tools/details/mcp";
 import type { MCPProgress } from "../tools/mcp-progress";
+import { mcpToolRoute } from "./namespaces";
 import { nameParts, sanitizeMCPToolNamePart } from "./tool-names";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
@@ -792,8 +793,8 @@ export interface MCPToolOriginSource {
 
 /** Stable identity for a tool's original MCP route, before its public name was normalized. */
 export function getMCPToolOriginKey(tool: MCPToolOriginSource): string | undefined {
-	if (typeof tool.mcpServerName !== "string" || typeof tool.mcpToolName !== "string") return undefined;
-	return `${tool.mcpServerName}\u0000${tool.mcpToolName}`;
+	const route = mcpToolRoute(tool);
+	return route && `${route.server}\u0000${route.tool}`;
 }
 
 /**

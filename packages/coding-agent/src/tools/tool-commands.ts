@@ -68,7 +68,7 @@ export const TOOL_COMMAND_KEEP_TOP_LEVEL: Record<string, true> = {
 export const TOOL_COMMAND_TRANSPORT_TOOLS: Record<string, true> = { bash: true };
 
 /** Controls which mounted tools get their help inlined into the system prompt. */
-export type ToolCommandDocsMode = "inline" | "builtins" | "catalog";
+export type ToolCommandDocsMode = "services" | "inline" | "builtins" | "catalog";
 
 const COMMAND_WORD_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 /** First word of a shell line, up to whitespace or a control/redirect operator. */
@@ -128,6 +128,8 @@ export interface ToolCommandState {
 	readonly tools: Map<string, Tool>;
 	/** Ordered names currently presented as mounted commands. */
 	readonly mountedNames: Set<string>;
+	/** The embedded shell can serve this session's MCP command catalog on demand. */
+	readonly mcpDiscovery?: boolean;
 	/** Names originating from built-in factories, used only for prompt presentation. */
 	readonly builtInNames: Set<string>;
 	/** Whether a name is active at the top level. */
@@ -445,8 +447,8 @@ function shouldInlineToolCommand(
 	inlineGlobs: readonly Bun.Glob[],
 ): boolean {
 	return (
-		mode !== "catalog" &&
-		(mode === "inline" || state.builtInNames.has(tool.name) || inlineGlobs.some(glob => glob.match(tool.name)))
+		mode === "inline" ||
+		(mode === "builtins" && (state.builtInNames.has(tool.name) || inlineGlobs.some(glob => glob.match(tool.name))))
 	);
 }
 

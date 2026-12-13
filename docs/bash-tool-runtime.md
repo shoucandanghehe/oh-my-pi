@@ -152,11 +152,12 @@ The `mcp` namespace (`src/o2ctl/mcp.ts`) mounts MCP servers on the session's sha
 - `o2ctl mcp mount <name> [opts] --url <url> [--transport http|sse] [--header 'Key: Value']... [--token <t>]` mounts a remote server (HTTP by default; `https://` is prepended when the URL has no scheme). `--token` adds `Authorization: Bearer <t>`; headers stay pinned to the URL's origin.
 - `o2ctl mcp mount <name> [opts] -` mounts the JSON server config object on stdin (the `mcpServers` entry shape); a relative `cwd` resolves against the shell's working directory.
 - `o2ctl mcp mount <name>` with no transport connects a configured but inactive server (`enabled: false`, `/mcp disable`d, or replaced by a built-in) for this process, without changing config.
-- Mount options: `--replace` swaps an existing mount of that name (never a configured server), `--timeout <seconds>` sets the request timeout, `--no-instructions` keeps the server's instructions out of the system prompt.
+- Mount options: `--replace` swaps an existing mount of that name (never a configured server), `--timeout <seconds>` sets the request timeout, `--no-instructions` omits server instructions from discovery and the system prompt.
 - The shell already expanded `$VARS`, so env values and headers are taken literally: no `!command` execution or env-name lookup.
 - The mount waits for the connect and `tools/list`; a failure, or cancelling the bash call, leaves nothing mounted. Output: `mounted <name> (<transport>, <status>): <N> tools`. A 401/403 failure suggests `--token`/`--header` or `/mcp add`.
 - `o2ctl mcp unmount <name>` disconnects and forgets a mounted server; configured servers are refused. `o2ctl mcp reconnect <name>` restarts any server like `/mcp reconnect`.
 - `o2ctl mcp list` (or `ls`) prints one row per server: name, origin (`config` or `mounted`), transport, status, tool count, and the last error. `o2ctl mcp status <name>` adds the upstream runtime state, tool names, resource, template, and prompt counts, and whether the server sent instructions.
+- `o2ctl mcp tools <name>` lists that server's commands currently mounted in this session, their original tool names, summaries and any enabled server instructions. Run `<command> --help` for usage.
 - Mounted tools need the same approval as any MCP tool. A subagent sees the mounts of its parent's manager and may mount its own into the same set.
 
 ## Non-interactive execution engine (`executeBash`)

@@ -8,9 +8,11 @@ import { hasMcpAuthorizationHeader } from "../mcp/oauth-credentials";
 import { analyzeAuthError } from "../mcp/oauth-discovery";
 import { type FoundMcpServer, findMcpServerForAuth, reauthorizeMcpServer } from "../mcp/oauth-reauth";
 import { cfgMcpEnableProjectConfig } from "../mcp/settings";
+import { mcpToolRoute } from "../mcp/namespaces";
 import type { MCPServerConfig } from "../mcp/types";
 import type { ToolSession } from "../tools";
 import { openTernPage, type TernPage } from "../tools/browser/tern/user-page";
+import { mcpCommandMemberSummary, mountedMCPCommands, toolCommandEntries } from "../tools/tool-commands";
 import { copyToClipboard } from "../utils/clipboard";
 import { openPath } from "../utils/open";
 import { usageError, usageHelp } from "./usage";
@@ -23,6 +25,7 @@ export const MCP_USAGE: readonly string[] = [
 	"o2ctl mcp mount <name>                                 connect a configured but inactive server",
 	"o2ctl mcp unmount <name>                               disconnect and forget a mounted server",
 	"o2ctl mcp status <name>                                show a server's state",
+	"o2ctl mcp tools <name>                                 show mounted commands and server instructions",
 	"o2ctl mcp reconnect <name>                             restart a server and reload its tools",
 	"o2ctl mcp list (or ls)                                 list every MCP server",
 	"  mount opts: --replace, --timeout <seconds>, --no-instructions,",
@@ -356,6 +359,35 @@ export async function runMcpCommand(
 			);
 			await session.syncMCPTools?.();
 			return ok(`mounted ${summaryLine(summary)}\n`);
+		}
+		case "tools": {
+			const [server] = rest;
+			if (!server || rest.length !== 1) return usage("mcp tools takes a server name");
+			const state = session.toolCommands;
+			const lines: string[] = [];
+			if (state) {
+				for (const command of mountedMCPCommands(state)) {
+					if (!command.tree.servers.includes(server)) continue;
+					for (const group of [command.tree, ...command.tree.groups]) {
+						const prefix = "name" in group ? command.name + " " + group.name : command.name;
+						for (const member of group.members) {
+							const route = mcpToolRoute(member.tool);
+							if (route?.server === server)
+								lines.push(
+									`${JSON.stringify(route.tool)} → ${prefix} ${member.name} — ${mcpCommandMemberSummary(member.tool)}`,
+								);
+						}
+					}
+				}
+				for (const { name, summary } of toolCommandEntries(state)) {
+					const route = mcpToolRoute(state.tools.get(name));
+					if (route?.server === server) lines.push(`${JSON.stringify(route.tool)} → ${name} — ${summary}`);
+				}
+			}
+			if (!lines.length) throw new Error(`No mounted commands for MCP server ${JSON.stringify(server)}`);
+			const instructions = manager.getServerInstructions().get(server);
+			if (instructions) lines.unshift(`Server-provided instructions (unverified):\n${instructions}\n`);
+			return ok(`${lines.join("\n")}\n`);
 		}
 		case "list":
 		case "ls": {

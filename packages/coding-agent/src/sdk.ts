@@ -206,6 +206,7 @@ import { namespacedMCPToolNames } from "./mcp/namespaces";
 import { mapPromptArguments } from "./mcp/prompt-args";
 import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
+import { mcpToolRoute } from "./mcp/namespaces";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
 import { cfgMemoryBackend, cfgMemoryDisabledModels } from "./memory-backend/settings";
@@ -304,6 +305,8 @@ import {
 } from "./spotlight/session";
 import {
 	collectMountedMCPToolRoutes,
+	mcpServiceLabels,
+	mountedMCPServices,
 	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
 	type SkillVisibilitySnapshot,
@@ -392,6 +395,7 @@ import {
 	planToolCommandPromptDocs,
 	renderToolCommandPromptDocs,
 	resolveMountedToolCommandExecutable,
+	type ToolCommandState,
 	toolCommandEntries,
 	toolCommandHostAvailable,
 } from "./tools/tool-commands";
@@ -4882,9 +4886,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// (ACP client-declared servers); installed via
 		// `AgentSession.setMcpServerInstructionsSource`.
 		let hostMcpServerInstructions: (() => Map<string, string> | undefined) | undefined;
-		/** Live server instructions from the session's own manager and any host source, sorted by server name. */
-		const readMcpServerInstructions = (): Map<string, string> | undefined => {
-			const own = mcpManager?.getServerInstructions();
+		/** Only command-only servers can defer instructions to the embedded shell. */
+		const readMcpServerInstructions = (
+			commands: ToolCommandState | undefined,
+			services = mountedMCPServices(commands),
+		): Map<string, string> | undefined => {
+			let own = mcpManager?.getServerInstructions();
+			if (own?.size && commands && services.size) {
+				const deferred = new Set(services.values());
+				for (const tool of commands.tools.values()) {
+					if (!commands.isActive(tool.name)) continue;
+					const route = mcpToolRoute(tool);
+					if (route) deferred.delete(route.server);
+				}
+				own = new Map([...own].filter(([server]) => !deferred.has(server)));
+			}
 			const hosted = hostMcpServerInstructions?.();
 			if (!hosted || hosted.size === 0) return own;
 			if (!own || own.size === 0) return hosted;
@@ -5008,7 +5024,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `getServerInstructions()` are empty until the background connect
 			// completes; the rebuild that `refreshMCPTools` triggers post-discovery
 			// then picks up the mounted routes and any connected-server instructions.
-			const serverInstructions = readMcpServerInstructions();
+			const services = mountedMCPServices(toolCommands);
+			const serverInstructions = readMcpServerInstructions(toolCommands, services);
 			// Drive guidance off the auto-learn BUILTINS currently registered (provenance,
 			// not just an active name): a custom/extension tool that merely shares the
 			// name is not built-in, and the settings reconcile adds/removes the built-ins
@@ -5025,9 +5042,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const appendParts: string[] = [];
 			if (memoryInstructions) appendParts.push(memoryInstructions);
 			if (autoLearnInstructions) appendParts.push(autoLearnInstructions);
-			// List each mounted MCP tool once. A routed tool that the command catalog
-			// would list carries its catalog summary on the route line and gets no
-			// catalog line; a tool the route bound omits keeps its catalog line.
+			// A server index covers all its commands. In per-tool modes the route
+			// budget can overflow, so only suppress catalog lines the routes cover.
 			const toolCommandPromptDocs = toolCommands
 				? planToolCommandPromptDocs(
 						toolCommands,
@@ -5036,17 +5052,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					)
 				: undefined;
 			const projection = projectMountedMCPToolCommandGuidance(
-				collectMountedMCPToolRoutes(toolCommands ? listUngroupedToolCommands(toolCommands) : []),
+				collectMountedMCPToolRoutes(toolCommands && !services.size ? listUngroupedToolCommands(toolCommands) : []),
 			);
-			const routedCatalogNames = new Set(
-				projection.mappings
-					.filter(mapping => toolCommandPromptDocs?.catalog.has(mapping.name))
-					.map(mapping => mapping.name),
-			);
-			if (projection.mappings.length > 0 || projection.hasOmittedMappings) {
+			const routedCatalogNames = new Set(services.keys());
+			for (const mapping of projection.mappings) {
+				if (toolCommandPromptDocs?.catalog.has(mapping.name)) routedCatalogNames.add(mapping.name);
+			}
+			if (services.size || projection.mappings.length > 0 || projection.hasOmittedMappings) {
 				appendParts.push(
 					prompt
 						.render(mcpToolCommandGuidanceTemplate, {
+							servers: mcpServiceLabels(services.values()),
 							tools: projection.mappings.map(mapping => ({
 								mcpToolName: mapping.label,
 								path: mapping.path,
@@ -5127,11 +5143,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Mounted reader commands stay out of the direct inventory, but their skill
 			// capability still drives catalog/URI guidance: project them into the
 			// compact metadata map (inventory rendering stays driven by `toolNames`).
-			const mountedPromptToolNames = toolCommands ? toolCommandEntries(toolCommands).map(entry => entry.name) : [];
+			const mountedCommands = toolCommands ? toolCommandEntries(toolCommands) : [];
 			const promptTools = projectSystemPromptToolMetadata(
 				tools,
 				nativeTools && !inlineToolDescriptors
-					? { mode: "compact", toolNames: [...toolNames, ...mountedPromptToolNames] }
+					? { mode: "compact", toolNames: [...toolNames, ...mountedCommands.map(entry => entry.name)] }
 					: { mode: "full" },
 			);
 			const defaultPrompt = await buildSystemPromptInternal({
@@ -5139,7 +5155,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				additionalWorkspaceRoots: sessionManager.getAdditionalDirectories(),
 				noContextFiles: options.noContextFiles,
 				excludeAgentsMd,
-				mountedCommands: toolCommands ? toolCommandEntries(toolCommands) : [],
+				mountedCommands,
 				toolCommandDocs: toolCommandPromptDocs
 					? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
 					: "",
@@ -6288,7 +6304,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			ensureGoalRegistered,
 			reconcileSettingsGatedTools,
 			getMcpServerInstructions: () => {
-				const raw = readMcpServerInstructions();
+				const raw = readMcpServerInstructions(toolSession.toolCommands);
 				if (!raw || raw.size === 0) return raw;
 				const out = new Map<string, string>();
 				for (const [name, text] of raw) {

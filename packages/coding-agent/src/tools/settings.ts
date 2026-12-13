@@ -1452,15 +1452,20 @@ export const cfgToolsCommands = register({
 export const cfgToolsCommandDocs = register({
 	id: "tools.commandDocs",
 	type: "enum",
-	values: ["inline", "builtins", "catalog"] as const,
-	default: "catalog",
+	values: ["services", "inline", "builtins", "catalog"] as const,
+	default: "services",
 	ui: {
 		tab: "tools",
 		group: "Discovery & MCP",
 		label: "Tool Command Prompt Docs",
 		description:
-			"Choose which mounted commands get their `--help` text inlined in the system prompt. Built-ins keeps core tools inline while MCP and extension tools stay on demand.",
+			"Choose how mounted commands are advertised. Services groups MCP commands by server and loads their instructions on demand.",
 		options: [
+			{
+				value: "services",
+				label: "By Service",
+				description: "List MCP servers and other commands; fetch tools and help on demand.",
+			},
 			{ value: "inline", label: "All Commands", description: "Inline help for every mounted command." },
 			{
 				value: "builtins",
@@ -1481,7 +1486,7 @@ export const cfgToolsCommandInline = register({
 		group: "Discovery & MCP",
 		label: "Tool Command Inline Help",
 		description:
-			"When Tool Command Prompt Docs is Built-ins Only, also inline dynamic commands whose names match these glob patterns (for example mcp__context_mode_*). Catalog Only ignores this setting.",
+			"When Tool Command Prompt Docs is Built-ins Only, also inline dynamic commands whose names match these glob patterns (for example mcp__context_mode_*).",
 	},
 });
 
