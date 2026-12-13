@@ -49,7 +49,7 @@ import {
 	withExplicitSkills,
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
-import { namespacedMCPToolNames } from "../mcp/namespaces";
+import { mcpToolRoute, namespacedMCPToolNames } from "../mcp/namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
@@ -329,12 +329,8 @@ export function* collectMountedMCPToolRoutes(
 	tools: Iterable<MountedMCPToolRouteSource>,
 ): Generator<MountedMCPToolRoute> {
 	for (const tool of tools) {
-		if (typeof tool.mcpServerName !== "string" || typeof tool.mcpToolName !== "string") continue;
-		yield {
-			mcpServerName: tool.mcpServerName,
-			mcpToolName: tool.mcpToolName,
-			name: tool.name,
-		};
+		const route = mcpToolRoute(tool);
+		if (route) yield { mcpServerName: route.server, mcpToolName: route.tool, name: tool.name };
 	}
 }
 
@@ -343,6 +339,22 @@ function formatMCPToolCommandGuidanceLabel(label: string): string {
 		.replaceAll("`", "\\u0060")
 		.replaceAll("\u2028", "\\u2028")
 		.replaceAll("\u2029", "\\u2029");
+}
+
+/** Every command reachable through the server index, including those beyond the inline route budget. */
+export function mountedMCPServices(state: ToolCommandState | undefined): Map<string, string> {
+	const services = new Map<string, string>();
+	if (state?.mcpDiscovery) {
+		for (const name of state.mountedNames) {
+			const route = mcpToolRoute(state.tools.get(name));
+			if (route) services.set(name, route.server);
+		}
+	}
+	return services;
+}
+
+export function mcpServiceLabels(servers: Iterable<string>): string[] {
+	return [...new Set(servers)].sort().map(formatMCPToolCommandGuidanceLabel);
 }
 
 /**
@@ -1212,14 +1224,17 @@ export class SessionTools {
 
 	/** Derives the candidate surface without publishing it. */
 	#derivePromptSurface(): PromptSurface {
+		const services = mountedMCPServices(this.#toolCommands);
 		return {
 			hiddenSkillNames: this.#restoredPromptHiddenSkillNames ?? this.#hiddenSkillNames,
 			skillHintVisible: cfgSkillful.get(this.#host.settings) === true && this.#promptSkills.length > 0,
 			findHintVisible: this.getEnabledToolNames().includes("find"),
 			evalPreludes: this.#host.evalPreludes(),
 			sessionAgents: this.#host.sessionAgents(),
-			// Eval-bound tools stay callable by name; their namespaces advertise them.
-			evalToolNames: this.getEvalBridgeToolNames().filter(name => !this.#evalBoundNames.has(name)),
+			// Namespace and service catalogs advertise these tools; keep the bridge callable.
+			evalToolNames: this.getEvalBridgeToolNames().filter(
+				name => !this.#evalBoundNames.has(name) && !services.has(name),
+			),
 			perCallModelAdvertisement: getPerCallModelAdvertisement(
 				this.#host.settings,
 				this.#host.model(),
@@ -1227,7 +1242,9 @@ export class SessionTools {
 			),
 			// A copy: the committed snapshot must not follow a source that mutates its map.
 			mcpInstructions: new Map(this.#getMcpServerInstructions?.()),
-			mcpRoutes: this.#mountedMCPRouteSignature(),
+			mcpRoutes: services.size
+				? JSON.stringify(mcpServiceLabels(services.values()))
+				: this.#mountedMCPRouteSignature(),
 			securityEnabled: cfgSecurityEnabled.get(this.#host.settings) === true,
 			memoryDisabled: this.#host.sessionManager.isMemoryDisabled(),
 			modelPrompt: this.#modelPromptKey(),
@@ -2060,9 +2077,10 @@ export class SessionTools {
 		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
 	}
 
-	/** Mounted MCP commands the live route projection lists with their catalog summary. */
+	/** Commands covered by a server index or by individual routes with their catalog summary. */
 	#routedSummaryToolCommandNames(): ReadonlySet<string> {
 		if (!this.#toolCommands) return new Set();
+		if (this.#toolCommands.mcpDiscovery) return new Set(mountedMCPServices(this.#toolCommands).keys());
 		const docsPlan = planToolCommandPromptDocs(
 			this.#toolCommands,
 			cfgToolsCommandDocs.get(this.#host.settings),
@@ -3002,7 +3020,11 @@ export class SessionTools {
 		const summaries = new Map(
 			this.#toolCommands ? toolCommandEntries(this.#toolCommands).map(entry => [entry.name, entry.summary]) : [],
 		);
-		const added = addedNames.map(name => ({ name, summary: summaries.get(name) ?? "" }));
+		const services = mountedMCPServices(this.#toolCommands);
+		const servers = mcpServiceLabels(addedNames.flatMap(name => services.get(name) ?? []));
+		const added = addedNames
+			.filter(name => !services.has(name))
+			.map(name => ({ name, summary: summaries.get(name) ?? "" }));
 		const removed = removedNames.map(name => ({ name }));
 		const docs = this.#toolCommands
 			? toolCommandDocsFor(
@@ -3016,7 +3038,7 @@ export class SessionTools {
 			notice: {
 				role: "custom",
 				customType: TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE,
-				content: prompt.render(toolCommandMountNoticePrompt, { added, removed, docs }),
+				content: prompt.render(toolCommandMountNoticePrompt, { added, removed, servers, docs }),
 				details: { added: addedNames, removed: removedNames },
 				attribution: "agent",
 				display: false,

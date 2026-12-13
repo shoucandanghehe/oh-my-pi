@@ -16,6 +16,7 @@ import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-ut
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { cfgCompactionMethodOrder } from "../session/context-settings";
+import { cfgToolsCommandDocs } from "../tools/settings";
 import { cfgSteeringTarget, cfgTuiMaxFps } from "./settings";
 
 /**
@@ -94,6 +95,12 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 		before: "Both fullscreen and inline views redraw at most 30 times a second.",
 		now: "Fullscreen redraws as needed. Inline keeps its 30 fps limit.",
 		why: "Scrolling and dragging can feel smoother in fullscreen.",
+	}),
+	changed(cfgToolsCommandDocs, "catalog", {
+		about: "How omp discovers mounted MCP commands.",
+		before: "omp looks up commands in the tool catalog.",
+		now: "omp sees the servers and can load each server’s commands and instructions together.",
+		why: "Server-specific setup guidance is available alongside the commands it applies to.",
 	}),
 	changed(cfgSteeringTarget, "aside", {
 		about: "What happens to a message you send while omp is working.",

@@ -59,6 +59,7 @@ import { DSM_REFERENCES, type DsmReferenceOwner } from "../disasm/reference-owne
 import { AskTool } from "./ask";
 import { AstEditTool } from "./ast-edit";
 import { AstGrepTool } from "./ast-grep";
+import { O2CTL_COMMAND } from "../o2ctl";
 import { BashTool } from "./bash";
 import { type BuiltinToolName, type HiddenToolName, normalizeToolName, normalizeToolNames } from "./builtin-names";
 import { type CheckpointState, CheckpointTool, type CompletedRewindState, RewindTool } from "./checkpoint";
@@ -103,6 +104,7 @@ import {
 	cfgGrepEnabled,
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
+	cfgToolsCommandDocs,
 	cfgToolsCommands,
 	cfgWebSearchEnabled,
 } from "./settings";
@@ -955,6 +957,14 @@ export function createToolCommandState(
 		tools,
 		mountedNames,
 		builtInNames,
+		get mcpDiscovery() {
+			return (
+				cfgToolsCommandDocs.get(session.settings) === "services" &&
+				session.mcpManager !== undefined &&
+				session.enableMCP !== false &&
+				!this.mountedNames.has(O2CTL_COMMAND)
+			);
+		},
 		isActive: name => session.isToolActive?.(name) === true,
 		// Card rendering reads the same predicate as execution: mounted commands
 		// plus active top-level tools.
