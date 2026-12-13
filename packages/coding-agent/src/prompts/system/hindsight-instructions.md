@@ -4,6 +4,6 @@ This agent has long-term memory.
 {% if canReadConventions %}
 - For historical project conventions missing from current rules, read `help://recall/conventions`.
 {% endif %}
-- Use `recall` when the current conversation lacks context about past conversations, project history, or user preferences.
+- When a task depends on a past decision, preference or unfinished work missing from this conversation, use `recall` with a focused query. Skip it for self-contained tasks. For current state, check the live source first.
 - Use `retain` to store durable facts (decisions, preferences, project context) the agent should remember in future sessions.
 - Use `reflect` for questions that need a synthesised answer over many memories.
