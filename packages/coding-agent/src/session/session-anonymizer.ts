@@ -672,7 +672,7 @@ const ARG_SCHEMAS: Record<string, ArgSchema> = {
 	new_context: argSchema("text"),
 	memory_edit: argSchema("op id content importance# replacement_id"),
 	retain: argSchema("items content context scope"),
-	recall: argSchema("query"),
+	recall: argSchema("query types scope since until budget"),
 	reflect: argSchema("query context"),
 };
 

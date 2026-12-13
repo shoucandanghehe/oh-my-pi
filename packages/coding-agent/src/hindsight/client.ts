@@ -24,7 +24,7 @@ const MENTAL_MODEL_PAGE_SIZE = 1000;
 const MAX_ERROR_DETAIL_CHARS = 2000;
 
 export type Budget = "low" | "mid" | "high" | string;
-export type TagsMatch = "any" | "all" | "any_strict" | "all_strict";
+export type TagsMatch = "any" | "all" | "any_strict" | "all_strict" | "exact";
 export type UpdateMode = "replace" | "append";
 export type ConsolidationState = "failed" | "pending" | "done";
 
@@ -123,6 +123,8 @@ export interface RetainBatchOptions extends HindsightRequestOptions {
 
 export interface RecallOptions extends HindsightRequestOptions {
 	types?: string[];
+	/** Ranking hint for Hindsight's temporal arm; other arms can return outside hits. */
+	temporalWindow?: { start: string; end: string };
 	maxTokens?: number;
 	budget?: Budget;
 	tags?: string[];
@@ -368,6 +370,7 @@ export class HindsightApi implements HindsightClientApi {
 				body: {
 					query,
 					types: options?.types,
+					temporal_window: options?.temporalWindow,
 					max_tokens: options?.maxTokens,
 					budget: options?.budget ?? "mid",
 					tags: options?.tags,
