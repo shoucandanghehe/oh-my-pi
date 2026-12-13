@@ -278,6 +278,57 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(state(session).lastRecallSnippet).toBe(block?.context);
 	});
 
+	it("narrows ranked recall by mention time even when the server returns matches outside the temporal window", async () => {
+		await using kit = new LeanSessionKit();
+		const requests: unknown[] = [];
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				requests.push(await req.json());
+				return Response.json({
+					results: [
+						{ text: "earlier", mentioned_at: "2026-09-30T15:59:59Z" },
+						{ text: "accepted", mentioned_at: "2026-09-30T16:00:00Z" },
+						{ text: "later", mentioned_at: "2026-11-01T00:00:00Z" },
+						{ text: "undated" },
+					],
+				});
+			},
+		});
+		const settings = hsSettings({
+			"hindsight.apiUrl": server.url.origin,
+			"hindsight.mentalModelsEnabled": false,
+			"hindsight.autoRetain": false,
+		});
+		const session = await kit.start({ settings, toolNames: ["recall"] });
+		await session.settleMemoryBackend();
+		const recall = session.getToolByName("recall")!;
+		const result = await recall.execute("project", {
+			query: "release",
+			types: ["observation"],
+			scope: "project",
+			since: "2026-10-01T00:00:00+08:00",
+			until: "2026-11-01",
+			budget: "high",
+		});
+		const text = result.content.find(part => part.type === "text")?.text;
+		expect(text).toContain("accepted");
+		expect(text).not.toMatch(/earlier|later|undated/);
+		await recall.execute("shared", { query: "release", scope: "global" });
+		expect(requests).toMatchObject([
+			{
+				query: "release",
+				tags: [expect.stringMatching(/^project:/)],
+				tags_match: "any_strict",
+				types: ["observation"],
+				budget: "high",
+				temporal_window: { start: "2026-09-30T16:00:00.000Z", end: "2026-11-01T00:00:00.000Z" },
+			},
+			{ tags: [], tags_match: "exact", types: ["world", "experience"] },
+		]);
+	});
+
 	it("filters dated automatic context and journals only what was delivered, leaving explicit search intact", async () => {
 		await using kit = new LeanSessionKit();
 		const settings = hsSettings({ "hindsight.recallRelevance": "on", "hindsight.mentalModelsEnabled": false });
