@@ -861,11 +861,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.mentalModelsLoadedAt = undefined;
 
 		const bootstrap = (async () => {
-			// Create/ensure the bank BEFORE the first mental-model POST so we don't
-			// land `createMentalModel` against a bank the server has never seen —
-			// that surfaces as a FK / 404 on Hindsight's side. `ensureBankExists`
-			// is idempotent (PUT) and skips after the first call via `banksSet`.
-			await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
+			// Only seeding and configured missions require a bank PUT at startup.
+			// A later retain ensures the bank itself before writing.
+			if (this.config.mentalModelAutoSeed || this.config.bankMission.trim() || this.config.retainMission?.trim()) {
+				await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
+			}
 
 			await this.#loadAndPublishMentalModels(generation, previousSnippet, "MM load", scope);
 		})();
