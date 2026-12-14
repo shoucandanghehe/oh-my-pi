@@ -1,6 +1,7 @@
 import { isExcludedFromContext, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import { extractFileOpsFromMessage } from "@oh-my-pi/pi-agent-core/compaction";
 import { computeFileLists, createFileOps } from "@oh-my-pi/snapcompact";
+import { getEditInputPaths } from "../../tools/details/edit";
 import { operatorTitleText } from "../messages";
 import type { SessionEntry } from "../session-entries";
 import { contentToText } from "../session-history-format";
@@ -39,7 +40,13 @@ export function localHandoff(entries: readonly SessionEntry[], cwd: string): str
 			}
 		} else if (message.role === "assistant") {
 			extractFileOpsFromMessage(message, files);
-			for (const block of message.content) if (block.type === "toolCall") tally(block.name).calls++;
+			for (const block of message.content) {
+				if (block.type !== "toolCall") continue;
+				tally(block.name).calls++;
+				if (block.name === "edit" && typeof block.arguments.input === "string") {
+					for (const path of getEditInputPaths(block.arguments.input)) files.edited.add(path);
+				}
+			}
 		} else if (message.role === "toolResult") {
 			const count = tally(message.toolName);
 			if (isSyntheticToolResultMessage(message)) {

@@ -98,6 +98,7 @@ import type { MemoryBackendOperationContext } from "../memory-backend/types";
 import { customMessageEntryMessage } from "./transcript/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
+import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { isCompleteReadResult } from "../tools/read-supersede";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -1961,7 +1962,7 @@ export class SessionMaintenance {
 				);
 			}
 			const pathEntries = snapshot?.entries ?? manager.getModelBranch();
-			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
+			const preparation = this.#prepareCompaction(pathEntries, effectiveSettings, activeModel);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -2379,7 +2380,7 @@ export class SessionMaintenance {
 	): Promise<CompactionResult> {
 		const entries = this.#host.sessionManager.getModelBranch();
 		const settings = this.#compactionSettings;
-		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
+		const preparation = this.#prepareCompaction(entries, settings, model);
 		if (!preparation)
 			throw new ManualCompactionNoOpError("Nothing to compact (session too small or already rolled over)");
 
@@ -2481,7 +2482,7 @@ export class SessionMaintenance {
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
 		const settings = this.#compactionSettings;
 		const branch = this.#host.sessionManager.getModelBranch();
-		const preparation = prepareCompaction(branch, settings, model, this.#tokenizer);
+		const preparation = this.#prepareCompaction(branch, settings, model);
 		if (!preparation) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		const sourceLeafId = branch.at(-1)?.id;
 		const sourceSessionId = this.#host.sessionId();
@@ -3158,7 +3159,7 @@ export class SessionMaintenance {
 		const branch = pendingEntry < 0 ? fullBranch : fullBranch.slice(0, pendingEntry);
 		const snapshotLeafId = branch[branch.length - 1]?.id;
 		if (!snapshotLeafId) return clear();
-		const preparation = prepareCompaction(branch, effectiveSettings, model, this.#tokenizer);
+		const preparation = this.#prepareCompaction(branch, effectiveSettings, model);
 		if (!preparation) return clear();
 		const signal = run.controller.signal;
 		const onAttempt = (message: AssistantMessage) => {
@@ -4959,6 +4960,23 @@ export class SessionMaintenance {
 			textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 			codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 		};
+	}
+
+	/** Read calls name workspace-relative paths; settled edits carry absolute paths. Use one key in the summary. */
+	#prepareCompaction(
+		entries: SessionEntry[],
+		settings: EngineCompactionSettings,
+		model: Model | undefined,
+	): CompactionPreparation | undefined {
+		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
+		if (preparation?.fileOps.edited.size) {
+			const cwd = this.#host.sessionManager.getCwd();
+			const { fileOps } = preparation;
+			for (const key of ["read", "written", "edited"] as const) {
+				fileOps[key] = new Set(Array.from(fileOps[key], file => formatPathRelativeToCwd(file, cwd)));
+			}
+		}
+		return preparation;
 	}
 
 	async #prepareCompactionFromHooks(
@@ -7006,7 +7024,7 @@ export class SessionMaintenance {
 			const pathEntries = this.#host.sessionManager.getModelBranch();
 
 			let pathEntriesForCompaction = pathEntries;
-			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
+			let preparation = this.#prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model);
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
 				// is a single oversized recent turn — findCutPoint never cuts inside a
@@ -7060,12 +7078,7 @@ export class SessionMaintenance {
 								// branch has been rewritten either way.
 								rescueRewroteHistory = true;
 								pathEntriesForCompaction = this.#host.sessionManager.getModelBranch();
-								preparation = prepareCompaction(
-									pathEntriesForCompaction,
-									effectiveSettings,
-									this.#model,
-									this.#tokenizer,
-								);
+								preparation = this.#prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model);
 								return preparation !== undefined;
 							},
 						});

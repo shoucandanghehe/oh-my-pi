@@ -59,6 +59,40 @@ describe("extractFileOpsFromMessage", () => {
 		expect(modifiedFiles).toEqual(["src/login.ts"]);
 	});
 
+	it("counts only landed files in a patch, including partial edits and moves", () => {
+		const { fileOps } = fileListsOf(["read", "src/a.ts:1-20"], ["read", "src/b.ts"]);
+		const result = {
+			role: "toolResult" as const,
+			toolName: "edit",
+			toolCallId: "apply",
+			timestamp: 1,
+			content: [],
+			isError: false,
+		};
+		extractFileOpsFromMessage(
+			{
+				...result,
+				isError: true,
+				details: {
+					status: "partial",
+					perFileResults: [
+						{ path: "src/a.ts", status: "partial" },
+						{ path: "src/b.ts", status: "failed", isError: true },
+						{ path: "new.ts", sourcePath: "old.ts", status: "success" },
+						{ path: "ssh://remote/file", status: "success" },
+					],
+				},
+			},
+			fileOps,
+		);
+		extractFileOpsFromMessage({ ...result, details: { path: "legacy.ts", diff: "+added" } }, fileOps);
+		extractFileOpsFromMessage({ ...result, isError: true, details: { path: "error.ts" } }, fileOps);
+		expect(snapcompact.computeFileLists(fileOps)).toEqual({
+			readFiles: ["src/b.ts"],
+			modifiedFiles: ["legacy.ts", "new.ts", "old.ts", "src/a.ts"],
+		});
+	});
+
 	it("skips internal URLs and web URLs so they never enter <files>", () => {
 		const { readFiles, modifiedFiles } = fileListsOf(
 			["read", "src/keep.ts"],

@@ -6,7 +6,7 @@ import type { Message, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
 import { type Dialect, getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
 import { escapeHarmonyControlTokens } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
-import { prompt, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, stringifyJson } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { AgentMessage } from "../types";
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
@@ -92,10 +92,45 @@ export function isAlternateFormReadSelector(sel: string): boolean {
 	return sel.split(":").some(part => READ_ALTERNATE_FORM_RE.test(part));
 }
 
-/**
- * Extract file operations from tool calls in an assistant message.
- */
+/** Journal fields shared by single-file edit results and individual files in a batch. */
+interface AppliedEdit {
+	path: string;
+	sourcePath?: string;
+	firstChangedLine?: number;
+	op?: "create" | "update" | "delete";
+	status?: "success" | "partial";
+}
+
+/** Patch targets live in the result, including which files of a partially applied batch landed. */
+export function* appliedEdits(details: unknown, isError: boolean | undefined): Generator<AppliedEdit> {
+	// A rejection signals a tool error even when other hunks landed.
+	if (!isRecord(details) || details.status === "failed" || (isError && details.status !== "partial")) return;
+	const files = Array.isArray(details.perFileResults) ? details.perFileResults : [details];
+	for (const file of files) {
+		if (!isRecord(file) || file.isError || file.status === "failed") continue;
+		if (typeof file.path !== "string" || !file.path || snapcompact.isUrlSchemePath(file.path)) continue;
+		yield {
+			path: file.path,
+			sourcePath:
+				typeof file.sourcePath === "string" && !snapcompact.isUrlSchemePath(file.sourcePath)
+					? file.sourcePath
+					: undefined,
+			firstChangedLine: typeof file.firstChangedLine === "number" ? file.firstChangedLine : undefined,
+			op: file.op === "create" || file.op === "update" || file.op === "delete" ? file.op : undefined,
+			status: file.status === "partial" || file.status === "success" ? file.status : undefined,
+		};
+	}
+}
+
+/** Ordinary path calls and the settled files of freeform patches. */
 export function extractFileOpsFromMessage(message: AgentMessage, fileOps: snapcompact.FileOperations): void {
+	if (message.role === "toolResult" && message.toolName === "edit") {
+		for (const edit of appliedEdits(message.details, message.isError)) {
+			if (edit.sourcePath) fileOps.edited.add(edit.sourcePath);
+			fileOps.edited.add(edit.path);
+		}
+		return;
+	}
 	if (message.role !== "assistant") return;
 	if (!("content" in message) || !Array.isArray(message.content)) return;
 
