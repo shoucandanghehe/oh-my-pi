@@ -388,7 +388,7 @@ function todoCall(items: readonly TodoItem[] | undefined): NativeCall | undefine
 			list: phases.map(phase => ({ phase: phase.name, items: phase.tasks.map(task => task.content) })),
 		},
 		result: result =>
-			result.isError ? undefined : { content: [{ type: "text", text: formatTodoSummary(phases, []) }], details },
+			result.isError ? undefined : { content: [{ type: "text", text: formatTodoSummary(phases, "view") }], details },
 	};
 }
 

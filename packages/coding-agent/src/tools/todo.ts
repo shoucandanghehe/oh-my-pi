@@ -5,6 +5,7 @@ import {
 	type TodoPhase,
 	type TodoCompletionTransition,
 	type TodoToolDetails,
+	isClosedTodo,
 	todoTaskTargets,
 } from "./details/todo";
 import { type } from "@oh-my-pi/omptype";
@@ -712,68 +713,38 @@ export function markdownToPhases(md: string): { phases: TodoPhase[]; errors: str
 	return { phases, errors };
 }
 
-/** The model-facing summary of a todo list (remaining items, then progress); imported foreign plans reuse it. */
-export function formatTodoSummary(phases: TodoPhase[], errors: string[], readOnly = false): string {
-	const tasks = phases.flatMap(phase => phase.tasks);
-	if (tasks.length === 0) {
-		if (errors.length > 0) return `Errors: ${errors.join("; ")}`;
-		return readOnly ? "Todo list is empty." : "Todo list cleared.";
-	}
-
-	const remainingByPhase = phases
-		.map(phase => ({
-			name: phase.name,
-			tasks: phase.tasks.filter(task => task.status === "pending" || task.status === "in_progress"),
-		}))
-		.filter(phase => phase.tasks.length > 0);
-	const remainingTasks = remainingByPhase.flatMap(phase => phase.tasks.map(task => ({ ...task, phase: phase.name })));
-
-	// The active phase holds the in-progress task (`start` can pick one in any phase); without one, the earliest
-	// phase with open work.
-	let currentIdx = phases.findIndex(phase => phase.tasks.some(task => task.status === "in_progress"));
-	if (currentIdx === -1) {
-		currentIdx = phases.findIndex(phase => phase.tasks.some(task => task.status === "pending"));
-	}
-	if (currentIdx === -1) currentIdx = phases.length - 1;
-	const current = phases[currentIdx];
-	const done = current.tasks.filter(task => task.status === "completed" || task.status === "abandoned").length;
-
+/** Mutations report progress; views, imported plans and failed changes show the saved list once. */
+export function formatTodoSummary(
+	phases: TodoPhase[],
+	op: TodoOperation,
+	errors: readonly string[] = [],
+	completedTasks: readonly TodoCompletionTransition[] = [],
+): string {
 	const lines: string[] = [];
 	if (errors.length > 0) lines.push(`Errors: ${errors.join("; ")}`);
-	if (remainingTasks.length === 0) {
-		lines.push("Remaining items: none.");
-	} else {
-		lines.push(`Remaining items (${remainingTasks.length}):`);
-		for (const task of remainingTasks) {
-			lines.push(`  - ${task.content} [${task.status}] (${task.phase})`);
-		}
-	}
-	// Closed = completed + abandoned, mirroring the per-phase `done` count.
-	const closedAll = tasks.filter(task => task.status === "completed" || task.status === "abandoned").length;
-	// The in-progress pointer can sit in a phase whose successors already have
-	// completed tasks. Detect that "worked ahead" case to explain the
-	// otherwise-surprising backward pointer instead of letting it read as a
-	// completed task reverting to pending.
-	const workedAhead = phases.some(
-		(phase, idx) =>
-			idx > currentIdx && phase.tasks.some(task => task.status === "completed" || task.status === "abandoned"),
-	);
-	lines.push(`Overall: ${closedAll}/${tasks.length} done, ${remainingTasks.length} open.`);
-	lines.push(
-		`Active phase ${currentIdx + 1}/${phases.length} "${current.name}" (${done}/${current.tasks.length})${
-			workedAhead
-				? " — the in-progress pointer auto-advances to the earliest open task on each completion, so it can sit behind out-of-order work (nothing was un-completed)."
-				: "."
-		}`,
-	);
+	let total = 0;
+	let closed = 0;
+	let dropped = 0;
+	const full = op === "view" || errors.length > 0;
 	for (const phase of phases) {
-		lines.push(`  ${phase.name}:`);
+		if (full) lines.push(`${phase.name}:`);
 		for (const task of phase.tasks) {
-			const checkbox = task.status === "completed" ? "[X]" : "[ ]";
-			const tag = task.status === "in_progress" ? " (in progress)" : task.status === "abandoned" ? " (dropped)" : "";
-			lines.push(`    - ${checkbox} ${task.content}${tag}`);
+			total++;
+			if (isClosedTodo(task)) closed++;
+			if (task.status === "abandoned") dropped++;
+			if (full) lines.push(`  - ${task.content} [${task.status}]`);
 		}
 	}
+	if (total === 0) {
+		if (errors.length > 0) return lines[0];
+		return op === "view" ? "Todo list is empty." : "Todo list cleared.";
+	}
+	if (!full) {
+		for (const task of completedTasks) lines.push(`Done: ${task.content}`);
+		const active = nextActionableTask(phases);
+		if (active) lines.push(`Now: ${active.content}`);
+	}
+	lines.push(`Progress: ${closed}/${total}${dropped ? ` (${dropped} dropped)` : ""}`);
 	return lines.join("\n");
 }
 
@@ -859,7 +830,7 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 		if (completedTasks.length > 0) details.completedTasks = completedTasks;
 
 		return {
-			content: [{ type: "text", text: formatTodoSummary(effective, errors, readOnly) }],
+			content: [{ type: "text", text: formatTodoSummary(effective, op, errors, completedTasks) }],
 			details,
 			isError: errors.length > 0 ? true : undefined,
 		};
