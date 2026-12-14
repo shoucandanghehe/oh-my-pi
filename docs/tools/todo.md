@@ -46,9 +46,10 @@ For `append`, an omitted `phase` selects the in-progress task's phase, otherwise
 
 The tool returns a single-shot `AgentToolResult`:
 
-- `content`: one text part containing the summary from `formatSummary(...)`.
+- `content`: one text part containing the summary from `formatTodoSummary(...)`.
    - Empty final state with no errors: `Todo list cleared.` (`Todo list is empty.` for a pure-`view` call).
-   - Non-empty final state: remaining-item list, current phase progress, then a per-phase tree.
+   - Successful updates: `Done:` for each newly completed task, `Now:` for the active task if one remains, and `Progress:` as closed/total with a separate dropped count when applicable.
+   - `view`, imported plans and op-specific failures show every phase and task with its status, then overall progress.
    - Op-specific errors prefix the summary with `Errors: ...`; schema failures instead return `Invalid todo arguments: ...`. Both set `isError: true` and leave returned/persisted phases at their pre-call state.
 - `details`:
    - `phases: TodoPhase[]`
