@@ -415,10 +415,6 @@ function flagName(propertyPath: string[]): string {
 	return propertyPath.map(segment => segment.replaceAll("_", "-")).join(".");
 }
 
-function formatEnum(values: unknown[]): string {
-	return `{${values.map(value => (typeof value === "string" ? value : JSON.stringify(value))).join("|")}}`;
-}
-
 const KIND_USAGE: Record<ScalarKind, string> = {
 	string: "<STRING>",
 	integer: "<INTEGER>",
@@ -428,9 +424,15 @@ const KIND_USAGE: Record<ScalarKind, string> = {
 	fallback: "<JSON>",
 };
 
-function valueUsage(leaf: SchemaLeaf): string {
-	const usage = leaf.values ? formatEnum(leaf.values) : KIND_USAGE[leaf.kind];
-	return `${usage}${leaf.repeatable ? "..." : ""}`;
+/** A fixed value narrows the help text without making a flag-only field positional. */
+function valueUsage(schema: JsonObject, arraySuffix = "..."): string {
+	const array = schemaType(schema) === "array";
+	const item = array && isRecord(schema.items) ? schema.items : schema;
+	const values = Object.hasOwn(item, "const") ? [item.const] : item.enum;
+	const usage = Array.isArray(values)
+		? `{${values.map(value => (typeof value === "string" ? value : JSON.stringify(value))).join("|")}}`
+		: KIND_USAGE[scalarKind(item)];
+	return array ? `${usage}${arraySuffix}` : usage;
 }
 
 /**
@@ -453,14 +455,13 @@ function objectFieldsHelp(schema: JsonObject, prefix: string, required: boolean)
 			rendered += objectFieldsHelp(field, fieldPath, fieldRequired);
 			continue;
 		}
-		const array = schemaType(field) === "array";
-		const item = array && isRecord(field.items) ? field.items : field;
-		rendered += `      ${fieldPath} ${Array.isArray(item.enum) ? formatEnum(item.enum) : KIND_USAGE[scalarKind(item)]}`;
-		if (array) rendered += "[]";
+		rendered += `      ${fieldPath} ${valueUsage(field, "[]")}`;
 		if (typeof field.description === "string") rendered += `  ${field.description}`;
 		if (fieldRequired) rendered += "  (required)";
 		rendered += "\n";
-		if (array) rendered += objectFieldsHelp(item, `${fieldPath}[]`, true);
+		if (schemaType(field) === "array" && isRecord(field.items)) {
+			rendered += objectFieldsHelp(field.items, `${fieldPath}[]`, true);
+		}
 	}
 	return rendered;
 }
@@ -481,7 +482,7 @@ export function renderToolHelp(definition: ToolCliDefinition): string {
 	if (positionals.length > 0) {
 		rendered += "\nArguments:\n";
 		for (const leaf of positionals) {
-			rendered += `  <${leaf.path[0]}> ${valueUsage(leaf)}`;
+			rendered += `  <${leaf.path[0]}> ${valueUsage(leaf.schema)}`;
 			if (leaf.description) rendered += `  ${leaf.description}`;
 			rendered += "\n";
 		}
@@ -491,9 +492,9 @@ export function renderToolHelp(definition: ToolCliDefinition): string {
 		for (const leaf of leaves) {
 			const flag = flagName(leaf.path);
 			rendered += `  --${flag}`;
-			if (!leaf.repeatable && leaf.kind === "boolean" && !leaf.values) {
+			if (!leaf.repeatable && leaf.kind === "boolean" && !leaf.values && !Object.hasOwn(leaf.schema, "const")) {
 				rendered += flagNames.has(`no-${flag}`) ? ` / --${flag}=<BOOLEAN>` : ` / --no-${flag}`;
-			} else rendered += ` ${valueUsage(leaf)}`;
+			} else rendered += ` ${valueUsage(leaf.schema)}`;
 			if (leaf.description) rendered += `  ${leaf.description}`;
 			if (leaf.required) rendered += "  (required)";
 			if (leaf.repeatable) rendered += "  (repeatable)";
