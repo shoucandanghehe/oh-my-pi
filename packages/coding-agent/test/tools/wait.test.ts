@@ -18,7 +18,11 @@ import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
-import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertMessagesForContextView,
+	convertToLlm,
+	type CustomMessage,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgWaitIdleTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
@@ -714,6 +718,54 @@ describe("wait", () => {
 		expect(report(result)).not.toContain("still on the way");
 		expect(report(result)).not.toContain("not auto-delivered");
 		parked.release();
+	});
+
+	test("wait replays only unseen filtered output while the originating call remains visible", async () => {
+		const manager = quietManager();
+		const before = "running checks\nrunner banner\nok\nok\npartial";
+		const final = "running checks\nok\nok\npartial line finished\nok\n[exit code 3]";
+		const id = manager.register(
+			"bash",
+			"tests",
+			async ({ reportProgress }) => {
+				await reportProgress(final, {
+					foregroundPreview: { toolCallId: "run", chars: before.length },
+					meta: { minimized: { filter: "bun", inputBytes: 96, outputBytes: 58, artifactId: "1" } },
+					exitCode: 3,
+				});
+				throw new Error(final);
+			},
+			{ ownerId: "Main" },
+		);
+		await manager.getJob(id)?.promise;
+		const wait = await new WaitTool(session(manager)).execute("wait-tests", {});
+		const start: AgentMessage = {
+			role: "toolResult",
+			toolName: "bash",
+			toolCallId: "run",
+			content: [{ type: "text", text: `${before}\n\n[backgrounded as ${id}]` }],
+			isError: false,
+			timestamp: 1,
+		};
+		const completion: AgentMessage = {
+			role: "toolResult",
+			toolName: "wait",
+			toolCallId: "wait-tests",
+			...wait,
+			isError: wait.isError === true,
+			timestamp: 2,
+		};
+		const history = [start, completion];
+		const remainder = convertToLlm(history)[1];
+		expect(remainder?.content).toEqual([
+			{ type: "text", text: expect.stringContaining("partial line finished\nok\n[exit code 3]") },
+		]);
+		expect(JSON.stringify(remainder?.content)).not.toContain("running checks");
+		expect(convertMessagesForContextView(history)[1]?.message.content).toEqual(remainder?.content);
+		expect(report(wait)).toContain(final);
+		expect(convertToLlm([completion])[0]?.content).toEqual(wait.content);
+		expect(convertToLlm([{ ...start, collapsedAt: 4 }, completion]).at(-1)?.content).toEqual(wait.content);
+		await manager.dispose();
 	});
 
 	test("keeps the missed-push wording, with the age, for a result that settled before the wait", async () => {

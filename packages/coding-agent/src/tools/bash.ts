@@ -46,7 +46,7 @@ import {
 	raceJobSettlement,
 	resolveAutoBackgroundWaitMs,
 } from "../async";
-import { LineJournal, runJobOutputs } from "../async/job-output";
+import { type ForegroundPreview, LineJournal, runJobOutputs } from "../async/job-output";
 import { NotifyAllowance } from "../async/notify";
 import {
 	pauseShellJobDeadline,
@@ -1752,6 +1752,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let outputModified: number | undefined;
 		let latestProgressDetails: BashProgressDetails | undefined;
 		let backgrounded = false;
+		let foregroundPreview: ForegroundPreview | undefined;
 		const completion = Promise.withResolvers<ManagedBashJobCompletion>();
 		const notices = [...(options.notices ?? [])];
 		const toolCommandRecorder = new ToolCommandRecorder();
@@ -1794,7 +1795,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const safe = toolSecrets?.transformResult({ content: [], details }, "bash");
 					details = (safe?.details ?? details) as BashProgressDetails;
 					latestText = text;
-					const reported = reportProgress(text, { ...details });
+					const reported = reportProgress(text, { ...details, foregroundPreview });
 					// `output` feeds job listings; the card already shows `text`.
 					const { output: _output, ...frame } = details;
 					options.onUpdate?.({
@@ -2003,6 +2004,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			notices,
 			background: () => {
 				backgrounded = true;
+				const chars = latestText.trimEnd().length;
+				if (chars) foregroundPreview = { toolCallId: options.toolCallId, chars };
 			},
 			toolCommands: () => toolCommandRecorder.list(),
 		};

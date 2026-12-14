@@ -3,6 +3,7 @@ import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { StructuredSubagentOutput } from "../../task/task-details";
 import { type JobWidgetView } from "./job-widget";
 import type { IrcDeliveryReceipt } from "../../irc/irc-types";
+import type { PreviewedJobOutput } from "../../async/job-output";
 
 /** A replaceable progress snapshot, not an elapsed wait that delivered previously unseen output. */
 export function isWaitingPollDetails(details: unknown): boolean {
@@ -143,6 +144,7 @@ export interface CoordinationDetails {
 	toLabel?: string;
 	receipts?: IrcDeliveryReceipt[];
 	jobs?: JobSnapshot[];
+	previewedOutputs?: PreviewedJobOutput[];
 	cancelled?: { id: string; status: CancelStatus }[];
 	/** Running subagents not represented by a job row in this result. */
 	agents?: AgentActivitySnapshot[];

@@ -7,7 +7,7 @@ import type { OutputMeta } from "../tools/output-meta-format";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { IrcBus } from "../irc/bus";
 import { deriveJobSlug, sanitizeJobSlug } from "./job-id";
-import type { JobOutputSet, JobResultTail } from "./job-output";
+import type { ForegroundPreview, JobOutputSet, JobResultTail } from "./job-output";
 import type { NotifyBatch } from "./notify";
 import { TailCursorStore } from "./wait-output";
 
@@ -120,6 +120,7 @@ export class AsyncJobError extends Error {
 
 /** Progress metadata retained for renderers and multimodal completion delivery. */
 export interface AsyncJobDetails extends Record<string, unknown> {
+	foregroundPreview?: ForegroundPreview;
 	/** Images recovered from command output, independent of text truncation. */
 	images?: ImageContent[];
 	/** Tool output metadata needed when a completion is delivered or recovered later. */

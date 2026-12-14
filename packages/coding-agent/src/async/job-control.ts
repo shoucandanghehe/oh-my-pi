@@ -6,6 +6,7 @@
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
+import { previewedJobOutput } from "./job-output";
 
 import {
 	type AsyncJob,
@@ -493,6 +494,7 @@ export function buildJobResult(
 	const running = jobResults.filter(j => j.status === "running");
 
 	const lines: string[] = [];
+	const previews: { body?: string; details: AsyncJobDetails }[] = [];
 
 	if (cancelOutcomes.length > 0) {
 		lines.push(`## Cancelled (${cancelOutcomes.length})\n`);
@@ -533,6 +535,9 @@ export function buildJobResult(
 				lines.push(`Error: ${j.errorText}`);
 			}
 			const job = manager.getJob(j.id);
+			if (job?.latestDetails?.foregroundPreview) {
+				previews.push({ body: j.resultText ?? j.errorText, details: job.latestDetails });
+			}
 			const terminal =
 				job && !alreadyConsumed.has(j.id) && unseenTerminalOutput(job, session.getAgentId?.() ?? "", manager);
 			if (terminal) lines.push(terminal);
@@ -599,6 +604,7 @@ export function buildJobResult(
 		lines.push("No background jobs.");
 	}
 
+	const text = lines.join("\n").trimEnd();
 	const details: CoordinationDetails = {
 		op,
 		// The report is complete even when an individual job's raw capture failed.
@@ -610,8 +616,12 @@ export function buildJobResult(
 		...(cancelOutcomes.length ? { cancelled: cancelOutcomes.map(({ id, status }) => ({ id, status })) } : {}),
 		...(agents.length ? { agents } : {}),
 	};
+	for (const preview of previews) {
+		const span = previewedJobOutput(text, preview.body, preview.details);
+		if (span) (details.previewedOutputs ??= []).push(span);
+	}
 	return {
-		content: [{ type: "text", text: lines.join("\n").trimEnd() }],
+		content: [{ type: "text", text }],
 		details,
 		// A wait where everything is still running carries no new information
 		// once a later wait exists — same predicate the TUI uses to displace
