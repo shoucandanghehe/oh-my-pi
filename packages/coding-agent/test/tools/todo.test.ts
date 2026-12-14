@@ -138,16 +138,20 @@ describe("TodoTool operations", () => {
 		const { run } = setup();
 		const initial = await run({ op: "init", list: [{ phase: "Execution", items: ["status", "diagnostics"] }] });
 		expect(statuses(initial)).toEqual(["in_progress", "pending"]);
-		expect(text(initial)).toContain("Remaining items (2):");
-		expect(text(initial)).toContain("status [in_progress] (Execution)");
-		expect(text(initial)).toContain("diagnostics [pending] (Execution)");
+		expect(text(initial)).toContain("Now: status");
+		expect(text(initial)).not.toContain("diagnostics");
 
 		const done = await run({ op: "done", task: "status" });
 		expect(statuses(done)).toEqual(["completed", "in_progress"]);
 		expect(done.details?.completedTasks).toEqual([{ phase: "Execution", content: "status" }]);
-		expect(text(done)).toContain("Remaining items (1):");
-		expect(text(done)).toContain("diagnostics [in_progress] (Execution)");
-		expect(text(await run({ op: "done", task: "diagnostics" }))).toContain("Remaining items: none.");
+		expect(text(done)).toContain("Done: status");
+		expect(text(done)).toContain("Now: diagnostics");
+		expect(text(done)).toContain("1/2");
+
+		const finished = await run({ op: "done", task: "diagnostics" });
+		expect(text(finished)).toContain("2/2");
+		expect(text(finished)).not.toContain("Now:");
+		expect(text(finished)).not.toContain("status");
 	});
 
 	it.each([
@@ -181,6 +185,10 @@ describe("TodoTool operations", () => {
 			{ phase: "B", content: "b1" },
 		]);
 		expect(statuses(done)).toEqual(["completed", "in_progress", "completed", "pending"]);
+		expect(text(done)).toContain("Done: a1");
+		expect(text(done)).toContain("Done: b1");
+		expect(text(done)).toContain("Now: a2");
+		expect(text(done)).not.toContain("b2");
 
 		const removed = await run({ op: "rm", task: ["a2", "b2"] });
 		expect(layout(removed.details?.phases)).toEqual([
@@ -332,13 +340,26 @@ describe("TodoTool operations", () => {
 		expect(statuses(await run({ op: "done", items: ["Second"] }))).toEqual(["in_progress", "completed", "pending"]);
 	});
 
+	it("counts dropped work separately and keeps every status available through view", async () => {
+		const { run } = await init({ Work: ["build", "test"], Ship: ["publish", "announce"] });
+		await run({ op: "done", task: "build" });
+		const dropped = await run({ op: "drop", task: "publish" });
+		expect(text(dropped)).toContain("2/4 (1 dropped)");
+		expect(text(dropped)).not.toContain("Done:");
+		const view = text(await run({ op: "view" }));
+		expect(view).toContain("build [completed]");
+		expect(view).toContain("test [in_progress]");
+		expect(view).toContain("publish [abandoned]");
+		expect(view).toContain("announce [pending]");
+	});
+
 	it("view echoes state without mutating it, and reports an empty list", async () => {
 		const { session, run } = setup([{ name: "Work", tasks: [pending("First"), pending("Second")] }]);
 		const result = await run({ op: "view" });
 		expect(statuses(result)).toEqual(["pending", "pending"]);
 		expect(session.getTodoPhases?.()?.[0]?.tasks.map(task => task.status)).toEqual(["pending", "pending"]);
-		expect(text(result)).toContain("First");
-		expect(text(result)).toContain("Second");
+		expect(text(result).match(/First/g)).toHaveLength(1);
+		expect(text(result)).toContain("Second [pending]");
 
 		const empty = await setup().run({ op: "view" });
 		expect(empty.isError).toBeUndefined();
