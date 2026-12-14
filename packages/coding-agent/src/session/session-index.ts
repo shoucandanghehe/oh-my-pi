@@ -266,22 +266,48 @@ export function recordPredictionAcceptance(offerId: number): void {
 	}
 }
 
-/** Count logged alternatives and accepted offer IDs across the current profile, without creating a history store. */
-export function readPredictionCounts(): { offered: number; accepted: number } {
+interface PredictionCounts {
+	offered: number;
+	accepted: number;
+}
+
+function readPredictions<T>(query: (db: Database) => T): T | undefined {
 	const dbPath = getHistoryDbPath();
-	if (fs.statSync(dbPath, { throwIfNoEntry: false })) {
-		using db = new Database(dbPath, { readonly: true });
-		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
-		if (db.query("SELECT 1 FROM sqlite_master WHERE name = 'composer_prediction_offers'").get()) {
-			return db
-				.query<{ offered: number; accepted: number }, []>(`
+	if (!fs.statSync(dbPath, { throwIfNoEntry: false })) return;
+	using db = new Database(dbPath, { readonly: true });
+	db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
+	if (db.query("SELECT 1 FROM sqlite_master WHERE name = 'composer_prediction_offers'").get()) return query(db);
+}
+
+/** Count logged alternatives and accepted offer IDs across the current profile, without creating a history store. */
+export function readPredictionCounts(): PredictionCounts {
+	return (
+		readPredictions(db =>
+			db
+				.query<PredictionCounts, []>(`
 SELECT (SELECT count(*) FROM composer_prediction_offers) AS offered,
        (SELECT count(*) FROM composer_prediction_accepts) AS accepted
-			`)
-				.get()!;
+	`)
+				.get(),
+		) ?? { offered: 0, accepted: 0 }
+	);
+}
+
+/** Join offers to the parent of a prediction usage entry without loading prediction text. */
+export function readPredictionTurns(): Map<string, PredictionCounts> | undefined {
+	return readPredictions(db => {
+		const turns = new Map<string, PredictionCounts>();
+		for (const row of db
+			.query<PredictionCounts & { session_id: string; turn_id: string }, []>(`
+SELECT o.session_id, o.turn_id, count(*) AS offered, count(a.offer_id) AS accepted
+FROM composer_prediction_offers o LEFT JOIN composer_prediction_accepts a ON a.offer_id = o.id
+GROUP BY o.session_id, o.turn_id
+		`)
+			.iterate()) {
+			turns.set(`${row.session_id}:${row.turn_id}`, row);
 		}
-	}
-	return { offered: 0, accepted: 0 };
+		return turns;
+	});
 }
 
 /** One journaled idle recap. */

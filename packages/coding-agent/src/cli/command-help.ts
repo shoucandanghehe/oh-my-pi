@@ -208,7 +208,7 @@ export const spotHelp = {
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;
 
 export const statsHelp = {
-	description: "View usage statistics and composer prediction acceptance",
+	description: "View usage statistics, audit local sessions or report composer prediction acceptance",
 } satisfies CommandMetadata;
 
 export const streamHelp = {
