@@ -49,6 +49,24 @@ The dashboard answers to its `--host` name, IP addresses, `localhost`, single-la
 OMP_STATS_ALLOWED_HOSTS=stats.example.com,*.trycloudflare.com omp stats --host 0.0.0.0
 ```
 
+### Runtime audit
+
+```bash
+omp stats audit --since 7d
+omp stats audit --since 2026-12-12 --until 2026-12-15 --json
+```
+
+The audit reads this profile's local uncompressed session journals and prediction index. It runs offline, without starting a dashboard or calling a model. Bounds use journal timestamps: start inclusive, end exclusive. Both accept ages (`90m`, `36h`, `7d`, `2w`) or ISO dates and times. Dates start at local midnight. Defaults: seven days ago through now.
+
+- `main`, `subagent` and `advisor` count conversational attempts separately. `background` groups off-transcript calls by purpose across all three. Costs are recorded API-equivalent dollars; `unpriced` counts missing prices. `cohorts` splits main requests by writer version, provider/model, session effort and prompt size. `peakContext` counts input, cache reads and cache writes.
+- `turns` follows user prompts through the journal's parent links. It includes turns with main requests in the window and counts only activity inside it. A batch is one response with tool calls. Turn cost combines main and linked background usage in the main journal; child sessions are reported separately. Unpriced turns stay out of cost quantiles. The busiest tenth is ranked by batch count among turns using tools.
+- `predictions` joins each successful prediction to logged alternatives by session and parent entry. `accepted` counts explicit insertions, `offered` counts logged alternatives. Costs include attempts with no offer. An empty denominator gives `null`. `predictionIndex` indicates whether offer records were available.
+- `waits` separates settled jobs, interrupts, elapsed windows and other returns. Older running-only job snapshots are counted as elapsed. A silent repeat is a lone `wait` with no visible reply immediately after an interrupt carrying only output notifications. Its cost and duration measure the model decision.
+- `tools` counts exact retries after failure or partial success in the same turn, ignoring intent. Tool text uses `o200k_base`. `residency` sums those tokens once per later main request through the next compaction or reset. This estimates exposure before provider-side filtering.
+- `compactions` compares ten tool batches on each side within the same turn. Revisits count previously read paths ignoring line selectors. `leadingReadBatches` measures consecutive batches containing reads immediately after compaction.
+
+For multiple machines, sum counts and costs over disjoint histories. Pool `turns.samples` and recompute quantiles; per-machine percentiles cannot be averaged. Samples use the turn's first observed request to label version, model and effort. Reports omit messages, tool arguments, outputs and prediction text.
+
 ### Programmatic
 
 ```typescript
