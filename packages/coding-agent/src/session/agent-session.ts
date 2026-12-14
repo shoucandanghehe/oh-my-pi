@@ -473,7 +473,7 @@ import { renderAttachmentSourceNotice, renderAudioAttachmentSourceNotice } from 
 import { imageAttachmentSource, tagImageAttachmentSource } from "../utils/image-source";
 import { persistSessionMediaFile, resolveSessionMediaPath } from "../utils/media-file";
 import { inlineDataUrlLength } from "../utils/audio";
-import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from "../tools/output-meta-format";
+import { formatArtifactErrorNotice, stripOutputNotice } from "../tools/output-meta-format";
 import { truncateMiddle } from "../tools/streaming-output";
 import {
 	ASYNC_INLINE_RESULT_MAX_CHARS,
@@ -5138,7 +5138,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		epoch: number,
 		checkSuppressed = true,
 	): Promise<AsyncResultEntry | undefined> {
-		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
+		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails);
 		if (this.#isDisposed) return;
 		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
 			throw new Error(CLOSED_ASYNC_DELIVERY);
@@ -5343,28 +5343,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	async #formatAsyncResultForFollowUp(result: string, meta?: OutputMeta): Promise<string> {
+	async #formatAsyncResultForFollowUp(result: string, details?: AsyncJob["latestDetails"]): Promise<string> {
 		if (result.length <= ASYNC_INLINE_RESULT_MAX_CHARS) {
 			return result;
 		}
 		// Strip the already-rendered source notice before taking the smaller preview,
 		// then retain its capture warning once even when the original footer is elided.
+		const meta = details?.meta;
 		const body = meta?.artifactError ? stripOutputNotice(result, meta).trimEnd() : result;
-		const preview = `${body.slice(0, ASYNC_PREVIEW_MAX_CHARS)}\n\n[Output truncated. Showing first ${ASYNC_PREVIEW_MAX_CHARS.toLocaleString()} characters.]`;
-		if (meta?.artifactError) return `${preview}\n[${formatArtifactErrorNotice(meta.artifactError)}]`;
-		// The producing tool's output sink already mirrored the raw stream to an
-		// artifact; `result` is its elided inline body, so link the raw capture.
-		// The capture lacks notices the tool appended after the stream (exit code,
-		// wall time, timeout), so the preview keeps `result`'s tail as well.
 		const rawArtifactId =
 			meta?.truncation?.artifactId ?? meta?.limits?.columnTruncated?.artifactId ?? meta?.minimized?.artifactId;
-		if (rawArtifactId) {
-			const headTail = truncateMiddle(result, {
-				maxBytes: ASYNC_PREVIEW_MAX_CHARS,
-				maxHeadBytes: ASYNC_PREVIEW_MAX_CHARS - ASYNC_PREVIEW_TAIL_CHARS,
-			}).content;
-			return `${headTail}\nFull output: ${spillUrl(rawArtifactId)}`;
-		}
+		// A raw capture omits the exit notices, and a foreground preview may already
+		// cover the entire head. Keep the outcome in either case.
+		const preview =
+			rawArtifactId || details?.foregroundPreview
+				? truncateMiddle(body, {
+						maxBytes: ASYNC_PREVIEW_MAX_CHARS,
+						maxHeadBytes: ASYNC_PREVIEW_MAX_CHARS - ASYNC_PREVIEW_TAIL_CHARS,
+					}).content
+				: `${body.slice(0, ASYNC_PREVIEW_MAX_CHARS)}\n\n[Output truncated. Showing first ${ASYNC_PREVIEW_MAX_CHARS.toLocaleString()} characters.]`;
+		if (meta?.artifactError) return `${preview}\n[${formatArtifactErrorNotice(meta.artifactError)}]`;
+		if (rawArtifactId) return `${preview}\nFull output: ${spillUrl(rawArtifactId)}`;
 		try {
 			const { path: artifactPath, id: artifactId } = await this.sessionManager.allocateArtifactPath();
 			if (artifactPath && artifactId) {

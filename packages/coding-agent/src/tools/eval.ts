@@ -8,7 +8,7 @@ import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
-import { LineJournal, runJobOutputs } from "../async/job-output";
+import { type ForegroundPreview, LineJournal, runJobOutputs } from "../async/job-output";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import type { EvalDisplayOutput } from "../eval/types";
@@ -457,6 +457,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let latestText = notice ?? "";
 		let latestDetails: EvalToolDetails | undefined;
 		let backgrounded = false;
+		let foregroundPreview: ForegroundPreview | undefined;
 		const completion = Promise.withResolvers<ManagedEvalJobCompletion>();
 		const journal = new LineJournal();
 
@@ -491,7 +492,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					// An errored cell re-enters the failure path so the job manager records it as failed.
 					if (result.isError === true) throw new ToolError(finalText || "Eval cell failed");
 					showJobFrame(finalText, result.details, "completed");
-					await reportProgress(finalText, { ...result.details, async: asyncState("completed") });
+					await reportProgress(finalText, {
+						...result.details,
+						async: asyncState("completed"),
+						foregroundPreview,
+					});
 					return finalText;
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
@@ -508,7 +513,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					latestDetails = failedDetails;
 					completion.resolve({ kind: "failed", error });
 					showJobFrame(message, failedDetails, runSignal.aborted ? "cancelled" : "failed");
-					await reportProgress(message, { ...failedDetails, async: asyncState("failed") });
+					await reportProgress(message, { ...failedDetails, async: asyncState("failed"), foregroundPreview });
 					throw error;
 				} finally {
 					journal.end();
@@ -553,6 +558,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				}
 		}
 		backgrounded = true;
+		const chars = latestText.trimEnd().length;
+		if (chars) foregroundPreview = { toolCallId, chars };
 		autoBgManager.backgroundJob(jobId, { foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested });
 		// "steer": a queued message arrived mid-wait; background the cell so it injects promptly.
 		return backgroundStartResult(waitResult.kind === "steer" || detachRequested ? "incoming message" : undefined);

@@ -710,6 +710,37 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(delivered).not.toContain("Output truncated");
 	});
 
+	it("keeps the outcome of a long auto-delivery when the foreground already showed its head", async () => {
+		const { manager } = await startSession({ agentId: "Builder" });
+		const head = `Starting build\n${"compiling dependency\n".repeat(800)}`;
+		manager.register(
+			"bash",
+			"build",
+			async ({ reportProgress }) => {
+				await reportProgress(head, { foregroundPreview: { toolCallId: "build-call", chars: head.length } });
+				return `${head}Finished build\n[exit code 0]`;
+			},
+			{ ownerId: "Builder" },
+		);
+		await settleOwnedJobs(manager);
+		const [message] = asyncResultMessages();
+		const replay = convertToLlm([
+			{
+				role: "toolResult",
+				toolName: "bash",
+				toolCallId: "build-call",
+				content: [{ type: "text", text: head }],
+				isError: false,
+				timestamp: 1,
+			},
+			message,
+		]);
+		const projected = textOf(replay[1].content);
+		expect(projected).toContain("Finished build\n[exit code 0]");
+		expect(projected).not.toContain("Starting build");
+		expect(textOf(convertToLlm([message])[0].content)).toContain("Starting build");
+	});
+
 	it("does not spill an incomplete background capture as full output during follow-up delivery", async () => {
 		const sessionManager = SessionManager.inMemory();
 		const allocate = vi.spyOn(sessionManager, "allocateArtifactPath");

@@ -11,6 +11,7 @@
  */
 import { prompt } from "@oh-my-pi/pi-utils";
 import { unseenTerminalOutput } from "../async/wait-output";
+import { type PreviewedJobOutput, previewedJobOutput } from "../async/job-output";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
@@ -22,7 +23,7 @@ import {
 	type NormalizedCustomMessagePayload,
 	TAN_RESULT_MESSAGE_TYPE,
 	type TanResultDetails,
-} from "./messages";
+} from "./transcript/messages";
 import type { OutputMeta } from "../tools/output-meta-format";
 import { truncateMiddle } from "../tools/streaming-output";
 
@@ -78,6 +79,7 @@ type AsyncResultJobDetails = {
 
 export type AsyncResultDetails = {
 	jobs: AsyncResultJobDetails[];
+	previewedOutputs?: PreviewedJobOutput[];
 	meta?: OutputMeta;
 };
 
@@ -257,6 +259,10 @@ export function buildAsyncResultBatchMessage(
 		multiple: jobs.length > 1,
 		jobs,
 	});
+	for (const [index, job] of jobs.entries()) {
+		const span = previewedJobOutput(text, job.result, entries[index].job?.latestDetails);
+		if (span) (details.previewedOutputs ??= []).push(span);
+	}
 	const images = entries.flatMap(entry => entry.job?.latestDetails?.images ?? []);
 	return {
 		role: "custom",
