@@ -44,7 +44,11 @@ import { throwIfAborted } from "./tool-errors";
 
 import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
 
-const waitSchema = type({});
+const waitSchema = type({
+	"untilEvent?": type("boolean").describe(
+		"Skip idle snapshots for this job/service wait; results, notify and messages still wake you.",
+	),
+});
 /**
  * Windows (ms) a blocking wait gives its first wake before it returns with
  * nothing new under `wait.idleTimeout: ladder` (the default; a job or service
@@ -471,7 +475,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 
 	async execute(
 		_toolCallId: string,
-		_params: typeof waitSchema.infer,
+		params: typeof waitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<CoordinationDetails>,
 		context?: AgentToolContext,
@@ -616,6 +620,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			manager,
 			messaging,
 			serviceRunning,
+			untilEvent: params.untilEvent,
 			idle,
 			signal,
 			onUpdate,
@@ -636,6 +641,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		manager: AsyncJobManagerApi | undefined;
 		messaging: WaitMessaging | undefined;
 		serviceRunning: boolean;
+		untilEvent?: boolean;
 		idle: IdleStreak | undefined;
 		signal: AbortSignal | undefined;
 		onUpdate: AgentToolUpdateCallback<CoordinationDetails> | undefined;
@@ -670,7 +676,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			});
 		manager?.watchJobs(watchedIds);
 		const replyWait = messaging !== undefined && waited.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, waited);
+		const span = args.untilEvent && !replyWait ? undefined : this.#idleSpan(replyWait, streak, waited);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
@@ -998,6 +1004,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	): AgentToolResult<CoordinationDetails> {
 		const waitedMs = (streak?.waitedMs ?? 0) + elapsedMs;
 		this.#idle = { endedAt: Date.now(), waitedMs };
+		if (result.details) result.details.elapsed = true;
 		if (span.kind !== "long" || !streak || !result.useless) return result;
 		const notice = prompt.render(this.#assignmentWait ? waitIdleForkTemplate : waitIdleTemplate, {
 			waited: formatDuration(waitedMs),
