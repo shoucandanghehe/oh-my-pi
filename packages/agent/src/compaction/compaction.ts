@@ -74,6 +74,8 @@ import { NativeCompactionError } from "./errors";
 import {
 	type ConvertToLlm,
 	createCompactionSummaryMessage,
+	createCustomMessage,
+	type CustomMessage,
 	defaultConvertToLlm,
 	getMessageFromEntry,
 } from "./messages";
@@ -114,6 +116,16 @@ import {
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
+	/** Frozen at commit, after the provider snapshot and any messages it didn't cover. */
+	workState?: string;
+}
+
+/** Only the selected native boundary owns this note. It never becomes a new prompt in the journal. */
+export function compactionWorkMessage(entry: CompactionEntry): CustomMessage | undefined {
+	if (entry.fromExtension || !entry.preserveData?.openaiRemoteCompaction) return;
+	const text = (entry.details as CompactionDetails | undefined)?.workState;
+	if (typeof text !== "string" || !text) return;
+	return createCustomMessage("compaction-work-state", text, false, undefined, entry.timestamp, "agent");
 }
 
 /**
@@ -1676,9 +1688,12 @@ function prepareCompactionUnlabeled(
 	// and all three output regions share one sequence without journal metadata.
 	const compactionEntries: SessionEntry[] = [];
 	const compactionMessages: AgentMessage[] = [];
+	// Match the live prefix on the next native request, including the note after the replayed interval.
+	const work = previousCompaction && compactionWorkMessage(previousCompaction);
+	if (work) boundaryStart = Math.min(boundaryStart, prevCompactionIndex);
 	for (let i = boundaryStart; i < pathEntries.length; i++) {
 		const entry = pathEntries[i];
-		const message = getMessageFromEntry(entry);
+		const message = entry === previousCompaction ? work : getMessageFromEntry(entry);
 		if (!message) continue;
 		compactionEntries.push(entry);
 		compactionMessages.push(message);

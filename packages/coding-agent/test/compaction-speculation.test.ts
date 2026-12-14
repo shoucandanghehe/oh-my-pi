@@ -1,4 +1,7 @@
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import * as path from "node:path";
+import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
@@ -83,6 +86,7 @@ describe("async speculative compaction", () => {
 	} & Partial<
 		Pick<
 			SessionMaintenanceHost,
+			| "runningJobs"
 			| "obfuscatePreparationForProvider"
 			| "convertToLlmForSideRequest"
 			| "persistTurnMessagesForMidRunCompaction"
@@ -120,6 +124,7 @@ describe("async speculative compaction", () => {
 			providerSessionState: new Map(),
 			model: () => model,
 			promptGeneration: () => 0,
+			runningJobs: () => [],
 			hasExperimentalContextRolloverTools: () => recoveryTools,
 			queueExperimentalContextNotesReminder: () => events.push("notes-reminder"),
 			sessionId: () => sessionManager.getSessionId(),
@@ -427,6 +432,146 @@ describe("async speculative compaction", () => {
 		const cleared = prepare();
 		expect(cleared.preparation.previousPreserveData).toBeUndefined();
 		expect(cleared.all).toEqual(fresh);
+	});
+
+	it("replays settled Codex work after the uncovered interval exactly once across resume and branch changes", async () => {
+		using dir = TempDir.createSync("omp-compact-work-");
+		sessionManager = SessionManager.create(dir.path(), dir.join("sessions"));
+		useModel("openai-codex", "gpt-5.6-sol");
+		appendSummarizableConversation();
+		const running = [{ type: "bash" as const, id: "build-2" }];
+		maintenance = createMaintenance({ methodOrder: ["remote"], runningJobs: () => running });
+		const call = (
+			id: string,
+			name: string,
+			args: Record<string, unknown>,
+			details: unknown,
+			text: string,
+			isError = false,
+		) => {
+			sessionManager.appendMessage({
+				...assistantMessage("", model),
+				content: [{ type: "toolCall", id, name, arguments: args }],
+				stopReason: "toolUse",
+			});
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: name,
+				content: [{ type: "text", text }],
+				details,
+				isError,
+				timestamp: Date.now(),
+			});
+		};
+		call("r", "read", { path: "a.ts:1-4" }, {}, "old contents");
+		const changes = Array.from({ length: 12 }, (_, i) => ({ tool: "write", args: { path: `out/${i}.ts` } }));
+		call("b", "bash", { command: "bun test sample.ts" }, { exitCode: 0, changes }, "private test output");
+		call(
+			"e",
+			"edit",
+			{ input: "@@:open a.ts\n@@:find\nold\n@@:rep\nnew" },
+			{
+				path: path.join(dir.path(), "a.ts"),
+				status: "partial",
+				firstChangedLine: 3,
+			},
+			"changed a",
+			true,
+		);
+		call("ex", "edit", { input: "@@:open x.ts" }, { path: "x.ts", status: "success" }, "changed x");
+		sessionManager.appendMessage(assistantMessage("continuing", model));
+		const before = sessionManager.getLeafId()!;
+		const native = { type: "compaction", encrypted_content: "opaque-marker" };
+		const compact = stubCompact(() => ({
+			preserveData: {
+				openaiRemoteCompaction: { version: "v2", provider: model.provider, replacementHistory: [native] },
+			},
+		}));
+		await arm();
+		call("rx", "read", { path: "x.ts:1-5" }, {}, "tail-marker");
+		call("edit-tail", "edit", { input: "@@:open tail.ts" }, { path: "tail.ts", status: "success" }, "edited tail");
+		call(
+			"todo",
+			"todo",
+			{ op: "init" },
+			{
+				op: "init",
+				phases: [
+					{
+						name: "Phase",
+						tasks: [
+							{ content: "pending-marker", status: "pending" },
+							{ content: "active-marker", status: "in_progress" },
+							{ content: "done-marker", status: "completed" },
+						],
+					},
+				],
+			},
+			"updated list",
+		);
+		await runThreshold();
+		expect(compact).toHaveBeenCalledTimes(1);
+		expect(snapcompactModule.computeFileLists(compact.mock.calls[0][0].fileOps)).toMatchObject({
+			modifiedFiles: ["a.ts", "x.ts"],
+			readFiles: [],
+		});
+		const after = sessionManager.getLeafId()!;
+		expect(after).toBe(lastCompaction()!.id);
+		const wire = async (messages: AgentMessage[]) => {
+			if (model.api !== "openai-codex-responses") throw new Error("Expected Codex Responses");
+			const body = await buildTransformedCodexRequestBody(
+				model as Model<"openai-codex-responses">,
+				{ messages: convertToLlm(messages, model) },
+				undefined,
+			);
+			return body.input;
+		};
+		const live = await wire(agent.state.messages);
+		const json = JSON.stringify(live);
+		expect(live?.[0]).toEqual(native);
+		expect(json.match(/tail-marker/g)).toHaveLength(1);
+		expect(json.match(/active-marker/g)).toHaveLength(1);
+		const note = agent.state.messages.at(-1);
+		if (note?.role !== "custom" || typeof note.content !== "string") throw new Error("Missing work snapshot");
+		expect(note.content).toContain("a.ts");
+		expect(note.content).toContain(":3");
+		expect(note.content).toContain("partial");
+		expect(note.content).toContain("out/11.ts");
+		expect(note.content).not.toContain("out/0.ts");
+		expect(note.content).toContain("pending-marker");
+		expect(note.content).toContain("build-2");
+		expect(note.content).toMatch(/bun test sample.ts.*exit 0.*recheck/);
+		expect(note.content).not.toMatch(/done-marker|tail\.ts|x\.ts|private test output/);
+		const file = sessionManager.getSessionFile()!;
+		await sessionManager.close();
+		running.length = 0;
+		const reopened = await SessionManager.open(file, dir.join("sessions"));
+		try {
+			expect(await wire(reopened.buildSessionContext({ model }).messages)).toEqual(live);
+			reopened.appendMessage(userMessage("after"));
+			const next = compactionModule.prepareCompaction(
+				reopened.getModelBranch(),
+				{
+					...compactionModule.DEFAULT_COMPACTION_SETTINGS,
+					keepRecentTokens: 1,
+					remoteEnabled: true,
+				},
+				model,
+			)!;
+			expect(
+				[...next.messagesToSummarize, ...next.turnPrefixMessages, ...next.recentMessages].filter(
+					m => m.role === "custom" && m.content === note.content,
+				),
+			).toHaveLength(1);
+			reopened.branch(before);
+			expect(JSON.stringify(reopened.buildSessionContext({ model }).messages)).not.toContain("active-marker");
+			reopened.branch(after);
+			reopened.appendResetBoundary();
+			expect(reopened.buildSessionContext({ model }).messages).toEqual([]);
+		} finally {
+			await reopened.close();
+		}
 	});
 
 	it("routes speculative compaction through the session secret boundary", async () => {
