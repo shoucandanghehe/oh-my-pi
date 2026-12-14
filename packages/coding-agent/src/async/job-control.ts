@@ -8,6 +8,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { raceJobSettlement } from "./auto-background";
 import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
+import { previewedJobOutput } from "./job-output";
 
 import {
 	type AsyncJob,
@@ -541,6 +542,7 @@ export function buildJobResult(
 	const completed = jobResults.filter(j => j.status !== "running" && !killedIds.has(j.id));
 
 	const lines: string[] = [];
+	const previews: { body?: string; details: AsyncJobDetails }[] = [];
 
 	const describeSettled = (j: JobSnapshot): void => {
 		if (j.intent) lines.push(`Intent: ${j.intent}`);
@@ -572,6 +574,9 @@ export function buildJobResult(
 			lines.push(`Error: ${j.errorText}`);
 		}
 		const job = manager.getJob(j.id);
+		if (job?.latestDetails?.foregroundPreview) {
+			previews.push({ body: j.resultText ?? j.errorText, details: job.latestDetails });
+		}
 		const terminal =
 			job && !alreadyConsumed.has(j.id) && unseenTerminalOutput(job, session.getAgentId?.() ?? "", manager);
 		if (terminal) lines.push(terminal);
@@ -665,6 +670,7 @@ export function buildJobResult(
 		lines.push("No background jobs.");
 	}
 
+	const text = lines.join("\n").trimEnd();
 	const details: CoordinationDetails = {
 		op,
 		// The report is complete even when an individual job's raw capture failed.
@@ -676,12 +682,13 @@ export function buildJobResult(
 		...(cancelOutcomes.length ? { cancelled: cancelOutcomes.map(({ id, status }) => ({ id, status })) } : {}),
 		...(agents.length ? { agents } : {}),
 	};
+	for (const preview of previews) {
+		const span = previewedJobOutput(text, preview.body, preview.details);
+		if (span) (details.previewedOutputs ??= []).push(span);
+	}
 	return {
 		// This report replaces the jobs' own deliveries, so it carries their images too.
-		content: [
-			{ type: "text", text: lines.join("\n").trimEnd() },
-			...reads.flatMap(job => (completed.includes(job.snapshot) ? job.images : [])),
-		],
+		content: [{ type: "text", text }, ...reads.flatMap(job => (completed.includes(job.snapshot) ? job.images : []))],
 		details,
 		// A wait where everything is still running carries no new information
 		// once a later wait exists — same predicate the TUI uses to displace

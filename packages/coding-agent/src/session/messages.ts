@@ -103,6 +103,9 @@ export {
 
 import { formatExitCodeNotice } from "../tools/details/bash";
 import type { ReadToolDetails } from "../tools/details/read";
+import type { CoordinationDetails } from "../tools/details/wait";
+import { ASYNC_RESULT_MESSAGE_TYPE, type AsyncResultDetails } from "./async-job-delivery";
+import { escapeHarnessTags } from "./harness-tags";
 import { formatOutputNotice } from "../tools/output-meta-format";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 
@@ -1604,6 +1607,22 @@ function projectUserVideoReferences(
 	});
 }
 
+/**
+ * The foreground shows raw output. A minimized completion may omit rows, so consume
+ * matching lines in order and stop at the first new one. A growing last line stays whole.
+ */
+function previewedPrefix(preview: string, result: string, minimized: boolean): number {
+	let offset = 0;
+	for (const line of preview.split("\n")) {
+		const end = offset + line.length;
+		if (result.startsWith(line, offset) && (end === result.length || result[end] === "\n")) {
+			if (end === result.length) return end;
+			offset = end + 1;
+		} else if (!minimized) break;
+	}
+	return offset;
+}
+
 function convertMessageAt(
 	messages: AgentMessage[],
 	index: number,
@@ -1628,6 +1647,39 @@ function convertMessageAt(
 			];
 		}
 		return fragment;
+	}
+	// Keep canonical results intact for proc://, the transcript and any branch
+	// where the preview has been compacted away. Job names can be reused.
+	const pushed = m.role === "custom" && m.customType === ASYNC_RESULT_MESSAGE_TYPE;
+	if (pushed || (m.role === "toolResult" && m.toolName === "wait")) {
+		const outputs = (m.details as AsyncResultDetails | CoordinationDetails | undefined)?.previewedOutputs;
+		const fragment = convert(m, false);
+		const [message] = fragment;
+		if (!outputs || (message?.role !== "toolResult" && message?.role !== "developer")) return fragment;
+		const { content } = message;
+		if (typeof content === "string" || content[0]?.type !== "text") return fragment;
+		const text = content[0].text;
+		let projected = text;
+		// Work from the last job back so shortening one body leaves earlier offsets intact.
+		for (let i = outputs.length - 1; i >= 0; i--) {
+			const { toolCallId, chars, start, end, minimized } = outputs[i];
+			for (let j = index - 1; j >= 0; j--) {
+				const prior = messages[j];
+				if (prior.role !== "toolResult" || prior.toolCallId !== toolCallId) continue;
+				const block = prior.content[0];
+				if (prior.prunedAt !== undefined || prior.collapsedAt !== undefined || block?.type !== "text") break;
+				const preview = block.text.slice(0, chars);
+				const count = previewedPrefix(
+					pushed ? escapeHarnessTags(preview) : preview,
+					text.slice(start, end),
+					!!minimized,
+				);
+				if (count) projected = `${projected.slice(0, start)}[continued]\n${projected.slice(start + count)}`;
+				break;
+			}
+		}
+		if (projected === text) return fragment;
+		return [{ ...message, content: [{ ...content[0], text: projected }, ...content.slice(1)] }, ...fragment.slice(1)];
 	}
 	if (
 		m.role === "toolResult" &&

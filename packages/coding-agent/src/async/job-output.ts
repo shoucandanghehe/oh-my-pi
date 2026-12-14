@@ -1,7 +1,34 @@
 import type { PipeStreamInfo, PipeStreams, Shell } from "@oh-my-pi/pi-natives";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "../utils/text-width";
-import type { AsyncJob } from "./job-manager";
+import type { AsyncJob, AsyncJobDetails } from "./job-manager";
+
+/** The call that showed the foreground preview and its length before the handoff notices. */
+export interface ForegroundPreview {
+	toolCallId: string;
+	chars: number;
+}
+
+/** Coordinates in the delivered text, never a second copy of a job's output. */
+export interface PreviewedJobOutput extends ForegroundPreview {
+	start: number;
+	end: number;
+	minimized?: true;
+}
+
+/** Bind a preview to its own result in a wait report or an escaped async notice. */
+export function previewedJobOutput(
+	report: string,
+	body: string | undefined,
+	details: AsyncJobDetails | undefined,
+): PreviewedJobOutput | undefined {
+	const preview = details?.foregroundPreview;
+	if (!preview || !body || details.meta?.truncation?.direction === "tail") return undefined;
+	const start = report.indexOf(body);
+	// Identical payloads in a batch cannot safely be assigned to a particular call.
+	if (start < 0 || report.indexOf(body, start + 1) !== -1) return undefined;
+	return { ...preview, start, end: start + body.length, ...(details.meta?.minimized && { minimized: true }) };
+}
 
 export type JobOutputKind = "output" | "pipe" | "file";
 
