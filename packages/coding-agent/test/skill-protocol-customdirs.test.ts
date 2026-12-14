@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildSkillPromptMessage,
@@ -11,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
+import { convertMessagesForContextView, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -85,6 +87,46 @@ describe("skill:// resolution honors skills.customDirectories (#7190)", () => {
 		expect(tail).not.toContain("body-25");
 		for (let n = 26; n <= 30; n++) expect(tail).toContain(`body-${n}`);
 		expect(tail).not.toContain("custom skill.");
+	});
+
+	it("reuses only an unchanged skill still in the replay prefix, preserving full read results", async () => {
+		await writeSkill(root, "build", "Use target alpha.");
+		await activate([root]);
+		const read = reader();
+		const history: ToolResultMessage[] = [];
+		async function append(selector = "") {
+			const result = await read(`skill://build${selector}`);
+			const toolCallId = `read-${history.length}`;
+			history.push({
+				role: "toolResult",
+				toolName: "read",
+				toolCallId,
+				isError: false,
+				timestamp: history.length,
+				content: result.content,
+				details: result.details,
+			});
+			const last = convertToLlm(history).at(-1);
+			if (last?.role !== "toolResult" || last.toolCallId !== toolCallId) throw new Error("Lost read result");
+			return text(last);
+		}
+
+		expect(await append()).toContain("target alpha");
+		expect(await append()).not.toContain("target alpha");
+		expect(text(history[1])).toContain("target alpha");
+		expect(await append(":raw")).toContain("target alpha");
+		expect(await append(":-1")).toContain("target alpha");
+		await writeSkill(root, "build", "Use target bravo.");
+		expect(await append()).toContain("target bravo");
+		expect(await append()).not.toContain("target bravo");
+		expect(convertMessagesForContextView(history).map(row => row.message)).toEqual(convertToLlm(history));
+
+		// Both messages have already participated in a cached conversion. Removing the
+		// first copy, or pruning it in the retained prefix, makes the next copy essential.
+		const [first, second] = history;
+		for (const tail of [[second], [{ ...first, collapsedAt: 1 }, second], [{ ...first, prunedAt: 1 }, second]]) {
+			expect(convertToLlm(tail).at(-1)?.content).toEqual(second.content);
+		}
 	});
 
 	it("exposes the file location for a helper in another plugin (#8740)", async () => {
