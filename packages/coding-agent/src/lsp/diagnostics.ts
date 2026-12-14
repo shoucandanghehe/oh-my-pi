@@ -32,7 +32,7 @@ import {
 	formatDiagnosticsSummary,
 	formatLocation,
 	mergeDiagnosticLists,
-	readLocationContext,
+	readLocationLines,
 	uniqueSortedDiagnostics,
 } from "./utils";
 import { fileToUri, uriToFile } from "./uri";
@@ -196,17 +196,48 @@ export function normalizeLocationResult(
 	});
 }
 
-export async function formatLocationWithContext(location: Location, cwd: string): Promise<string> {
-	const header = `  ${formatLocation(location, cwd)}`;
-	const context = await readLocationContext(
-		uriToFile(location.uri),
-		location.range.start.line + 1,
-		LOCATION_CONTEXT_LINES,
-	);
-	if (context.length === 0) {
-		return header;
+/** Share each file's rows between the context windows and the off-target check, including hits past the context cap. */
+export async function formatLocationsWithContext(
+	locations: readonly Location[],
+	cwd: string,
+	symbolName?: string,
+	limit = locations.length,
+): Promise<{ text: string; misses: Location[] }> {
+	const pattern = symbolName ? new RegExp(`(?<![\\w$])${RegExp.escape(symbolName)}(?![\\w$])`) : undefined;
+	const misses: Location[] = [];
+	const lines: string[] = [];
+	const byFile = Map.groupBy(locations.keys(), index => uriToFile(locations[index].uri));
+	for (const [file, indices] of byFile) {
+		// Group only the already-selected hits. A server can return files interleaved
+		// or in reverse line order; neither affects which hits get context.
+		if (!pattern && indices[0] >= limit) continue;
+		const source = await readLocationLines(file);
+		const shown: Location[] = [];
+		for (const index of indices) {
+			const location = locations[index];
+			if (index < limit) shown.push(location);
+			const line = source[location.range.start.line];
+			if (pattern && line !== undefined && !pattern.test(line)) misses.push(location);
+		}
+		shown.sort((a, b) => comparePosition(a.range.start, b.range.start));
+		for (let i = 0; i < shown.length;) {
+			const start = Math.max(0, shown[i].range.start.line - LOCATION_CONTEXT_LINES);
+			let end: number;
+			do {
+				const location = shown[i++];
+				lines.push(`  ${formatLocation(location, cwd)}`);
+				end = location.range.start.line + LOCATION_CONTEXT_LINES;
+			} while (i < shown.length && shown[i].range.start.line - LOCATION_CONTEXT_LINES <= end);
+			for (let row = start; row <= end && row < source.length; row++) {
+				lines.push(`    ${row + 1}: ${source[row]}`);
+			}
+		}
 	}
-	return `${header}\n${context.map(lineText => `    ${lineText}`).join("\n")}`;
+	if (locations.length > limit) {
+		lines.push(`  ... ${locations.length - limit} additional reference(s) shown without context`);
+		for (let i = limit; i < locations.length; i++) lines.push(`  ${formatLocation(locations[i], cwd)}`);
+	}
+	return { text: lines.join("\n"), misses };
 }
 
 interface WaitForDiagnosticsOptions {

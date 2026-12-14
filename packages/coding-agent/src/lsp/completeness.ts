@@ -10,15 +10,10 @@ import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { foreignCheckout, realPathOf } from "./client";
 import type { Location, LspClient } from "./types";
 import { uriToFile } from "./uri";
-import { readLocationContext } from "./utils";
 
 const TEXT_CHECK_MAX_MATCHES = 2_000;
 const TEXT_CHECK_TIMEOUT_MS = 3_000;
 const EXAMPLE_LIMIT = 5;
-
-function wordPattern(name: string): RegExp {
-	return new RegExp(`(?<![\\w$])${RegExp.escape(name)}(?![\\w$])`);
-}
 
 /**
  * Whole-word occurrences of `name` with `filePath`'s extension that no location
@@ -80,19 +75,4 @@ export async function missingOccurrencesNote(
 		.map(match => `${formatPathRelativeToCwd(path.resolve(root, match.path), cwd)}:${match.lineNumber}`)
 		.join(", ");
 	return `⚠ ${missing.length} textual occurrence(s) of ${name} in ${files} file(s) ${where} (comments and strings included; the server's index may be incomplete): ${examples}`;
-}
-
-/**
- * Locations whose line does not contain `name`: a server resolving the cursor
- * without full build context (clangd's fallback flags) can answer with the
- * enclosing namespace or an unrelated spot.
- */
-export async function locationsNotMentioning(locations: readonly Location[], name: string): Promise<Location[]> {
-	const pattern = wordPattern(name);
-	const misses: Location[] = [];
-	for (const location of locations) {
-		const [line] = await readLocationContext(uriToFile(location.uri), location.range.start.line + 1, 0);
-		if (line !== undefined && !pattern.test(line)) misses.push(location);
-	}
-	return misses;
 }

@@ -9,25 +9,57 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 function symbol(name: string, line: number, children?: DocumentSymbol[]): DocumentSymbol {
-	const range = { start: { line, character: 0 }, end: { line, character: 1 } };
+	const range = { start: { line, character: 0 }, end: { line, character: name.length } };
 	return { name, kind: 12, range, selectionRange: range, children };
 }
 
 test("formatMatchingDocumentSymbols keeps matching symbols with their container path", () => {
 	const tree = [symbol("Schema", 0, [symbol("isInt", 4), symbol("isString", 9)]), symbol("parseInt", 20)];
-	const lines = formatMatchingDocumentSymbols(tree, "isint");
+	const lines = formatMatchingDocumentSymbols(tree, "isint", "schema.ts");
 	expect(lines).toHaveLength(1);
 	expect(lines[0]).toContain("isInt");
 	expect(lines[0]).toContain("@ line 5 (in Schema)");
 });
 
-test("findSymbolInFile finds the Nth whole-word occurrence when no line is given", async () => {
+test("without declarations, repeated names need an explicit occurrence and a single use still resolves", async () => {
 	using temp = TempDir.createSync("omp-lsp-find-symbol-");
 	const file = temp.join("a.ts");
 	await Bun.write(file, "const targetValue = 1;\nfunction target() {}\ntarget();\n");
-	expect(await findSymbolInFile(file, "target")).toEqual({ line: 2, character: 9 });
+	expect(await findSymbolInFile(file, "targetValue")).toEqual({ line: 1, character: 6 });
+	await expect(findSymbolInFile(file, "target")).rejects.toThrow(/ambiguous.*2:10.*3:1/);
+	expect(await findSymbolInFile(file, "target#1")).toEqual({ line: 2, character: 9 });
 	expect(await findSymbolInFile(file, "target#2")).toEqual({ line: 3, character: 0 });
 	await expect(findSymbolInFile(file, "missing")).rejects.toThrow('Symbol "missing" not found');
+});
+
+test("a bare name resolves a private declaration after a call but cannot choose between public and private members", async () => {
+	using temp = TempDir.createSync("omp-lsp-private-");
+	const file = temp.join("queue.ts");
+	const queue = "class Queue {\nstart() { this.#flush(); }\n#flush() {}\n";
+	await Bun.write(file, `${queue}}`);
+	const privateMethod = symbol("#flush", 2);
+	expect(await findSymbolInFile(file, "flush", async () => [privateMethod])).toMatchObject({ line: 3, character: 1 });
+
+	await Bun.write(file, `${queue}flush() {}\n}`);
+	const publicMethod = symbol("flush", 3);
+	await expect(findSymbolInFile(file, "flush", async () => [privateMethod, publicMethod])).rejects.toThrow(
+		/ambiguous.*3:2.*4:1/,
+	);
+});
+
+test("flat symbol ranges can start on the declaration keyword and must belong to the requested file", async () => {
+	using temp = TempDir.createSync("omp-lsp-flat-symbol-");
+	const file = temp.join("a.ts");
+	await Bun.write(file, "// target\nconst target = 1;\n");
+	const location = (path: string, line: number) => ({
+		uri: Bun.pathToFileURL(path).href,
+		range: { start: { line, character: 0 }, end: { line, character: 18 } },
+	});
+	const match = await findSymbolInFile(file, "target", async () => [
+		{ name: "target", kind: 13, location: location(temp.join("b.ts"), 0) },
+		{ name: "target", kind: 13, location: location(file, 1) },
+	]);
+	expect(match).toMatchObject({ line: 2, character: 6 });
 });
 
 test("resolveDiagnosticTargets accepts a ;-separated list of paths and globs", async () => {

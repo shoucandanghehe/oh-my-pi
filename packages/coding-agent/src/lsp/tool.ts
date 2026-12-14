@@ -49,10 +49,10 @@ import {
 	workspaceDocumentPath,
 } from "./client";
 import { getLinterClient } from "./clients";
-import { locationsNotMentioning, missingOccurrencesNote } from "./completeness";
+import { missingOccurrencesNote } from "./completeness";
 import { configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
 import {
-	formatLocationWithContext,
+	formatLocationsWithContext,
 	hasRustWorkspaceAncestor,
 	isOnlyQueriedDeclaration,
 	MAX_GLOB_DIAGNOSTIC_TARGETS,
@@ -121,7 +121,6 @@ import {
 	readTextFromDisk,
 	resolveDiagnosticTargets,
 	resolveSymbolColumn,
-	symbolKindToIcon,
 	uniqueSortedDiagnostics,
 } from "./utils";
 import { formatGroupedDiagnosticMessages } from "../tools/output-meta-format";
@@ -368,15 +367,13 @@ async function referencesInWorktree(
  * A note listing returned locations whose line does not mention the queried
  * symbol, with clangd's usual cause when it applies; empty when all do.
  */
-async function offTargetNote(
-	locations: readonly Location[],
+function offTargetNote(
+	misses: readonly Location[],
 	symbolName: string | undefined,
 	serverName: string,
 	cwd: string,
-): Promise<string> {
-	if (!symbolName) return "";
-	const misses = await locationsNotMentioning(locations, symbolName);
-	if (misses.length === 0) return "";
+): string {
+	if (!symbolName || misses.length === 0) return "";
 	const examples = misses
 		.slice(0, 3)
 		.map(location => formatLocation(location, cwd))
@@ -500,10 +497,17 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		// Diagnostics, hovers and renames see the files as the batch's earlier calls left them.
 		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
-		const { action, file, line, symbol, query, new_name, apply, timeout } = params;
-		if (this.session.lspReadOnly && !LSP_READONLY_ACTIONS.has(action)) {
-			throw new ToolError(`LSP action ${action} is disabled in this read-only session`);
+		if (this.session.lspReadOnly && !LSP_READONLY_ACTIONS.has(params.action)) {
+			throw new ToolError(`LSP action ${params.action} is disabled in this read-only session`);
 		}
+		const result = await this.#run(params, signal);
+		// The agent loop and mounted shell commands use isError, not the LSP-specific details.
+		if (result.details?.success === false) result.isError = true;
+		return result;
+	}
+
+	async #run(params: LspParams, callerSignal?: AbortSignal): Promise<AgentToolResult<LspToolDetails>> {
+		const { action, file, line, symbol, query, new_name, apply, timeout } = params;
 		const budget = resolveLspTimeouts(
 			timeout,
 			cfgLspRequestTimeout.get(this.session.settings),
@@ -512,8 +516,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		const timeoutSec = budget.call;
 		const waitMs = budget.wait * 1000;
 		const timeoutSignal = AbortSignal.timeout(timeoutSec * 1000);
-		const callerSignal = signal;
-		signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+		const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
 		throwIfAborted(signal);
 		/**
 		 * Rethrow an abort; return for any other error. A caller cancel stays a
@@ -1656,7 +1659,6 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// `symbol` explicitly so callers cannot accidentally trigger that fallback.
 			if (
 				targetFile &&
-				line !== undefined &&
 				!symbol &&
 				(action === "references" || action === "rename" || action === "definition") &&
 				isProjectAwareLspServer(serverConfig)
@@ -1666,15 +1668,24 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				);
 			}
 			const uri = targetFile ? fileToUri(targetFile) : "";
-			// A symbol without a line names its first (or #Nth) occurrence in the file.
+			const documentSymbols = () =>
+				sendRequest(client, "textDocument/documentSymbol", { textDocument: { uri } }, signal) as Promise<
+					(DocumentSymbol | SymbolInformation)[] | null
+				>;
 			const usesPosition = action !== "symbols" && action !== "reload";
+			const writesEdits = action === "rename" || (action === "code_actions" && apply === true);
 			const located =
 				usesPosition && targetFile && line === undefined && symbol
-					? await findSymbolInFile(targetFile, symbol)
+					? await findSymbolInFile(
+							targetFile,
+							symbol,
+							clientServes(client, ACTION_PROVIDERS.symbols) ? documentSymbols : undefined,
+						)
 					: undefined;
 			const resolvedLine = located?.line ?? line ?? 1;
 			const resolvedCharacter =
-				located?.character ?? (targetFile ? await resolveSymbolColumn(targetFile, resolvedLine, symbol) : 0);
+				located?.character ??
+				(usesPosition && targetFile ? await resolveSymbolColumn(targetFile, resolvedLine, symbol, writesEdits) : 0);
 			const position = { line: resolvedLine - 1, character: resolvedCharacter };
 			const symbolName = symbol ? parseSymbolSpec(symbol).symbol : undefined;
 
@@ -1697,7 +1708,6 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// before the request. An action that writes edits fails on an open file
 			// it cannot read; a read-only query closes that file and goes on.
 			if (isCrossFile) {
-				const writesEdits = action === "rename" || (action === "code_actions" && apply === true);
 				await reconcileOpenFilesFromDisk(client, signal, undefined, writesEdits ? "throw" : "close");
 			}
 
@@ -1724,11 +1734,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						useless = true;
 					} else {
 						answer = locations;
-						const lines = await Promise.all(
-							locations.map(location => formatLocationWithContext(location, this.session.cwd)),
-						);
-						output = `Found ${locations.length} definition(s):\n${lines.join("\n")}`;
-						output += await offTargetNote(locations, symbolName, serverName, this.session.cwd);
+						const { text, misses } = await formatLocationsWithContext(locations, this.session.cwd, symbolName);
+						output = `Found ${locations.length} definition(s):\n${text}`;
+						output += offTargetNote(misses, symbolName, serverName, this.session.cwd);
 					}
 					break;
 				}
@@ -1751,10 +1759,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						useless = true;
 					} else {
 						answer = locations;
-						const lines = await Promise.all(
-							locations.map(location => formatLocationWithContext(location, this.session.cwd)),
-						);
-						output = `Found ${locations.length} type definition(s):\n${lines.join("\n")}`;
+						const { text } = await formatLocationsWithContext(locations, this.session.cwd);
+						output = `Found ${locations.length} type definition(s):\n${text}`;
 					}
 					break;
 				}
@@ -1777,10 +1783,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						useless = true;
 					} else {
 						answer = locations;
-						const lines = await Promise.all(
-							locations.map(location => formatLocationWithContext(location, this.session.cwd)),
-						);
-						output = `Found ${locations.length} implementation(s):\n${lines.join("\n")}`;
+						const { text } = await formatLocationsWithContext(locations, this.session.cwd);
+						output = `Found ${locations.length} implementation(s):\n${text}`;
 					}
 					break;
 				}
@@ -1843,21 +1847,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						output = "No references found";
 					} else {
 						answer = result;
-						const contextualReferences = result.slice(0, REFERENCE_CONTEXT_LIMIT);
-						const plainReferences = result.slice(REFERENCE_CONTEXT_LIMIT);
-						const contextualLines = await Promise.all(
-							contextualReferences.map(location => formatLocationWithContext(location, this.session.cwd)),
+						const { text, misses } = await formatLocationsWithContext(
+							result,
+							this.session.cwd,
+							symbolName,
+							REFERENCE_CONTEXT_LIMIT,
 						);
-						const plainLines = plainReferences.map(location => `  ${formatLocation(location, this.session.cwd)}`);
-						const lines = plainLines.length
-							? [
-									...contextualLines,
-									`  ... ${plainLines.length} additional reference(s) shown without context`,
-									...plainLines,
-								]
-							: contextualLines;
-						output = `Found ${result.length} reference(s):\n${lines.join("\n")}`;
-						output += await offTargetNote(result, symbolName, serverName, this.session.cwd);
+						output = `Found ${result.length} reference(s):\n${text}`;
+						output += offTargetNote(misses, symbolName, serverName, this.session.cwd);
 					}
 					const missing =
 						symbolName && !params.all_worktrees
@@ -2024,47 +2021,22 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						output = "Error: file parameter required for document symbols";
 						break;
 					}
-					// File-based document symbols
-					const result = (await sendRequest(
-						client,
-						"textDocument/documentSymbol",
-						{
-							textDocument: { uri },
-						},
-						signal,
-					)) as (DocumentSymbol | SymbolInformation)[] | null;
+					const result = await documentSymbols();
 
 					if (!result || result.length === 0) {
 						output = "No symbols found";
 						useless = true;
 					} else {
 						const relPath = formatPathRelativeToCwd(targetFile, this.session.cwd);
-						const needle = query?.trim().toLowerCase();
-						let lines: string[];
-						if ("selectionRange" in result[0]) {
-							const symbols = result as DocumentSymbol[];
-							lines = needle
-								? formatMatchingDocumentSymbols(symbols, needle)
-								: symbols.flatMap(s => formatDocumentSymbol(s));
-						} else {
-							lines = (result as SymbolInformation[])
-								.filter(
-									s =>
-										!needle ||
-										s.name.toLowerCase().includes(needle) ||
-										(s.containerName ?? "").toLowerCase().includes(needle),
-								)
-								.map(s => {
-									const line = s.location.range.start.line + 1;
-									const icon = symbolKindToIcon(s.kind);
-									return `${icon} ${s.name} @ line ${line}`;
-								});
-						}
+						const needle = query?.trim();
+						const lines = needle
+							? formatMatchingDocumentSymbols(result, needle, relPath, params)
+							: result.flatMap(s => formatDocumentSymbol(s));
 						if (lines.length === 0) {
-							output = `No symbols matching "${query?.trim()}" in ${relPath}`;
+							output = `No symbols matching "${needle}" in ${relPath}`;
 							useless = true;
 						} else {
-							const matching = needle ? ` matching "${query?.trim()}"` : "";
+							const matching = needle ? ` matching "${needle}"` : "";
 							output = `Symbols${matching} in ${relPath}:\n${lines.join("\n")}`;
 						}
 					}

@@ -10,6 +10,7 @@ import {
 	type DiagnosticSeverity,
 	type DocumentSymbol,
 	type Location,
+	type Range,
 	type SymbolInformation,
 	type SymbolKind,
 	type WorkspaceEdit,
@@ -289,17 +290,19 @@ export function symbolKindToIcon(kind: SymbolKind): string {
 	return getSymbolKindIcons()[kind] ?? currentTheme().symbols.symbol("format.bullet");
 }
 
-/**
- * Format a document symbol with optional hierarchy.
- */
-export function formatDocumentSymbol(symbol: DocumentSymbol, indent = 0): string[] {
+type FileSymbol = DocumentSymbol | SymbolInformation;
+
+function documentSymbolLine(symbol: FileSymbol, indent: number): string {
 	const prefix = "  ".repeat(indent);
 	const icon = symbolKindToIcon(symbol.kind);
-	const line = symbol.selectionRange.start.line + 1;
-	const detail = symbol.detail ? ` ${symbol.detail}` : "";
-	const results = [`${prefix}${icon} ${symbol.name}${detail} @ line ${line}`];
+	const position = "location" in symbol ? symbol.location.range.start : symbol.selectionRange.start;
+	const detail = "detail" in symbol && symbol.detail ? ` ${symbol.detail}` : "";
+	return `${prefix}${icon} ${symbol.name}${detail} @ line ${position.line + 1}`;
+}
 
-	if (symbol.children) {
+export function formatDocumentSymbol(symbol: FileSymbol, indent = 0): string[] {
+	const results = [documentSymbolLine(symbol, indent)];
+	if ("children" in symbol && symbol.children) {
 		for (const child of symbol.children) {
 			results.push(...formatDocumentSymbol(child, indent + 1));
 		}
@@ -313,22 +316,48 @@ function navArrow(): string {
 	return currentTheme().symbols.symbol("nav.cursor");
 }
 
-/**
- * Document symbols whose name contains `query` (case-insensitive), each with its
- * subtree and, when nested, the path of its containers.
- */
-export function formatMatchingDocumentSymbols(symbols: DocumentSymbol[], query: string): string[] {
-	const needle = query.trim().toLowerCase();
+function readRange(file: string, { start, end }: Range): string {
+	// LSP ends are exclusive; read takes inclusive, one-based lines.
+	const first = start.line + 1;
+	const last = end.line + (end.character === 0 ? 0 : 1);
+	return `${file}:${first}${last > first ? `-${last}` : ""}`;
+}
+
+/** Select names across the whole file before expanding any matching container. */
+export function formatMatchingDocumentSymbols(
+	symbols: FileSymbol[],
+	query: string,
+	file: string,
+	{ fuzzy, full }: { fuzzy?: boolean; full?: boolean } = {},
+): string[] {
+	const exact = (symbol: FileSymbol): boolean =>
+		symbol.name === query || ("children" in symbol && !!symbol.children?.some(exact));
+	const partial = fuzzy || !symbols.some(exact);
+	const needle = query.toLowerCase();
 	const lines: string[] = [];
-	const visit = (symbol: DocumentSymbol, containers: string[]): void => {
-		if (symbol.name.toLowerCase().includes(needle)) {
-			const [head, ...rest] = formatDocumentSymbol(symbol);
-			lines.push(containers.length > 0 ? `${head} (in ${containers.join(".")})` : head!, ...rest);
+	const visit = (symbol: FileSymbol, container: string): void => {
+		const flat = "location" in symbol;
+		const parent = flat ? symbol.containerName : container;
+		const hit = partial
+			? symbol.name.toLowerCase().includes(needle) || (flat && parent?.toLowerCase().includes(needle))
+			: symbol.name === query || (flat && parent === query);
+		if (!hit) {
+			if (!flat && symbol.children) {
+				const path = container ? `${container}.${symbol.name}` : symbol.name;
+				for (const child of symbol.children) visit(child, path);
+			}
 			return;
 		}
-		for (const child of symbol.children ?? []) visit(child, [...containers, symbol.name]);
+		const context = parent ? ` (in ${parent})` : "";
+		const range = flat ? symbol.location.range : symbol.range;
+		lines.push(`${documentSymbolLine(symbol, 0)}${context} ${readRange(file, range)}`);
+		if (flat || !symbol.children) return;
+		for (const child of symbol.children) {
+			if (full) lines.push(...formatDocumentSymbol(child, 1));
+			else lines.push(documentSymbolLine(child, 1));
+		}
 	};
-	for (const symbol of symbols) visit(symbol, []);
+	for (const symbol of symbols) visit(symbol, "");
 	return lines;
 }
 
@@ -594,7 +623,45 @@ export function parseSymbolSpec(spec: string): { symbol: string; occurrence: num
 	return { symbol: match[1], occurrence };
 }
 
-export async function resolveSymbolColumn(filePath: string, line: number, symbolSpec?: string): Promise<number> {
+/** One-based line for the tool, zero-based UTF-16 column for the server. */
+interface SymbolMatch {
+	line: number;
+	character: number;
+	container?: string;
+}
+
+function* symbolOccurrences(lines: string[], symbol: string): Generator<SymbolMatch, void> {
+	for (const caseInsensitive of [false, true]) {
+		let found = false;
+		for (const [index, line] of lines.entries()) {
+			for (const character of findSymbolMatchIndexes(line, symbol, caseInsensitive)) {
+				found = true;
+				yield { line: index + 1, character };
+			}
+		}
+		if (found) return;
+	}
+}
+
+/** Keep a common name's diagnostic small even in generated files. */
+function candidateHint(matches: Iterable<SymbolMatch>, kind: string): string {
+	const examples: string[] = [];
+	for (const { line, character, container } of matches) {
+		if (examples.length === 5) {
+			examples.push("…");
+			break;
+		}
+		examples.push(`${line}:${character + 1}${container ? ` (in ${container})` : ""}`);
+	}
+	return examples.length ? `. ${kind} (line:column): ${examples.join(", ")}` : "";
+}
+
+export async function resolveSymbolColumn(
+	filePath: string,
+	line: number,
+	symbolSpec?: string,
+	requireUnique = false,
+): Promise<number> {
 	const lineNumber = Math.max(1, line);
 	try {
 		const fileText = await readTextFromDisk(filePath);
@@ -608,7 +675,13 @@ export async function resolveSymbolColumn(filePath: string, line: number, symbol
 		const exactIndexes = findSymbolMatchIndexes(targetLine, symbol);
 		const fallbackIndexes = exactIndexes.length > 0 ? exactIndexes : findSymbolMatchIndexes(targetLine, symbol, true);
 		if (fallbackIndexes.length === 0) {
-			throw new Error(`Symbol "${symbol}" not found on line ${lineNumber}`);
+			const hint = candidateHint(symbolOccurrences(lines, symbol), "Text matches");
+			throw new Error(`Symbol "${symbol}" not found on line ${lineNumber}${hint}`);
+		}
+		if (requireUnique && symbolSpec === symbol && fallbackIndexes.length > 1) {
+			throw new Error(
+				`Symbol "${symbol}" is ambiguous on line ${lineNumber}; use ${symbol}#N to select an occurrence`,
+			);
 		}
 		if (occurrence > fallbackIndexes.length) {
 			throw new Error(
@@ -625,12 +698,13 @@ export async function resolveSymbolColumn(filePath: string, line: number, symbol
 }
 
 /**
- * Position of `symbolSpec` (`name` or `name#N`) when no line was given: its Nth
- * whole-word occurrence in the file, falling back to case-insensitive matches.
+ * A bare name with several textual hits needs a declaration. Explicit `#N`
+ * always counts occurrences in source order, including comments and strings.
  */
 export async function findSymbolInFile(
 	filePath: string,
 	symbolSpec: string,
+	documentSymbols?: () => Promise<(DocumentSymbol | SymbolInformation)[] | null>,
 ): Promise<{ line: number; character: number }> {
 	const { symbol, occurrence } = parseSymbolSpec(symbolSpec);
 	let fileText: string;
@@ -641,39 +715,55 @@ export async function findSymbolInFile(
 		throw error;
 	}
 	const lines = fileText.split("\n");
-	for (const caseInsensitive of [false, true]) {
-		let seen = 0;
-		for (let index = 0; index < lines.length; index++) {
-			for (const character of findSymbolMatchIndexes(lines[index]!, symbol, caseInsensitive)) {
-				seen++;
-				if (seen === occurrence) return { line: index + 1, character };
+	const matches = symbolOccurrences(lines, symbol);
+	const first = matches.next().value;
+	if (!first) throw new Error(`Symbol "${symbol}" not found in ${filePath}`);
+	if (symbolSpec !== symbol) {
+		if (occurrence === 1) return first;
+		let seen = 1;
+		for (const match of matches) {
+			if (++seen === occurrence) return match;
+		}
+		throw new Error(`Symbol "${symbol}" occurrence ${occurrence} is out of bounds in ${filePath} (found ${seen})`);
+	}
+	if (matches.next().done) return first;
+
+	const declarations: SymbolMatch[] = [];
+	// A bare identifier also matches after `#` in the source. TS includes
+	// the prefix in document symbols; public and private hits both count.
+	const privateName = `#${symbol}`;
+	const visit = (entry: DocumentSymbol | SymbolInformation, parent?: string): void => {
+		if ("location" in entry && uriToFile(entry.location.uri) !== filePath) return;
+		if (entry.name === symbol || entry.name === privateName) {
+			const range = "location" in entry ? entry.location.range : entry.selectionRange;
+			const { line, character } = range.start;
+			const indexes = findSymbolMatchIndexes(lines[line] ?? "", symbol);
+			// Flat SymbolInformation can span the whole declaration, starting on a keyword.
+			const inRange = indexes.filter(
+				col => col >= character && (range.end.line > line || col < range.end.character),
+			);
+			if (inRange.length === 1) {
+				const container = "location" in entry ? entry.containerName : parent;
+				declarations.push({ line: line + 1, character: inRange[0], container });
 			}
 		}
-		if (seen > 0) {
-			throw new Error(`Symbol "${symbol}" occurrence ${occurrence} is out of bounds in ${filePath} (found ${seen})`);
+		if ("children" in entry && entry.children) {
+			for (const child of entry.children) visit(child, entry.name);
 		}
-	}
-	throw new Error(`Symbol "${symbol}" not found in ${filePath}`);
+	};
+	for (const entry of (await documentSymbols?.()) ?? []) visit(entry);
+	if (declarations.length === 1) return declarations[0];
+	const hint = declarations.length
+		? candidateHint(declarations, "Declarations")
+		: candidateHint(symbolOccurrences(lines, symbol), "Text matches");
+	throw new Error(`Symbol "${symbol}" is ambiguous; specify line or ${symbol}#N${hint}`);
 }
 
-export async function readLocationContext(filePath: string, line: number, contextLines = 1): Promise<string[]> {
-	const targetLine = Math.max(1, line);
-	const surrounding = Math.max(0, contextLines);
+export async function readLocationLines(filePath: string): Promise<string[]> {
 	try {
 		// Context is decoration: a special-file location keeps its header, like a missing file.
 		if (specialFileKind(await fs.stat(filePath))) return [];
-		const fileText = await Bun.file(filePath).text();
-		const lines = fileText.split(/\r?\n/);
-		if (lines.length === 0) return [];
-
-		const startLine = Math.max(1, targetLine - surrounding);
-		const endLine = Math.min(lines.length, targetLine + surrounding);
-		const context: string[] = [];
-		for (let currentLine = startLine; currentLine <= endLine; currentLine++) {
-			const content = lines[currentLine - 1] ?? "";
-			context.push(`${currentLine}: ${content}`);
-		}
-		return context;
+		return (await Bun.file(filePath).text()).split(/\r?\n/);
 	} catch (error) {
 		if (isEnoent(error)) {
 			return [];
