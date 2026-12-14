@@ -20,6 +20,8 @@ export interface ReadToolDetails extends Pick<ToolFileTargets, "readTarget"> {
 	truncation?: ReadTruncationStats;
 	isDirectory?: boolean;
 	resolvedPath?: string;
+	/** A whole file-backed skill read, eligible for reuse while its text remains in context. */
+	wholeSkill?: true;
 	/**
 	 * Absolute path of the disk file whose image this read returned. A native TSP host that
 	 * supports `media` shows the file by path instead of the uploaded image bytes. Unset for

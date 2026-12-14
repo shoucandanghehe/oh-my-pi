@@ -102,6 +102,7 @@ export {
 } from "@oh-my-pi/pi-agent-core/compaction/messages";
 
 import { formatExitCodeNotice } from "../tools/details/bash";
+import type { ReadToolDetails } from "../tools/details/read";
 import { formatOutputNotice } from "../tools/output-meta-format";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 
@@ -1259,8 +1260,8 @@ interface ConvertArrayMemo {
 	output: Message[];
 	tail: AgentMessage | undefined;
 	prefixOutputLen: number;
-	/** {@link VoiceScope} state before the tail, so growth resumes the scan at the old tail. */
-	prefixVoiceOpen: boolean;
+	/** {@link ReplayScope} state before the tail, so growth resumes the scan at the old tail. */
+	prefixScope: ReplayScope;
 }
 
 let convertGeneration = 0;
@@ -1478,10 +1479,12 @@ function convertOneContent(m: AgentMessage, interruptedNext: boolean, obfuscator
 
 const NO_LLM_MESSAGES: readonly Message[] = [];
 
-/** Spoken-request state carried through one history conversion by {@link convertMessageAt}. */
-interface VoiceScope {
+/** Only material still visible in this conversion counts, including when replaying a branch. */
+interface ReplayScope {
 	/** A converted spoken request (`live-delegation`) no live-ended notice has closed yet. */
-	open: boolean;
+	voiceOpen: boolean;
+	/** Last complete text per resolved skill file. Shared with cached prefixes until a version changes. */
+	skills?: ReadonlyMap<string, string>;
 }
 
 /** A prompt the user wrote: typed, a `/skill:` invocation, or a collab peer's prompt; never agent-sent or synthetic. */
@@ -1605,7 +1608,7 @@ function convertMessageAt(
 	messages: AgentMessage[],
 	index: number,
 	includeInterruptedThinking: boolean,
-	voice: VoiceScope,
+	scope: ReplayScope,
 	convert: (m: AgentMessage, interruptedNext: boolean) => Message[],
 	takesVideo = false,
 ): readonly Message[] {
@@ -1626,6 +1629,31 @@ function convertMessageAt(
 		}
 		return fragment;
 	}
+	if (
+		m.role === "toolResult" &&
+		m.toolName === "read" &&
+		!m.isError &&
+		m.prunedAt === undefined &&
+		m.collapsedAt === undefined
+	) {
+		const details = m.details as ReadToolDetails | undefined;
+		const file = details?.wholeSkill && details.resolvedPath;
+		const block = m.content[0];
+		if (file && m.content.length === 1 && block?.type === "text") {
+			if (scope.skills?.get(file) === block.text) {
+				// Keep the call/result pair and the full journal entry. A new prefix after
+				// compaction or rewind naturally sends the first surviving copy in full.
+				return convert(
+					{
+						...m,
+						content: [{ type: "text", text: `[Skill file: ${file}] Unchanged; already in context.` }],
+					},
+					false,
+				);
+			}
+			scope.skills = new Map(scope.skills).set(file, block.text);
+		}
+	}
 	if (takesVideo && m.role === "user") {
 		const attachments = precedingVideoAttachments(messages, index);
 		if (attachments && attachments.size > 0) {
@@ -1637,8 +1665,8 @@ function convertMessageAt(
 	}
 	const change = liveVoiceScopeChange(m);
 	if (change !== undefined) {
-		const wasOpen = voice.open;
-		voice.open = change;
+		const wasOpen = scope.voiceOpen;
+		scope.voiceOpen = change;
 		if (m.role === "custom" && m.customType === LIVE_ENDED_MESSAGE_TYPE) {
 			// A saved notice with no open scope would repeat one already sent.
 			if (!wasOpen) return NO_LLM_MESSAGES;
@@ -1676,13 +1704,13 @@ export function convertMessagesForContextView(messages: AgentMessage[], model?: 
 	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
 	const takesVideo = model !== undefined && takesVideoReferences(model);
 	const result: ContextViewMessage[] = [];
-	const voice: VoiceScope = { open: false };
+	const scope: ReplayScope = { voiceOpen: false };
 	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {
 		for (const message of convertMessageAt(
 			modelMessages,
 			sourceIndex,
 			includeInterruptedThinking,
-			voice,
+			scope,
 			convertOne,
 			takesVideo,
 		)) {
@@ -1778,7 +1806,7 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 	// array while swapping earlier identities, forcing a full rebuild.
 	let out: Message[];
 	let start: number;
-	const voice: VoiceScope = { open: false };
+	const scope: ReplayScope = { voiceOpen: false };
 	if (
 		reusable &&
 		len > memo.length &&
@@ -1788,7 +1816,8 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 	) {
 		out = memo.output.slice(0, memo.prefixOutputLen);
 		start = memo.length - 1;
-		voice.open = memo.prefixVoiceOpen;
+		scope.voiceOpen = memo.prefixScope.voiceOpen;
+		scope.skills = memo.prefixScope.skills;
 	} else {
 		out = [];
 		start = 0;
@@ -1797,15 +1826,15 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 	// Output length contributed by messages[0 .. len-1), captured when the loop
 	// reaches the final index so the next growth can reuse this prefix.
 	let prefixOutputLen = 0;
-	let prefixVoiceOpen = false;
+	let prefixScope = scope;
 	const convert = (m: AgentMessage, interruptedNext: boolean) =>
 		convertOneCached(m, interruptedNext, obfuscator, projection);
 	for (let i = start; i < len; i++) {
 		if (i === len - 1) {
 			prefixOutputLen = out.length;
-			prefixVoiceOpen = voice.open;
+			prefixScope = { ...scope };
 		}
-		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, voice, convert, takesVideo);
+		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, scope, convert, takesVideo);
 		for (const msg of fragment) out.push(msg);
 	}
 	if (len === 0) prefixOutputLen = 0;
@@ -1821,7 +1850,7 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 		output: out,
 		tail,
 		prefixOutputLen,
-		prefixVoiceOpen,
+		prefixScope,
 	});
 	return out;
 }
