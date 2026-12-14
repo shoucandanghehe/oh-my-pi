@@ -19,6 +19,8 @@ export interface LspParams {
 	line?: number;
 	symbol?: string;
 	query?: string;
+	fuzzy?: boolean;
+	full?: boolean;
 	new_name?: string;
 	apply?: boolean;
 	all_worktrees?: boolean;

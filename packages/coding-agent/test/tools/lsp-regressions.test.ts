@@ -7,6 +7,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { arkToWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createToolCommandHandler } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { drive, elapse, flush } from "../helpers/fake-clock";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
@@ -15,7 +16,7 @@ import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getServersForFile, type LspConfig, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
-import { waitForDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
+import { formatLocationsWithContext, waitForDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
 import {
 	applyTextEditsToString,
 	applyWorkspaceEdit,
@@ -43,7 +44,7 @@ import {
 	detectLanguageId,
 	filterWorkspaceSymbols,
 	hasGlobPattern,
-	readLocationContext,
+	readLocationLines,
 	resolveDiagnosticTargets,
 	resolveSymbolColumn,
 } from "@oh-my-pi/pi-coding-agent/lsp/utils";
@@ -747,10 +748,27 @@ describe("lsp regressions", () => {
 		10_000,
 	);
 
-	it("reads location context from a CRLF file without the carriage returns", async () => {
+	it("shares overlapping CRLF context without losing columns or checking only the displayed hits", async () => {
 		const filePath = path.join(cwd, "input.ts");
-		await Bun.write(filePath, "const a = 1;\r\nconst b = 2;\r\nconst c = 3;\r\n");
-		expect(await readLocationContext(filePath, 2)).toEqual(["1: const a = 1;", "2: const b = 2;", "3: const c = 3;"]);
+		await Bun.write(filePath, "before\r\nfoo(foo);\r\nfoo();\r\nafter\r\n\r\nfoobar();\r\n");
+		const uri = fileToUri(filePath);
+		const hits = [
+			{ line: 2, character: 0 },
+			{ line: 1, character: 4 },
+			{ line: 1, character: 0 },
+			{ line: 5, character: 0 },
+		].map(start => ({ uri, range: { start, end: { ...start, character: start.character + 3 } } }));
+		const { text, misses } = await formatLocationsWithContext(hits, cwd, "foo", 3);
+		for (const pos of ["2:1", "2:5", "3:1", "6:1"]) expect(text).toContain(`input.ts:${pos}`);
+		expect(text.match(/^    \d+: .*$/gm)).toEqual([
+			"    1: before",
+			"    2: foo(foo);",
+			"    3: foo();",
+			"    4: after",
+		]);
+		expect(text).not.toContain("\r");
+		expect(text).not.toContain("foobar();");
+		expect(misses).toEqual([hits[3]]);
 	});
 
 	it.skipIf(process.platform === "win32")(
@@ -758,7 +776,7 @@ describe("lsp regressions", () => {
 		async () => {
 			const fifo = path.join(cwd, "input.ts");
 			expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
-			expect(await raceFifoRead(readLocationContext(fifo, 1), fifo)).toEqual([]);
+			expect(await raceFifoRead(readLocationLines(fifo), fifo)).toEqual([]);
 		},
 		10_000,
 	);
@@ -1302,7 +1320,8 @@ describe("lsp regressions", () => {
 		const filePath = path.join(cwd, "symbol.ts");
 		await Bun.write(filePath, "foo(bar(foo));\n");
 		expect(await resolveSymbolColumn(filePath, 1, "foo")).toBe(0);
-		expect(await resolveSymbolColumn(filePath, 1, "foo#2")).toBe(8);
+		await expect(resolveSymbolColumn(filePath, 1, "foo", true)).rejects.toThrow(/ambiguous.*foo#N/);
+		expect(await resolveSymbolColumn(filePath, 1, "foo#2", true)).toBe(8);
 		await expect(resolveSymbolColumn(filePath, 1, "nonexistent_symbol")).rejects.toThrow(
 			'Symbol "nonexistent_symbol" not found on line 1; occurs nowhere in the file',
 		);
@@ -1360,9 +1379,9 @@ describe("lsp regressions", () => {
 		const uri = fileToUri(filePath);
 		await Bun.write(
 			filePath,
-			"class Example {\n  /** Docs */\n  @Deprecated\n  void freezeCoupon() {}\n  void call() { freezeCoupon(); }\n}\n",
+			"class Example {\n  /** Docs for freezeCoupon */\n  @Deprecated\n  void freezeCoupon() {}\n  void call() { freezeCoupon(); }\n}\n",
 		);
-		fakeServer({ documentSymbolProvider: true, referencesProvider: true }, (message, srv) => {
+		const server = fakeServer({ documentSymbolProvider: true, referencesProvider: true }, (message, srv) => {
 			if (message.method === "textDocument/documentSymbol") {
 				srv.reply(message, [
 					{
@@ -1384,8 +1403,157 @@ describe("lsp regressions", () => {
 		const symbols = await runLsp({ action: "symbols", file: filePath });
 		const line = Number(symbols.match(/freezeCoupon @ line (\d+)/)?.[1]);
 		const references = await runLsp({ action: "references", file: filePath, line, symbol: "freezeCoupon" });
+		const implicit = await runLsp({ action: "references", file: filePath, symbol: "freezeCoupon" });
+		expect(implicit).toContain("Example.java:5");
+		expect(server.messages("textDocument/references").at(-1)?.params).toMatchObject({
+			position: { line: 3, character: 7 },
+		});
 		expect(references).toContain("Found 1 reference(s)");
 		expect(references).toContain("Example.java:5");
+	});
+
+	it("keeps same-name declarations and read ranges without expanding method locals unless requested", async () => {
+		const file = path.join(cwd, "classes.ts");
+		await Bun.write(file, "// docs\nclass Box {\n  run() { const local = 1; }\n}\nclass Boxed { Box() {} }\n");
+		const range = (line: number, end = line, character = 1) => ({
+			start: { line, character: 0 },
+			end: { line: end, character },
+		});
+		const symbols = [
+			{
+				name: "Box",
+				kind: 5,
+				range: range(0, 4, 0),
+				selectionRange: range(1),
+				children: [
+					{
+						name: "run",
+						kind: 6,
+						range: range(2),
+						selectionRange: range(2),
+						children: [{ name: "local", kind: 13, range: range(2), selectionRange: range(2) }],
+					},
+				],
+			},
+			{
+				name: "Boxed",
+				kind: 5,
+				range: range(4),
+				selectionRange: range(4),
+				children: [{ name: "Box", kind: 6, range: range(4), selectionRange: range(4) }],
+			},
+		];
+		useServers({ "fake-lsp": FAKE_TS });
+		fakeServer({ documentSymbolProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/documentSymbol") srv.reply(message, symbols);
+		});
+		const args = { action: "symbols", file, query: "Box" } as const;
+		const exact = await runLsp(args);
+		expect(exact).toContain("Box @ line 2");
+		expect(exact).toContain("classes.ts:1-4");
+		expect(exact).toContain("run @ line 3");
+		expect(exact).toContain("Box @ line 5 (in Boxed)");
+		expect(exact).not.toContain("Boxed @");
+		expect(exact).not.toContain("local @");
+		expect(await runLsp({ ...args, fuzzy: true })).toContain("Boxed @");
+		expect(await runLsp({ ...args, query: "OX" })).toContain("Boxed @");
+		const full = await runLsp({ ...args, full: true });
+		expect(full).toContain("local @ line 3");
+		expect(full).not.toContain("Boxed @");
+		expect(await runLsp({ action: "symbols", file })).toContain("local @ line 3");
+	});
+
+	it("keeps flat symbols with exact container names but excludes similarly named containers", async () => {
+		const file = path.join(cwd, "flat.ts");
+		await Bun.write(file, "class Box {\n  run() {}\n}\nclass Boxed { skip() {} }\n");
+		const flat = (name: string, line: number, end: number, containerName?: string) => ({
+			name,
+			kind: containerName ? 6 : 5,
+			containerName,
+			location: { uri: fileToUri(file), range: { start: { line, character: 0 }, end: { line: end, character: 1 } } },
+		});
+		useServers({ "fake-lsp": FAKE_TS });
+		fakeServer({ documentSymbolProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/documentSymbol") {
+				srv.reply(message, [flat("Box", 0, 2), flat("run", 1, 1, "Box"), flat("skip", 3, 3, "Boxed")]);
+			}
+		});
+		const args = { action: "symbols", file, query: "Box" } as const;
+		const exact = await runLsp(args);
+		expect(exact).toContain("flat.ts:1-3");
+		expect(exact).toContain("run @ line 2 (in Box)");
+		expect(exact).not.toContain("skip @");
+		expect(await runLsp({ ...args, fuzzy: true })).toContain("skip @");
+	});
+
+	it("requires a choice between nested declarations before sending a rename", async () => {
+		const file = path.join(cwd, "classes.ts");
+		const source = "class Left { run() {} }\nclass Right { run() {} }\n";
+		await Bun.write(file, source);
+		const classes = ["Left", "Right"].map((name, line) => {
+			const start = { line, character: 9 + name.length };
+			const range = { start, end: { line, character: start.character + 3 } };
+			return {
+				name,
+				kind: 5,
+				range,
+				selectionRange: range,
+				children: [{ name: "run", kind: 6, range, selectionRange: range }],
+			};
+		});
+		const server = fakeServer({ documentSymbolProvider: true, renameProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/documentSymbol") srv.reply(message, classes);
+			if (message.method === "textDocument/rename") srv.reply(message, null);
+		});
+		useServers({ "fake-lsp": FAKE_TS });
+		const tool = new LspTool(makeLspSession(cwd));
+		const args = { action: "rename", file, symbol: "run", new_name: "go" } as const;
+		const failed = await tool.execute("ambiguous", args);
+		expect(failed.isError).toBe(true);
+		expect(textResult(failed)).toMatch(/1:14 .*Left.*2:15 .*Right/);
+		expect(server.messages("textDocument/rename")).toHaveLength(0);
+		expect(await Bun.file(file).text()).toBe(source);
+		await tool.execute("selected", { ...args, line: 2, apply: false });
+		expect(server.messages("textDocument/rename")[0]?.params).toMatchObject({
+			position: { line: 1, character: 14 },
+		});
+	});
+
+	it("mounted lsp returns exit 1 and candidate positions for a wrong line, but exit 0 for a valid empty lookup", async () => {
+		const file = path.join(cwd, "lookup.ts");
+		await Bun.write(file, "// Header\nconst target = 1;\n");
+		useServers({ "fake-lsp": FAKE_TS });
+		fakeServer({ definitionProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/definition") srv.reply(message, null);
+		});
+		const session = makeLspSession(cwd);
+		const lsp = new LspTool(session);
+		const handler = createToolCommandHandler({
+			session: {
+				...session,
+				isToolActive: name => name === "bash",
+				toolCommands: {
+					tools: new Map([["lsp", lsp]]),
+					mountedNames: new Set(["lsp"]),
+					builtInNames: new Set(["lsp"]),
+					isActive: () => false,
+				},
+			},
+			toolCallId: "lookup",
+		});
+		const request = (line: string) =>
+			handler({
+				name: "lsp",
+				argv: ["definition", "--file", file, "--line", line, "--symbol", "target"],
+				cwd,
+				stdin: "",
+			});
+		const failed = await request("1");
+		expect(failed.exitCode).toBe(1);
+		expect(failed.stderr).toMatch(/target.*not found on line 1.*nearest: line 2/);
+		const empty = await request("2");
+		expect(empty.exitCode).toBe(0);
+		expect(empty.stdout).toContain("No definition found");
 	});
 
 	it("filters and deduplicates workspace symbols by query", () => {
@@ -1992,6 +2160,7 @@ describe("lsp regressions", () => {
 		);
 
 		expect(result.details?.success).toBe(false);
+		expect(result.isError).toBe(true);
 		const output = textResult(result);
 		expect(output).toContain("all language servers failed");
 		expect(output).toContain("first");

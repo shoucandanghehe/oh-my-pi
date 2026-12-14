@@ -33,9 +33,11 @@
 | ---------- | ----------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `action`   | string enum | Yes      | One of `diagnostics`, `definition`, `references`, `hover`, `symbols`, `rename`, `rename_file`, `code_actions`, `type_definition`, `implementation`, `status`, `reload`, `capabilities`, `request`.                                                                                                                                                                                |
 | `file`     | string      | No       | File path; for `diagnostics` also a glob; for workspace forms use `"*"`; for `rename_file` this is the source path.                                                                                                                                                                                                                                                               |
-| `line`     | number      | No       | 1-indexed line number for position-based actions. Defaults to `1` on the single-file action path.                                                                                                                                                                                                                                                                                 |
-| `symbol`   | string      | No       | Text used to resolve the column on `line`; bare identifiers require identifier boundaries, while other text is matched as a substring. Exact case is preferred, then case-insensitive matching. Supports `name#N` occurrence selectors; `N` is 1-indexed and defaults to `1`. Required when `line` is given for `definition`/`references`/`rename` against project-aware servers. |
-| `query`    | string      | No       | Workspace symbol query, code-action selector/filter, or LSP method name for `action=request`.                                                                                                                                                                                                                                                                                     |
+| `line`     | number      | No       | 1-based line for a specific occurrence. Omit to resolve a unique declaration or single text match by `symbol`. |
+| `symbol`   | string      | No       | Name or `name#N` (1-based occurrence). Required for `definition`/`references`/`rename` against project-aware servers. |
+| `query`    | string      | No       | File or workspace symbol query, code-action selector/filter, or LSP method name for `action=request`. |
+| `fuzzy`    | boolean     | No       | For a file symbol query, include case-insensitive substring matches even when there are exact hits. |
+| `full`     | boolean     | No       | For a file symbol query, expand all descendants of matched symbols. |
 | `new_name` | string      | No       | Required for `rename` and `rename_file`.                                                                                                                                                                                                                                                                                                                                          |
 | `apply`    | boolean     | No       | For `rename`/`rename_file`, apply unless explicitly `false`. For `code_actions`, list unless explicitly `true`.                                                                                                                                                                                                                                                                   |
 | `all_worktrees` | boolean | No | For `references`, also query other checked-out worktrees of the same Git repository. Defaults to `false`. |
@@ -49,7 +51,7 @@
 - Empty navigation/symbol lookups such as `No definition found` are additionally marked `useless: true` so compaction may elide them; a clean diagnostics result is retained as verification evidence.
 - No streaming updates, artifact URIs, or background jobs. The inline TUI renderer merges call and result, adds action-aware formatting, and supports collapsed/expanded views.
 - The tool is discoverable rather than eagerly loaded. Read-only actions (`diagnostics`, navigation, hover, symbols, `status`, `capabilities`) request read approval; `rename`, `rename_file`, `code_actions`, `reload`, and `request` request write approval regardless of `apply`.
-- Many validation failures are returned as ordinary text results with `details.success: false`; aborts throw `ToolAbortError` instead.
+- Results with `details.success: false` set `isError: true`; the mounted command writes the error to stderr and exits 1. A successful lookup with no matches exits 0. Caller aborts throw `ToolAbortError`.
 
 ## Flow
 
@@ -114,7 +116,7 @@
 
 - Sends `textDocument/definition` with `{ textDocument, position }`.
 - Accepts `Location`, `Location[]`, `LocationLink`, or `LocationLink[]`; `normalizeLocationResult()` converts `LocationLink` to `targetSelectionRange ?? targetRange`.
-- Requires `symbol` when `line` is given on project-aware servers (the first-non-whitespace-column fallback is disabled for this action).
+- Requires `symbol` on project-aware servers.
 - Waits for project load before the request.
 
 **Output text**
@@ -140,9 +142,9 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 - Sends `textDocument/references` with `includeDeclaration: true`.
 - In Git, references are scoped to the worktree containing `file`. Set `all_worktrees: true` to also query each other checkout's own language server index. The cursor is mapped to the corresponding unchanged line; a checkout without that source position or a usable server is reported as not searched.
-- Requires `symbol` when `line` is given on project-aware servers (the first-non-whitespace-column fallback is disabled for this action).
+- Requires `symbol` on project-aware servers.
 - For project-aware servers, retries up to `REFERENCES_RETRY_COUNT` times when results are empty or the only hit is the queried declaration; between retries it waits for project load and sleeps `REFERENCES_RETRY_DELAY_MS`.
-- First `REFERENCE_CONTEXT_LIMIT` references include surrounding context; the rest are location-only.
+- The first `REFERENCE_CONTEXT_LIMIT` references include surrounding context. Overlapping windows in a file share one excerpt, with a `file:line:column` header for every hit. Later references are location-only and still participate in the off-target check.
 
 **Output text**
 
@@ -169,7 +171,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 **Inputs**
 
 - Workspace mode: required `file: "*"`, plus required `query`. Omitting `file` currently returns `Error: file parameter required...` before workspace-symbol dispatch.
-- Document mode: required `file`.
+- Document mode: required `file`. With `query`, exact names take priority across the file. If none match, search by case-insensitive substring. Set `fuzzy: true` to search by substring directly.
 - Optional: `timeout`.
 
 **Execution**
@@ -180,7 +182,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 **Output text**
 
 - Workspace mode: `Found N symbol(s) matching "query":` plus formatted `name @ file:line:col`, with an omission line when over the limit.
-- Document mode: `Symbols in <file>:` plus hierarchical or flat symbol lines.
+- Document mode: `Symbols in <file>:` plus hierarchical or flat symbol lines. A query lists matching declarations with their container, declaration line and inclusive `file:start-end` range for `read`, followed by direct members. `full: true` includes descendants in a hierarchical response. Flat servers supply container names and locations. Omit `query` for the full file outline.
 
 ### `rename`
 
@@ -191,7 +193,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 **Execution**
 
-- Requires `symbol` when `line` is given on project-aware servers, then waits for project load, sends `textDocument/rename`, receives a `WorkspaceEdit`.
+- Requires `symbol` on project-aware servers, then waits for project load, sends `textDocument/rename`, receives a `WorkspaceEdit`.
 - `apply !== false` applies edits immediately with `applyWorkspaceEdit()`.
 - `apply === false` renders a preview with `formatWorkspaceEdit()`.
 
@@ -385,9 +387,9 @@ Uses the same location normalization and output shape as `definition`, but sends
 - `status` reports configured servers from `LspConfig` and labels each one via `getActiveClients()`: `(configured, not started)` means the binary resolves on PATH but no request has spawned it; a live client reports its status.
 - `getLspServerForFile()` excludes `createClient` adapters; navigation/refactor actions never target Biome/SwiftLint custom clients. Ordinary LSP servers marked `isLinter` remain eligible after primary servers.
 - `getServersForFile()` matches both file extensions and exact basenames from `fileTypes`; config can target names like `Dockerfile` if present.
-- With `line` supplied, `symbol` resolves only on that line. Bare identifiers require identifier boundaries, and matching prefers exact case before falling back to case-insensitive matches. Repeated matches default to the first; use `#N` to select another.
-- If the requested line has no match, the error lists up to three matching lines in the same file, nearest first (lower line first on ties). It uses case-insensitive matches only when no exact-case matches exist, and says when the symbol occurs nowhere in the file. These are suggestions only: the tool does not retry on another line.
-- For `definition`, `references`, and `rename` against project-aware servers, omitting `symbol` while passing `line` is rejected with a `ToolError` instead of silently falling back to the first non-whitespace column.
+- Bare identifiers match whole tokens; other text matches substrings. Text matching prefers exact case and falls back to case-insensitive matches.
+- Without `line`, a single match resolves directly. For repeated names, OMP asks the server for document symbols and selects a unique matching declaration. Ambiguous lookups return candidate positions. `name#N` explicitly counts text occurrences across the file, including comments and strings.
+- With `line`, lookup stays on that line. A missing symbol reports up to three nearest matching lines, preferring the lower line on ties, or says it occurs nowhere. For repeated matches on one line, reads default to the first; `rename` and applied code actions require `name#N` to select an occurrence on that line.
 - `code_actions` uses `query` in two different ways: server-side `context.only` filter in list mode, client-side title/index selector when both `apply: true` and a non-empty `query` are present. Despite the model prompt requiring a selector, the implementation currently lists actions rather than applying one when `apply: true` omits `query`.
 - `rename` and `rename_file` default to apply. Preview requires `apply: false`.
 - `request` with `file: "*"` is treated the same as omitted `file`: it does not build workspace-specific params.
