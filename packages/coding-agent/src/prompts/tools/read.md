@@ -18,7 +18,7 @@ Path suffixes:
 {% endif %}
 
 Sources:
-- Bare code: declarations only; re-read ONLY footer-named omissions, NEVER guess `..`/`…`.
+- Code outlines: re-read needed folds by range (`12-40:` → `file.ts:12-40`). Footer ranges are examples. NEVER guess `..`/`…`.
 {% if IS_HL_MODE %}
 - Selected file: `[foo.ts#1A2B]` snapshot+lines. Copy `[FILENAME#TAG]` for anchored edits; NEVER invent tag.
 {% endif %}

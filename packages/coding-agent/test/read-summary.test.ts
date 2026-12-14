@@ -87,6 +87,17 @@ describe("read summary", () => {
 		expect(text.trimEnd()).toEndWith(`with ${target}:1-5,7-11]`);
 	});
 
+	it("lets a plain read recover a folded declaration beyond the footer examples", async () => {
+		const counter = "export class Counter {\n\tcount = 0;\n\tincrement() {\n\t\tthis.count++;\n\t}\n}";
+		await Bun.write(temp.join("fixture.ts"), `${ts}\n${counter}\n`);
+		const plain = { "edit.mode": "replace", readLineNumbers: false };
+		const { text } = await read("fixture.ts", plain);
+		const range = /^(\d+-\d+): export class Counter \{ … \}$/m.exec(text)?.[1];
+		expect(range).toBe("13-18");
+		const body = await read(`fixture.ts:${range}`, plain);
+		expect(body.text).toContain(counter);
+	});
+
 	it("records whether rows have prefixes for snapcompact", async () => {
 		await Bun.write(temp.join("fixture.ts"), ts);
 		const summarize = spyOn(readSummary, "trySummarize").mockResolvedValue({
@@ -209,5 +220,7 @@ describe("read summary", () => {
 		expect(python).toContain("def greet(name: str) -> str:");
 		expect(python).toContain("\n…\n");
 		expect(python).not.toContain(" … ");
+		const plain = await read("fixture.py", { "edit.mode": "replace", readLineNumbers: false });
+		expect(plain.text).toContain("    clean = name.strip()\n3-4: …\n    return f'hello {upper}'");
 	});
 });
