@@ -105,7 +105,7 @@ describe("EditTool details", () => {
 		const session = makeSession(tempDir, { "edit.fuzzyThreshold": 0.8 });
 		const result = await new EditTool(session, "apply_patch").execute("wrong-context", { input });
 		expect(result.isError).toBe(true);
-		expect(result.details).toEqual({ diff: "", errorKind: "apply" });
+		expect(result.details).toEqual({ status: "failed", diff: "", errorKind: "apply" });
 		expect(await Bun.file(path.join(tempDir, "fixture.py")).text()).toBe(before);
 		expect(await Bun.file(path.join(tempDir, "first.txt")).text()).toBe("before\n");
 	});
@@ -132,6 +132,7 @@ describe("EditTool details", () => {
 
 		const result = await new EditTool(makeSession(tempDir), "apply_patch").execute("apply-details", { input });
 		expect(result.isError).not.toBe(true);
+		expect(result.details?.status).toBe("success");
 		const details = result.details as EditToolDetails;
 		expect(details.perFileResults).toMatchObject([
 			{
@@ -154,6 +155,24 @@ describe("EditTool details", () => {
 			{ path: path.join(tempDir, "created.txt"), firstChangedLine: 1, op: "create", newText: "created\n" },
 		]);
 		expect(details.perFileResults?.[2]?.oldText).toBeUndefined();
+	});
+
+	test("sloppy reports a partial batch as an error with the applied diff and the rejected file", async () => {
+		await Bun.write(path.join(tempDir, "a.txt"), "before\n");
+		await Bun.write(path.join(tempDir, "b.txt"), "unchanged\n");
+		const result = await new EditTool(makeSession(tempDir), "sloppy").execute("mixed", {
+			input: "@@:open a.txt\n@@:find\nbefore\n@@:rep\nafter\n@@:open b.txt\n@@:find\nmissing\n@@:rep\nother",
+		});
+		expect(result.isError).toBe(true);
+		expect(result.details?.status).toBe("partial");
+		expect(result.details?.diff).toContain("+1|after");
+		expect(result.details?.rejected).toContain("b.txt");
+		expect(result.details?.perFileResults).toMatchObject([
+			{ path: path.join(tempDir, "a.txt"), status: "success" },
+			{ path: path.join(tempDir, "b.txt"), status: "failed", rejected: expect.stringContaining("missing") },
+		]);
+		expect(await Bun.file(path.join(tempDir, "a.txt")).text()).toBe("after\n");
+		expect(await Bun.file(path.join(tempDir, "b.txt")).text()).toBe("unchanged\n");
 	});
 
 	test("hashline reports one structured result per edited file", async () => {
@@ -197,7 +216,7 @@ describe("EditTool details", () => {
 			input: `[a.ts#${tag}]\nPUT 1-1:\n+A`,
 		});
 		expect(result.isError).toBe(true);
-		expect(result.details).toEqual({ diff: "", errorKind: "stale_tag" });
+		expect(result.details).toEqual({ status: "failed", diff: "", errorKind: "stale_tag" });
 		expect(result.content[0]).toMatchObject({ text: expect.stringContaining("file changed between read and edit") });
 	});
 

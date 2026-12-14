@@ -41,7 +41,7 @@ use napi::{
 };
 use napi_derive::napi;
 use omp_edit::{
-	EditError, EditMode, EditResult, Location, PathPolicy, Resolved, Session, UrlAnswer,
+	EditError, EditMode, EditResult, FileOp, Location, PathPolicy, Resolved, Session, UrlAnswer,
 	diff_string::{BlockContextSource, LineDiff, generate_diff_string},
 	modes::{hashline, sloppy},
 	path_policy::{RecoveryGlob, canonical_key},
@@ -216,6 +216,10 @@ pub struct EditApplyRequest {
 /// One file's apply outcome.
 #[napi(object)]
 pub struct EditFileOutcome {
+	/// Whether all, some or none of the requested operations on this file
+	/// applied.
+	#[napi(ts_type = "'success' | 'partial' | 'failed'")]
+	pub status:             String,
 	/// Absolute path.
 	pub path:               String,
 	pub display_path:       String,
@@ -766,6 +770,12 @@ impl EditSession {
 					.files
 					.into_iter()
 					.map(|file| EditFileOutcome {
+						status:             match (file.rejection.is_some(), file.op) {
+							(false, _) => "success",
+							(true, FileOp::Noop) => "failed",
+							(true, _) => "partial",
+						}
+						.to_owned(),
 						path:               file.absolute.to_string_lossy().into_owned(),
 						display_path:       file.display,
 						op:                 file.op.as_str().to_owned(),

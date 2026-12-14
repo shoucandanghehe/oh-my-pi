@@ -277,6 +277,8 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?:
 	const resultPath = file.moveTo ?? file.path;
 	return {
 		path: resultPath,
+		status: file.status,
+		...(file.status === "failed" && { isError: true, errorText: file.text }),
 		checkoutNotice,
 		diff: file.diff,
 		firstChangedLine: file.firstChangedLine,
@@ -317,6 +319,7 @@ function aggregateDetails(
 	if (perFileResults.length === 1) {
 		const [file] = perFileResults;
 		return {
+			status: file.status,
 			...(rejected ? { rejected } : {}),
 			diff: file.diff,
 			firstChangedLine: file.firstChangedLine,
@@ -333,6 +336,7 @@ function aggregateDetails(
 		};
 	}
 	return {
+		status: rejected ? "partial" : "success",
 		...(rejected ? { rejected } : {}),
 		diff: perFileResults
 			.map(file => file.diff)
@@ -810,20 +814,30 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		// flush covers their files.
 		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
 		if (earlier) await earlier;
+		let result;
 		if (this.#magic && "input" in params) {
 			requireOnePlace(magicEditPaths(params.input), this.session.cwd, "`# path` line", "put it in a code fence");
-			return runMagicEdit({
+			result = await runMagicEdit({
 				session: this.session,
 				input: params.input,
 				signal,
 				apply: (path, edits, rawSnapshot) =>
 					this.#execute(toolCallId, { path, edits }, signal, context, rawSnapshot),
 			});
+		} else {
+			if (this.editPayload) {
+				requireOnePlace(
+					this.#writtenTargets(params),
+					this.session.cwd,
+					"`@@:open` row",
+					"prefix that row with `\\`",
+				);
+			}
+			result = await this.#execute(toolCallId, params, signal, context);
 		}
-		if (this.editPayload) {
-			requireOnePlace(this.#writtenTargets(params), this.session.cwd, "`@@:open` row", "prefix that row with `\\`");
-		}
-		return this.#execute(toolCallId, params, signal, context);
+		// Keep the outcome visible even when a large diff pushes rejections past the output cap.
+		if (result.details?.status === "partial") result.content.unshift({ type: "text", text: "Partial edit." });
+		return result;
 	}
 
 	async #execute(
@@ -896,7 +910,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (outcome.isError) {
 			return {
 				content: [{ type: "text", text: outcome.text }],
-				details: { diff: "", errorKind: outcome.errorKind },
+				details: { status: "failed", diff: "", errorKind: outcome.errorKind },
 				isError: true,
 			};
 		}
