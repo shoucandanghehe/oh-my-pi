@@ -82,7 +82,7 @@ A tool mounted as a session command (`isMountableAsToolCommand`) is a command of
 - an array field repeats its flag;
 - `-j` / `--json <JSON>` merges a raw object;
 - `@FILE` and `-` merge a JSON object, or bind their text to the next positional (`-` reads stdin);
-- `--help` prints the schema-derived usage.
+- `--help` prints the schema-derived usage, including fixed values such as `--op {propose}`. Pass the value without braces: `--op propose`.
 
 A usage error exits `2`; the tool's own failure exits `1`. Each invocation is recorded on the result as `details.toolCommands` (partial and final results), in invocation order. A line naming a tool command stays on the embedded engine even when a client terminal is available, and `pty: true` refuses it (`<name> is a session tool command and cannot run in a PTY; run it without \`pty\`.`). A line made only of tool commands — joined by `;`, `&&`, `||`, `|`, `|&`, or newlines, with no redirection, expansion, or substitution — passes the outer bash approval gate; each tool is approved on its own tier and `tools.approval.<tool>` policy when it runs. Image blocks a tool returns reach the shell as kitty graphics on stdout, and the output pipeline decodes terminal graphics from any command into attached images plus `Image saved: <path>` link lines.
 
