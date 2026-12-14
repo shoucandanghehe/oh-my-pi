@@ -109,7 +109,8 @@ import { isCompleteReadResult } from "../tools/read-supersede";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
-import type { ContextUsageBreakdown } from "./agent-session-types";
+import type { AsyncJobSnapshotItem, ContextUsageBreakdown } from "./agent-session-types";
+import { compactionWorkState } from "./compaction/work-state";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import { UsageResetWait } from "./usage-reset-wait";
 import {
@@ -641,6 +642,7 @@ export interface SessionMaintenanceHost {
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
 	/** The eval runtime snapshot to append at a history rewrite boundary for replay; `undefined` when there is none. */
 	evalStateContextMessage(): CustomMessage | undefined;
+	runningJobs(): readonly Pick<AsyncJobSnapshotItem, "id" | "type">[];
 	/** With `withImageDescriptions`, images are replaced by the descriptions {@link prepareImageDescriptions} made. */
 	convertToLlmForSideRequest: SessionProviderBoundary["convertToLlmForSideRequest"];
 	/** The model to describe images for when `reader` gets history as text; undefined when none is needed. */
@@ -3505,6 +3507,30 @@ export class SessionMaintenance {
 		return run.armed;
 	}
 
+	/** Freeze the note with the boundary, without changing the provider's replacement history or the active leaf. */
+	#compactionDetails(args: CompactionProjectionArgs): unknown {
+		const native = args.preserveData?.openaiRemoteCompaction;
+		if (
+			args.method !== "remote" ||
+			this.#model?.api !== "openai-codex-responses" ||
+			!isRecord(native) ||
+			native.version !== "v2" ||
+			native.provider !== this.#model.provider ||
+			!isRecord(args.details)
+		)
+			return args.details;
+		const manager = this.#host.sessionManager;
+		const snapshot = compactionWorkState(
+			manager.getModelBranch(),
+			args.providerReplayThroughEntryId,
+			manager.getCwd(),
+			this.#host.runningJobs(),
+			this.#tokenizer,
+		);
+		const workState = snapshot && this.#host.obfuscateTextForProvider(snapshot);
+		return workState ? { ...args.details, workState } : args.details;
+	}
+
 	/**
 	 * Append a compaction entry and run the shared post-commit sequence:
 	 * rebuild the display context, swap live agent messages, re-anchor stats,
@@ -3528,15 +3554,16 @@ export class SessionMaintenance {
 	}): Promise<CompactionEntry | undefined> {
 		// Built before the append so `tokensAfter` counts the snapshot appended after the entry: a later
 		// correction of the entry would rewrite the whole session file.
+		const details = this.#compactionDetails(args);
 		const evalStateContext = this.#host.evalStateContextMessage();
-		const projectionArgs = { ...args, followingMessage: evalStateContext };
+		const projectionArgs = { ...args, details, followingMessage: evalStateContext };
 		const entryId = this.#host.sessionManager.appendCompaction(
 			args.summary,
 			args.shortSummary,
 			args.firstKeptEntryId,
 			args.tokensBefore,
 			{
-				details: args.details,
+				details,
 				fromExtension: args.fromExtension,
 				preserveData: args.preserveData,
 				method: args.method,
@@ -3545,7 +3572,7 @@ export class SessionMaintenance {
 				tokensAfter:
 					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
 						? this.#projectExperimentalContextRolloverTokens(projectionArgs)
-						: this.#projectCompactedContextTokens(projectionArgs),
+						: this.#projectCompactionContextTokens(projectionArgs),
 			},
 		);
 		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
@@ -5616,7 +5643,7 @@ export class SessionMaintenance {
 	 * → after amounts.
 	 */
 	#projectCompactedContextTokens(args: CompactionProjectionArgs): number {
-		return this.#projectCompactionContextTokens(args);
+		return this.#projectCompactionContextTokens({ ...args, details: this.#compactionDetails(args) });
 	}
 
 	#projectCompactionContextTokens(args: CompactionProjectionArgs): number {

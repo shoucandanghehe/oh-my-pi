@@ -383,6 +383,14 @@ For speculative native compaction, `providerReplayThroughEntryId` records the sn
 
 Advisor runtimes retain native `preserveData` for subsequent maintenance and attach its provider payload to the in-memory compaction summary for the next model request. Native replay already contains the retained tail, so advisors do not also append that tail as raw messages. Local summaries still keep recent messages separately. Advisor requests use the shared message converter so both textual compaction summaries and native payloads reach the provider.
 
+### Codex work snapshot
+
+For Codex Responses V2, OMP stores a bounded work snapshot in `CompactionEntry.details.workState` when there is work to report. The next model request replays the original provider history, the uncovered interval, then this note. Resume and the next native compaction use the same order. The snapshot belongs to that branch and boundary; a transcript, a reader re-expanding the original history, or a branch after `/clear` omits the note.
+
+The snapshot records open todos and the caller's running job IDs at commit time. It lists up to ten recently changed paths from the current request, with the first changed line when available, skipping files read or changed again in the replayed interval. Settled edit results distinguish applied files, partial edits and moves. Up to three recent command labels carry outcomes; a later observed edit marks earlier runs for rechecking. Labels can be shortened and exit status describes the shell command, not individual assertions. External edits not reported by tools are outside this record.
+
+The note is generated locally from the branch and job state, with a 1,024-token text budget. It carries no file bodies or command output. Job IDs and line numbers describe the snapshot time; later messages and live state take precedence.
+
 ### Handoff generation
 
 `packages/agent/src/compaction/compaction.ts` exports `generateHandoff(...)` and `generateHandoffFromContext(...)`. Coding-agent uses the context-aware function through `SessionHandoff`: the side request uses the live system prompt, normalized tools, transformed live history, the live prompt-cache key and the conversation's request policy (`AgentSession.prepareConversationRequest`), with a unique side session id routed to the live conversation's cache (`parentSessionId`) and a trailing agent-attributed `user` handoff prompt. It starts with `toolChoice: "none"` and retries once with `"auto"` only after an explicit-tool-choice compatibility rejection. Only joined text blocks are returned; tools are never dispatched. See [the handoff pipeline](./handoff-generation-pipeline.md).
