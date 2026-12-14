@@ -2921,6 +2921,11 @@ export interface EditFileOpIntent {
 
 /** One file's apply outcome. */
 export interface EditFileOutcome {
+  /**
+   * Whether all, some or none of the requested operations on this file
+   * applied.
+   */
+  status: 'success' | 'partial' | 'failed'
   /** Absolute path. */
   path: string
   displayPath: string

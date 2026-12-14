@@ -121,6 +121,18 @@ function diffRows(diff: string, options: CardOptions = {}, details: { path?: str
 }
 
 describe("edit tool card", () => {
+	it("keeps the applied diff visible beside a rejected operation in the same file", async () => {
+		using temp = TempDir.createSync("omp-edit-mixed-");
+		await Bun.write(temp.join("part.txt"), "before\n");
+		const args = { input: "@@:open part.txt\n@@:find\nbefore\n@@:rep\nafter\n@@:find\nmissing\n@@:rep\nother" };
+		const result = await new EditTool(makeEditSession(temp.path()), "sloppy").execute("partial", args);
+		const rendered = plain(resultRows(result, args, { editMode: "sloppy" })).join("\n");
+		expect(result.details?.status).toBe("partial");
+		expect(rendered).toMatch(/rejected/i);
+		expect(rendered).toContain("after");
+		expect(await Bun.file(temp.join("part.txt")).text()).toBe("after\n");
+	});
+
 	it("names the sibling Git worktree edited without modifying the session checkout", async () => {
 		using temp = TempDir.createSync("omp-edit-checkout-");
 		const f = await checkoutFixture(temp);

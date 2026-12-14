@@ -1,4 +1,4 @@
-import { editInspect } from "@oh-my-pi/pi-natives";
+import { type EditFileOutcome, editInspect } from "@oh-my-pi/pi-natives";
 import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import type { FileDiagnosticsResult } from "./lsp";
 import type { OutputMeta } from "../output-meta-format";
@@ -36,6 +36,7 @@ type EditDiffPreview =
 
 /** Result metadata for one edited file. */
 export interface EditToolPerFileResult {
+	status?: EditFileOutcome["status"];
 	path: string;
 	/** The edited worktree differs from the session's checkout of the same Git repository. */
 	checkoutNotice?: string;
@@ -64,6 +65,8 @@ export interface EditToolPerFileResult {
 
 /** Diff, diagnostics, and snapshots returned by an edit. */
 export interface EditToolDetails {
+	/** Settled outcome. Older saved and imported diffs may lack it. */
+	status?: EditFileOutcome["status"];
 	/** Unified diff of the changes made, if available. */
 	diff: string;
 	/** The file changed, but its diff would exceed the transcript preview budget. */

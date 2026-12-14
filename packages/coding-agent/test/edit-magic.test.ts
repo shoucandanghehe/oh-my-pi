@@ -579,6 +579,8 @@ describe("edit tool in magic mode", () => {
 		expect(result.isError).toBeUndefined();
 		expect(await Bun.file(path.join(cwd, "first.ts")).text()).toBe(SOURCE);
 		expect(await Bun.file(path.join(cwd, "second.ts")).text()).toBe("export const limit = 2;\n");
+		expect(result.details?.status).toBe("partial");
+		expect(result.details?.perFileResults?.map(file => file.status)).toEqual(["failed", "success"]);
 		expect(textOf(result.content)).toContain("[first.ts] not applied");
 	});
 

@@ -657,6 +657,9 @@ function fileParts(
 			? "Diff preview omitted: change exceeds the preview limit."
 			: undefined;
 	if (checkoutNotice) body.push(<NoteText message={checkoutNotice} />);
+	const partialNotice =
+		details?.status === "partial" ? "Partially applied: some operations were rejected." : undefined;
+	if (partialNotice) body.push(<NoteText message={partialNotice} />);
 	let errorText = "";
 	if (failed) {
 		const display = details && "displayErrorText" in details ? details.displayErrorText : undefined;
@@ -694,6 +697,7 @@ function fileParts(
 	} else {
 		const parts: EditBodyPart[] = [];
 		if (checkoutNotice) parts.push({ k: "note", text: checkoutNotice });
+		if (partialNotice) parts.push({ k: "note", text: partialNotice });
 		const headerDiff = failed ? undefined : details?.diff || previewDiff;
 		if (failed) {
 			if (errorText) parts.push({ k: "error", text: errorText });

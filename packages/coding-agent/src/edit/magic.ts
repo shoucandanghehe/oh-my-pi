@@ -500,6 +500,7 @@ export async function runMagicEdit(options: {
 			const details = result.details;
 			perFileResults.push({
 				path: details?.path ?? section.path,
+				status: "success",
 				checkoutNotice: details?.checkoutNotice,
 				diff: details?.diff ?? "",
 				firstChangedLine: details?.firstChangedLine,
@@ -509,17 +510,19 @@ export async function runMagicEdit(options: {
 			});
 		} else {
 			content.push({ type: "text", text: `[${section.path}] not applied: ${failure}` });
-			perFileResults.push({ path: section.path, diff: "", isError: true, errorText: failure });
+			perFileResults.push({ path: section.path, status: "failed", diff: "", isError: true, errorText: failure });
 		}
 	}
 	const applied = perFileResults.filter(file => !file.isError);
+	const status = applied.length === 0 ? "failed" : applied.length === perFileResults.length ? "success" : "partial";
 	return {
 		content,
 		details: {
+			status,
 			diff: applied.map(file => file.diff).join("\n"),
 			firstChangedLine: applied[0]?.firstChangedLine,
 			perFileResults,
 		},
-		isError: applied.length === 0 ? true : undefined,
+		isError: status === "failed" ? true : undefined,
 	};
 }
