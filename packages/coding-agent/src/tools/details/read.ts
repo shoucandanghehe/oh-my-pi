@@ -139,7 +139,7 @@ export function formatMergedBraceLine(
 	if (shouldAddLineNumbers) {
 		return { model: `${startLine}-${endLine}|${merged}`, display: merged };
 	}
-	return { model: merged, display: merged };
+	return { model: `${startLine}-${endLine}: ${merged}`, display: merged };
 }
 
 /** Format a structural summary using the supplied file-display preferences. */
@@ -213,7 +213,8 @@ export function formatReadSummary(
 	let elidedLines = 0;
 	for (const unit of units) {
 		if (unit.kind === "elided") {
-			modelParts.push("…");
+			// A hashline range would mark both hidden endpoints as seen by the editor.
+			modelParts.push(shouldAddHashLines || shouldAddLineNumbers ? "…" : `${unit.startLine}-${unit.endLine}: …`);
 			displayParts.push("…");
 			elidedRanges.push({ start: unit.startLine, end: unit.endLine });
 			elidedLines += unit.endLine - unit.startLine + 1;
