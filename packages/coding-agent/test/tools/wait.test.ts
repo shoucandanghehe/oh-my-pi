@@ -609,7 +609,7 @@ describe("wait", () => {
 			{ ownerId: "Main" },
 		);
 		const updates: CoordinationDetails[] = [];
-		const waiting = new WaitTool(session(manager)).execute("wait", {}, undefined, update => {
+		const waiting = new WaitTool(session(manager)).execute("wait", { untilEvent: true }, undefined, update => {
 			if (update.details) updates.push(update.details);
 		});
 		manager.publishCompleted("bash", "unrelated", { text: "done" }, { ownerId: "Other" });
@@ -952,6 +952,22 @@ describe("wait", () => {
 			);
 			expect((await elapse(interactive, 90_000)).useless).toBe(true);
 			expect(manager.getJob(job.id)?.foregroundWindowSpent).toBe(true);
+		});
+
+		test("untilEvent skips one idle window, still delivers steering, then restores scheduled snapshots", async () => {
+			const { manager, job } = idleJob(true);
+			const tool = new WaitTool(session(manager, "Main", false, idleTimeout("90s")));
+			const steered = new AbortController();
+			const waiting = tool.execute("wait-event", { untilEvent: true }, steered.signal);
+			await flushMicrotasks();
+			vi.advanceTimersByTime(180_000);
+			expect(await stillPending(waiting)).toBe(true);
+			steered.abort(TOOL_INTERRUPT_ABORT_REASON);
+			expect((await waiting).details).toMatchObject({ interrupted: true });
+			expect((await elapse(tool, 90_000)).details).toMatchObject({ elapsed: true });
+			const next = tool.execute("wait-done", { untilEvent: true });
+			job.resolve("built");
+			expect((await next).details?.jobs?.[0]).toMatchObject({ status: "completed", resultText: "built" });
 		});
 
 		test("none blocks until the job settles without spending credit", async () => {

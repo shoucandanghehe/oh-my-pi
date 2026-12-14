@@ -155,6 +155,8 @@ export interface CoordinationDetails {
 	 * timed out). Display only: its card shows no body and strikes its icon through.
 	 */
 	expired?: boolean;
+	/** The idle window expired before any job, service or message woke this call. */
+	elapsed?: boolean;
 	/** This elapsed result delivered complete lines that the reader will not receive again. */
 	hasNewOutput?: boolean;
 }
