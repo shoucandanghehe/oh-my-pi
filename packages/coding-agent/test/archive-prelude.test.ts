@@ -439,6 +439,33 @@ describe("archive activity", () => {
 		expect(await call<ArchiveSearchHit[]>({ action: "search", query: "builtin" })).toEqual([]);
 	});
 
+	it("counts partial edits separately from failures without inferring an outcome from old output", async () => {
+		const id = `edits-${crypto.randomUUID()}`;
+		writeTranscript(sessionFile(app, id), id, app, [
+			assistant(at(11), [toolCall("changed", "edit", {}), toolCall("legacy", "edit", {})]),
+			entry(at(12), {
+				role: "toolResult",
+				toolName: "edit",
+				toolCallId: "changed",
+				isError: true,
+				content: [{ type: "text", text: "applied diff" }],
+				details: { status: "partial" },
+			}),
+			toolResult(at(13), "legacy", "edit", "Partial edit."),
+			assistant(at(14), [toolCall("failed", "edit", {})]),
+			toolResult(at(15), "failed", "edit", "invalid input", true),
+		]);
+		const calls = await call<ArchiveCall[]>({ action: "calls", tool: "edit" });
+		expect(calls.map(row => [row.callId, row.editStatus]).sort()).toEqual([
+			["changed", "partial"],
+			["failed", null],
+			["legacy", null],
+		]);
+		expect(await call<ArchiveStat[]>({ action: "stats", tool: "edit" })).toEqual([
+			{ key: "edit", calls: 3, partial: 1, errors: 1 },
+		]);
+	});
+
 	it("counts calls and errors by tool, session, and day", async () => {
 		const counts = (stats: ArchiveStat[]) => stats.map(stat => [stat.key, stat.calls, stat.errors]);
 		expect(counts(await call({ action: "stats" }))).toEqual([

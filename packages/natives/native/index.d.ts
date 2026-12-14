@@ -6178,6 +6178,11 @@ export interface TranscriptCall {
   /** UTF-16 length of the whole result text. */
   resultChars?: number
   isError?: boolean
+  /**
+   * Recorded outcome of an edit. Absent for older calls without an explicit
+   * status.
+   */
+  editStatus?: 'success' | 'partial' | 'failed'
   /** The last 4,000 characters of the thinking and reply before the call. */
   reasoning?: string
   model?: string
@@ -6366,6 +6371,8 @@ export interface TranscriptStat {
   key?: string
   calls: number
   errors: number
+  /** Partially applied edits, separate from failed calls. */
+  partial: number
 }
 
 /**
