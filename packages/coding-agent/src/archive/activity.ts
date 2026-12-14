@@ -5,6 +5,7 @@
  */
 import * as fs from "node:fs";
 import {
+	type EditFileOutcome,
 	type TranscriptCallFilter,
 	type TranscriptFile,
 	type TranscriptHeader,
@@ -55,6 +56,7 @@ export interface ArchiveCall extends ArchiveOrigin {
 	result: string | null;
 	resultChars: number | null;
 	isError: boolean | null;
+	editStatus: EditFileOutcome["status"] | null;
 	reasoning: string | null;
 	model: string | null;
 	version: string | null;
@@ -77,6 +79,7 @@ export interface ArchiveStat {
 	key: string | null;
 	calls: number;
 	errors: number;
+	partial: number;
 }
 
 /** One record of a transcript, whole. */
@@ -138,6 +141,7 @@ export async function archiveCalls(
 		result: call.result ?? null,
 		resultChars: call.resultChars ?? null,
 		isError: call.isError ?? null,
+		editStatus: call.editStatus ?? null,
 		reasoning: scope.includeThinking === false ? null : (call.reasoning ?? null),
 		model: call.model ?? null,
 		version: call.version ?? null,
@@ -229,18 +233,20 @@ export async function archiveStats(
 	});
 	const origin = originOf(transcripts, found.headers, scope);
 	const buckets = new Map<string | null, ArchiveStat>();
-	const totals = { calls: 0, errors: 0 };
+	const totals = { calls: 0, errors: 0, partial: 0 };
 	for (const counted of found.stats) {
 		const key = perOrigin ? origin(counted.file)[by] : (counted.key ?? null);
 		let bucket = buckets.get(key);
 		if (!bucket) {
-			bucket = { key, calls: 0, errors: 0 };
+			bucket = { key, calls: 0, errors: 0, partial: 0 };
 			buckets.set(key, bucket);
 		}
 		bucket.calls += counted.calls;
 		bucket.errors += counted.errors;
+		bucket.partial += counted.partial;
 		totals.calls += counted.calls;
 		totals.errors += counted.errors;
+		totals.partial += counted.partial;
 	}
 	const all = [...buckets.values()];
 	if (by === "day") all.sort((a, b) => (b.key ?? "").localeCompare(a.key ?? ""));
@@ -419,7 +425,8 @@ function primaryArgument(args: Record<string, unknown>): string {
 }
 
 /** `1,234 calls · 56 errors (4.5%)`. */
-function countLabel(counted: { calls: number; errors: number }): string {
+function countLabel(counted: Omit<ArchiveStat, "key">): string {
 	const share = counted.calls > 0 ? ` (${((counted.errors / counted.calls) * 100).toFixed(1)}%)` : "";
-	return `${formatCount("call", counted.calls)} · ${formatCount("error", counted.errors)}${share}`;
+	const partial = counted.partial ? ` · ${counted.partial} partial` : "";
+	return `${formatCount("call", counted.calls)} · ${formatCount("error", counted.errors)}${share}${partial}`;
 }

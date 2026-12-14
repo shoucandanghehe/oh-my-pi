@@ -125,6 +125,10 @@ pub struct TranscriptCall {
 	/// UTF-16 length of the whole result text.
 	pub result_chars: Option<u32>,
 	pub is_error:     Option<bool>,
+	/// Recorded outcome of an edit. Absent for older calls without an explicit
+	/// status.
+	#[napi(ts_type = "'success' | 'partial' | 'failed'")]
+	pub edit_status:  Option<String>,
 	/// The last 4,000 characters of the thinking and reply before the call.
 	pub reasoning:    Option<String>,
 	pub model:        Option<String>,
@@ -229,11 +233,13 @@ pub struct TranscriptStatsOptions<'env> {
 /// Calls of one transcript counted under one key.
 #[napi(object)]
 pub struct TranscriptStat {
-	pub file:   u32,
+	pub file:    u32,
 	/// `null` when the fact is unknown, and for `by: "none"`.
-	pub key:    Option<String>,
-	pub calls:  u32,
-	pub errors: u32,
+	pub key:     Option<String>,
+	pub calls:   u32,
+	pub errors:  u32,
+	/// Partially applied edits, separate from failed calls.
+	pub partial: u32,
 }
 
 /// What [`transcript_stats`] counted.
@@ -469,7 +475,7 @@ pub fn transcript_stats<'env>(
 			ct,
 			move |file, records| {
 				let paired = pair_calls(records);
-				let mut buckets: HashMap<Option<String>, (u32, u32)> = HashMap::new();
+				let mut buckets: HashMap<Option<String>, (u32, u32, u32)> = HashMap::new();
 				for row in paired.calls.iter().filter(|row| matcher.matches(row)) {
 					let key = match by {
 						TranscriptStatsKey::Tool => Some(row.call.tool.to_string()),
@@ -483,13 +489,23 @@ pub fn transcript_stats<'env>(
 					};
 					let bucket = buckets.entry(key).or_default();
 					bucket.0 += 1;
-					if row.outcome.as_ref().is_some_and(|outcome| outcome.is_error) {
-						bucket.1 += 1;
+					if let Some(outcome) = &row.outcome {
+						if outcome.edit_status == Some("partial") {
+							bucket.2 += 1;
+						} else if outcome.is_error {
+							bucket.1 += 1;
+						}
 					}
 				}
 				buckets
 					.into_iter()
-					.map(|(key, (calls, errors))| TranscriptStat { file, key, calls, errors })
+					.map(|(key, (calls, errors, partial))| TranscriptStat {
+						file,
+						key,
+						calls,
+						errors,
+						partial,
+					})
 					.collect()
 			},
 			|_| 0.0,
@@ -801,11 +817,12 @@ struct ToolCall<'a> {
 
 /// The result of a tool call.
 struct Outcome<'a> {
-	call_id:  Cow<'a, str>,
-	tool:     Option<Cow<'a, str>>,
-	at:       i64,
-	text:     Cow<'a, str>,
-	is_error: bool,
+	call_id:     Cow<'a, str>,
+	tool:        Option<Cow<'a, str>>,
+	at:          i64,
+	text:        Cow<'a, str>,
+	is_error:    bool,
+	edit_status: Option<&'a str>,
 }
 
 /// One record in transcript order; a message's thinking precedes its reply,
@@ -974,12 +991,22 @@ fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 			let Some(call_id) = message.tool_call_id.0 else {
 				return;
 			};
+			let edit_status = match (message.tool_name.0.as_deref(), message.details) {
+				(Some("edit" | "apply_patch"), Some(raw)) => {
+					serde_json::from_str::<EditDetails>(raw.get())
+						.ok()
+						.map(|details| details.status)
+						.filter(|status| matches!(*status, "success" | "partial" | "failed"))
+				},
+				_ => None,
+			};
 			out.push(Record::Outcome(Outcome {
 				call_id,
 				tool: message.tool_name.0,
 				at,
 				text: join_text(message.content),
 				is_error: message.is_error == Some(true),
+				edit_status,
 			}));
 		},
 		_ => {},
@@ -1050,6 +1077,9 @@ fn call_output(file: u32, row: &CallRow<'_>, texts: &[Utterance<'_>]) -> Transcr
 		result: outcome.map(|outcome| excerpt(&outcome.text, RESULT_EDGE).into_owned()),
 		result_chars: outcome.map(|outcome| clamp_u32(outcome.text.encode_utf16().count() as u64)),
 		is_error: outcome.map(|outcome| outcome.is_error),
+		edit_status: outcome
+			.and_then(|outcome| outcome.edit_status)
+			.map(str::to_owned),
 		reasoning: row
 			.reasoning
 			.map(|anchor| tail(&reasoning_text(texts, anchor), REASONING_CHARS).into_owned()),
@@ -1245,6 +1275,13 @@ struct Message<'a> {
 	tool_name:    Str<'a>,
 	#[serde(default, rename = "isError")]
 	is_error:     Option<bool>,
+	#[serde(default, borrow)]
+	details:      Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct EditDetails<'a> {
+	status: &'a str,
 }
 
 #[derive(Deserialize)]
