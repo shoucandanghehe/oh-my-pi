@@ -219,6 +219,22 @@ describe("tool command help and runner", () => {
 		}
 	});
 
+	it("shows fixed values without shifting the command's existing positional arguments", async () => {
+		const schema = obj({ op: { const: "propose" }, id: str, publish: { type: "boolean", const: false } }, [
+			"op",
+			"id",
+		]);
+		const help = renderToolHelp({ name: "fixture", schema });
+		expect(help).toContain("fixture <id> [OPTIONS]");
+		expect(help).toContain("--op {propose}");
+		expect(help).toContain("--publish {false}");
+		expect(await parse(schema, ["target", "--op", "propose", "--publish", "false"])).toEqual({
+			op: "propose",
+			id: "target",
+			publish: false,
+		});
+	});
+
 	it("lists and accepts a Zod record as a JSON object flag", async () => {
 		const schema = z.object({ tags: z.record(z.string(), z.string()).optional() }).toJsonSchema();
 		expect(renderToolHelp({ name: "fixture", schema })).toContain("--tags <JSON_OBJECT>");
@@ -234,7 +250,7 @@ describe("tool command help and runner", () => {
 					{ tag: { type: "string", enum: ["a", "b"] }, labels: { ...obj({}), additionalProperties: str } },
 					["tag", "labels"],
 				),
-				parts: { type: "array", items: obj({ id: { type: "integer" } }, ["id"]) },
+				parts: { type: "array", items: obj({ id: { type: "integer" }, version: { const: 0 } }, ["id"]) },
 			},
 			["name", "meta"],
 		);
@@ -251,6 +267,7 @@ describe("tool command help and runner", () => {
 				"      .meta.labels <JSON_OBJECT>  (required)",
 				"      .parts <JSON_OBJECT>[]",
 				"      .parts[].id <INTEGER>  (required)",
+				"      .parts[].version {0}",
 				"",
 			].join("\n"),
 		);
