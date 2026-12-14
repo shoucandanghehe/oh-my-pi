@@ -40,17 +40,23 @@ export interface FileChangeCall {
 	readonly result: { readonly content: readonly never[]; readonly details: unknown; readonly isError: false };
 }
 
-/**
- * The cards for the files the settled `toolName` call `toolCallId` changed, from its result's `details`:
- * edits and writes in order, or one `changes` card for a batch; none for other tools.
- */
-export function fileChangeCalls(toolCallId: string, toolName: string, details: unknown): FileChangeCall[] {
+/** Settled file changes before the transcript groups large batches into a single card. */
+export function fileChangeDispatches(
+	toolName: string,
+	details: unknown,
+): { index: number; dispatch: FileChangeDispatch }[] {
 	if (REPORTERS[toolName] !== true || !isRecord(details) || !Array.isArray(details.changes)) return [];
 	const changes: { index: number; dispatch: FileChangeDispatch }[] = [];
 	details.changes.forEach((change: unknown, index: number) => {
 		if (!isRecord(change) || (change.tool !== "edit" && change.tool !== "write") || !isRecord(change.args)) return;
 		changes.push({ index, dispatch: { tool: change.tool, args: change.args, inner: change.inner } });
 	});
+	return changes;
+}
+
+/** Individual edit and write cards, or one expandable card for a large batch. */
+export function fileChangeCalls(toolCallId: string, toolName: string, details: unknown): FileChangeCall[] {
+	const changes = fileChangeDispatches(toolName, details);
 	if (changes.length < BATCH_MIN_FILES) {
 		return changes.map(({ index, dispatch }) => ({
 			id: `${toolCallId}:change:${index}`,

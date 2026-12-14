@@ -10,6 +10,7 @@ import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 import {
 	canReplayRemoteCompaction,
+	compactionWorkMessage,
 	getAnthropicCompactionPayload,
 	isTurnStartEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
@@ -970,6 +971,8 @@ export function buildBranchContext(
 			}
 		} else {
 			for (let i = retainedStart; i < compactionIdx; i++) appendMessage(path[i]);
+			const work = compactionWorkMessage(compaction);
+			if (work) pushMessage(work);
 		}
 
 		// Display transcript: emit the summary at the chronological compaction
