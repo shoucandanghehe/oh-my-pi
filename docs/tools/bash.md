@@ -113,6 +113,7 @@ The tool returns a `text` content block plus optional `details` and image blocks
   - completion/failure updates carry final text and `details.async.state: "completed" | "failed"`. A non-zero exit or timeout is recorded as a failed background job.
   - the `async-result` follow-up names the job by its command on one line (line breaks as `\n`, the middle elided past 400 characters): `Background job <id> (<command>) has completed.`, or `── Job <id> (<command>) ──` in a batch.
 - Background output notices (`notify`):
+  - Leave `notify` unset for build steps, test counts and final status. The job card and `proc://` show progress. For a finite command, `wait({ untilEvent: true })` waits for the outcome without periodic model calls. Reserve `notify` for events that need action while the command is running: each notice wakes the model.
   - while a background job or a named service runs, each output line (stdout and stderr, as merged for the model) matching the `notify` regex is delivered as an `async-notify` follow-up; lines that match within 200 ms of the first go out together. The notice names a job by its command and a service by its name, and says whether it is still running.
   - delivery is the result's: a new turn when the session is idle, an aside between requests otherwise, and the end of a blocked `wait` (which returns `Wait interrupted by message.`, the notice following it).
   - A job’s notices follow its owner. Named-service matches are sent while the owning session is connected; output printed while away is not replayed.

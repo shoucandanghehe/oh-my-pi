@@ -349,7 +349,9 @@ describe("notify delivery", () => {
 			id: "build",
 			ownerId: "Main",
 		});
-		const active = createSession([{ content: [{ type: "toolCall", name: "wait", arguments: {} }] }]);
+		const active = createSession([
+			{ content: [{ type: "toolCall", name: "wait", arguments: { untilEvent: true } }] },
+		]);
 		const notify = active.openAsyncNotify({
 			id: "build",
 			type: "bash",

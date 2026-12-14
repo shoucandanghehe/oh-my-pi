@@ -10,7 +10,9 @@
 
 ## Input and availability
 
-`wait` has no arguments. It is an essential, read-approved, interruptible tool available when async jobs, peer messaging, or supervised services are enabled; it does not select a particular peer or job.
+`wait` is an essential, read-approved, interruptible tool available when async jobs, peer messaging, or supervised services are enabled. It watches all caller-owned jobs and services.
+
+Use `wait({ untilEvent: true })` for a finite build, test run, or CI watcher whose result matters. This skips the idle snapshot for this call. Job tiles still update, and completion, failure, `notify`, messages and steering still wake the caller. Reply-only waits keep their ladder. `wait({})` follows `wait.idleTimeout`; an elapsed snapshot carries `details.elapsed: true`.
 
 ## Behavior
 
