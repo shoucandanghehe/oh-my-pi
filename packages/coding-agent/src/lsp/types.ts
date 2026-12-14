@@ -14,6 +14,8 @@ export const lspSchema = type({
 	line: "number?",
 	symbol: "string?",
 	query: "string?",
+	"fuzzy?": type.boolean.describe("File symbols: include case-insensitive substring matches even with exact hits."),
+	"full?": type.boolean.describe("File symbols: expand matched subtrees beyond direct members."),
 	new_name: "string?",
 	apply: "boolean?",
 	"all_worktrees?": type.boolean.describe(
