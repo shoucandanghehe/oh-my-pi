@@ -128,20 +128,21 @@ describe("status line VCS refresh", () => {
 		expect(await paint(line)).toContain("after");
 	});
 
-	it("drops the old repository's facts when the cwd moves", async () => {
+	it("updates the path and repository together when the viewed session moves", async () => {
 		let cwd = "/repo/a";
-		vi.spyOn(utils, "getProjectDir").mockImplementation(() => cwd);
 		const repos: Record<string, VcsRepo> = {
 			"/repo/a": gitRepo("/repo/a", () => refHead("branch-a")),
 			"/repo/b": gitRepo("/repo/b", () => refHead("branch-b")),
 		};
 		mockRepos(dir => repos[dir] ?? null);
-		const line = statusLine(statusSession(), gitBar);
+		const line = statusLine(statusSession({ sessionManager: { getCwd: () => cwd } }), bar(["path", "git"]));
 		expect(await paint(line)).toContain("branch-a");
+		expect(lineText(line)).toContain("/repo/a");
 
 		cwd = "/repo/b";
 		line.invalidateVcs();
 		expect(lineText(line)).not.toContain("branch-a");
+		expect(lineText(line)).toContain("/repo/b");
 		await flushStatus();
 		expect(lineText(line)).toContain("branch-b");
 

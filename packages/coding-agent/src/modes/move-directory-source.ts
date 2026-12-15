@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { resolveMovePath } from "../tools/path-utils";
 import type { MoveDirectorySource, MoveDirectoryEntry } from "./view-model/overlays/move-overlay";
 
 /** TTL for the directory listing cache (ms). */
@@ -41,15 +41,6 @@ function entryIsDirectory(dir: string, entry: fs.Dirent): boolean {
 	}
 }
 
-/** Resolve a user-typed path (`~`, absolute, or relative to `cwd`) to an absolute path. */
-export function resolveMovePath(input: string, cwd: string): string {
-	const trimmed = input.trim();
-	if (trimmed === "~") return os.homedir();
-	if (trimmed.startsWith("~/")) return path.join(os.homedir(), trimmed.slice(2));
-	if (path.isAbsolute(trimmed)) return path.normalize(trimmed);
-	return path.resolve(cwd, trimmed);
-}
-
 /** If `input` resolves to an existing directory, return it; otherwise `null`. */
 export function resolveExistingDirectory(input: string, cwd: string): string | null {
 	const resolved = resolveMovePath(input, cwd);
@@ -78,7 +69,7 @@ function searchDirectories(prefix: string, cwd: string, max: number): MoveDirect
 	if (!prefix) return listChildDirectories(cwd, max);
 
 	// Split into base dir + query so dot-prefixed segments can reveal hidden directories.
-	const norm = prefix.replace(/\\/g, "/");
+	const norm = path.sep === "\\" ? prefix.replaceAll("\\", "/") : prefix;
 	const slashIdx = norm.lastIndexOf("/");
 	let baseDir: string;
 	let query: string;
@@ -93,10 +84,11 @@ function searchDirectories(prefix: string, cwd: string, max: number): MoveDirect
 
 	const includeHidden = query.startsWith(".");
 
-	// If the prefix already resolves to an existing directory, list its children.
-	// A dot-prefixed query is treated as a filter so hidden directories become reachable.
-	const resolved = includeHidden ? null : resolveExistingDirectory(prefix, cwd);
-	if (resolved) return listChildDirectories(resolved, max);
+	// Keep the directory itself selected when Tab fills the field, even if it has children.
+	const resolved = query === "." ? null : resolveExistingDirectory(prefix, cwd);
+	if (resolved) {
+		return [{ value: resolved, label: "Move here" }, ...listChildDirectories(resolved, max - 1)];
+	}
 
 	const lower = query.toLowerCase();
 	const results: MoveDirectoryEntry[] = [];

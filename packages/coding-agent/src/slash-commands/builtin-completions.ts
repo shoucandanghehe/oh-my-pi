@@ -14,7 +14,7 @@ import { replaceTabs } from "../utils/text-width";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { encodeLocalPath } from "../modes/local-file-editor";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
-import { expandTilde } from "../tools/path-utils";
+import { resolveMovePath } from "../tools/path-utils";
 import type { SubcommandDef, TuiSlashCommandRuntime } from "./types";
 
 /** Options shared by the declarative subcommand completers. */
@@ -306,21 +306,20 @@ const UNTERMINATED_DIRECTORY = process.platform === "win32" ? /(?:^|[\\/])\.{1,2
  * Tab accepts the highlighted suggestion, so only a prefix ending in a separator lists children;
  * `..`, `~`, `foo/.` complete the separator first instead of jumping into the first child.
  */
-export function buildDirectoryArgumentCompletions(): (prefix: string) => Promise<AutocompleteItem[] | null> {
+export function buildDirectoryArgumentCompletions(
+	runtime?: TuiSlashCommandRuntime,
+): (prefix: string) => Promise<AutocompleteItem[] | null> {
 	return async (argumentPrefix: string) => {
 		const prefix = argumentPrefix.trim();
 		if (UNTERMINATED_DIRECTORY.test(prefix)) return [{ value: `${prefix}/`, label: `${prefix}/` }];
 
-		const cwd = getProjectDir();
-		const expandedPrefix = expandTilde(prefix);
-		const isAbsolute = path.isAbsolute(expandedPrefix);
-		const resolvedPrefix = isAbsolute ? expandedPrefix : path.join(cwd, expandedPrefix);
-
+		const cwd = runtime ? runtime.ctx.sessionManager.getCwd() : getProjectDir();
+		const isAbsolute = path.isAbsolute(prefix);
 		const listsChildren = prefix === "" || TRAILING_SEPARATOR.test(prefix);
-		const searchDir = listsChildren ? resolvedPrefix : path.dirname(resolvedPrefix);
-		const searchPrefix = listsChildren ? "" : path.basename(resolvedPrefix).toLowerCase();
-
 		try {
+			const resolvedPrefix = prefix ? resolveMovePath(prefix, cwd) : cwd;
+			const searchDir = listsChildren ? resolvedPrefix : path.dirname(resolvedPrefix);
+			const searchPrefix = listsChildren ? "" : path.basename(resolvedPrefix).toLowerCase();
 			const entries = await fs.readdir(searchDir, { withFileTypes: true });
 			const suggestions: AutocompleteItem[] = [];
 			for (const entry of entries) {
@@ -381,11 +380,11 @@ export function buildLocalFileArgumentCompletions(
 function directoryCompletionValue(prefix: string, isAbsolute: boolean, absoluteValue: string, cwd: string): string {
 	const normalized = path.normalize(absoluteValue);
 	if (prefix === "~" || prefix.startsWith("~/")) {
-		return `~/${path.relative(os.homedir(), normalized).replaceAll("\\", "/")}/`;
+		return `~/${path.relative(os.homedir(), normalized).replaceAll(path.sep, "/")}/`;
 	}
 	// Absolute stays absolute, including Windows drive paths (`C:/…`, `C:\…`).
-	if (isAbsolute) return `${normalized.replaceAll("\\", "/")}/`;
-	const relative = path.relative(cwd, normalized).replaceAll("\\", "/");
+	if (isAbsolute) return `${normalized.replaceAll(path.sep, "/")}/`;
+	const relative = path.relative(cwd, normalized).replaceAll(path.sep, "/");
 	// The project directory itself: `""` would render as `/`, the filesystem root.
 	if (relative === "") return "./";
 	return prefix.startsWith("./") ? `./${relative}/` : `${relative}/`;

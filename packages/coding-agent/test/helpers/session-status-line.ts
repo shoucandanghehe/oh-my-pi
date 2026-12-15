@@ -4,6 +4,7 @@
  */
 import "../../src/ui/styles/status";
 import { signal } from "@oh-my-pi/pi-tui";
+import { getProjectDir } from "@oh-my-pi/pi-utils";
 import type { StatusLineSegmentId } from "../../src/config/status-line-schema";
 import { SessionStatusLine } from "../../src/modes/interactive/status-line";
 import type { StatusLineSettings } from "../../src/modes/view-model/status-line/types";
@@ -19,6 +20,7 @@ export type StatusSessionStub = Record<string, unknown>;
 /** A session the status line can read: no model, no usage, no activity unless `overrides` say so. */
 export function statusSession(overrides: StatusSessionStub = {}): AgentViewSession {
 	const sessionManager = {
+		getCwd: () => getProjectDir(),
 		getSessionName: () => undefined,
 		getSessionId: () => "session-id",
 		getUsageStatistics: () => ({
