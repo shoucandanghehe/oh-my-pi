@@ -19,6 +19,7 @@ import {
 	type TerminalTitleState,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import { nativeRendering, setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
+import * as env from "@oh-my-pi/pi-tui/driver/caps/env";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { mockWindowsConsoleTitle, type WindowsConsoleTitleMock } from "./terminal-title-test-utils";
 
@@ -386,6 +387,19 @@ describe("reporting the session to Tern", () => {
 		expect([...writes.matchAll(OSC7)].map(match => match[1])).toEqual([
 			`file://${os.hostname()}/work/my%20project`,
 			`file://${os.hostname()}/work/other`,
+		]);
+	});
+
+	it.skipIf(process.platform === "win32")("updates the Windows Tern folder chip when WSL omits TERM_PROGRAM", () => {
+		delete Bun.env.TERM_PROGRAM;
+		using _wsl = spyOn(env, "isWslInWindowsTern").mockReturnValue(true);
+		let cwd = "/home/user";
+		setTerminalSessionSource({ file: () => undefined, cwd: () => cwd });
+		cwd = "/home/user/code";
+		setSessionTerminalTitle("project", cwd);
+		expect([...writes.matchAll(OSC7)].map(match => match[1])).toEqual([
+			`file://${os.hostname()}/home/user`,
+			`file://${os.hostname()}/home/user/code`,
 		]);
 	});
 

@@ -2333,7 +2333,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"status.cost": showUsage,
 				"status.usage": showUsage,
 				"status.cache": () => void this.handleSessionCommand(),
-				"status.path": () => openPath(this.sessionManager.getCwd()),
+				"status.path": () => openPath(this.statusLine.facts().cwd),
 				"status.tree": () => void this.showTreeSelector(),
 				"thinking.cycle": () => this.#inputController.cycleThinkingFromComposer(),
 				"thinking.set": value => this.#inputController.setThinkingFromComposer(value),

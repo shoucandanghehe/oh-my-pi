@@ -23,6 +23,7 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { isWslInWindowsTern } from "@oh-my-pi/pi-tui/driver/caps/env";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { setBlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import { floats } from "@oh-my-pi/pi-tui/native/reconcile";
@@ -216,6 +217,10 @@ export class AppFrame {
 		});
 		this.composer.addActionHandler((act, value) => {
 			if (!isComposerBarAction(act)) return false;
+			// Windows Tern joins the WSL picker root and its selection with backslashes.
+			if (act === "session.move" && value?.includes("\\") && !value.startsWith("\\\\") && isWslInWindowsTern()) {
+				value = value.replaceAll("\\", "/");
+			}
 			const routes = this.#barLive.peek()?.actions;
 			// The prediction's controls wait for the session's: the last click replays on releaseStartupInput.
 			if (routes) routes[act](value);

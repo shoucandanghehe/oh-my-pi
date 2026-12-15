@@ -255,6 +255,12 @@ describe("CommandController /wt", () => {
 });
 
 describe("CommandController /move", () => {
+	it.skipIf(process.platform === "win32")("moves to the filesystem root when the picker returns /", async () => {
+		const { ctx, state } = createMoveContext("/home/user");
+		await new CommandController(ctx).handleMoveCommand("/");
+		expect(state.movedTo).toBe("/");
+	});
+
 	afterEach(() => vi.restoreAllMocks());
 
 	it("relocates the active session before re-scoping cwd-derived state", async () => {

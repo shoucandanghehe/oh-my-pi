@@ -7,11 +7,8 @@ import type { MoveOverlayResult } from "@oh-my-pi/pi-coding-agent/modes/view-mod
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { Settings } from "../../../src/config/settings";
 import { extensionOverlay } from "../../../src/modes/controllers/extension-ui-blocks";
-import {
-	moveDirectorySource,
-	resolveExistingDirectory,
-	resolveMovePath,
-} from "../../../src/modes/move-directory-source";
+import { moveDirectorySource, resolveExistingDirectory } from "../../../src/modes/move-directory-source";
+import { resolveMovePath } from "../../../src/tools/path-utils";
 import { singleNode } from "../../../src/ui/extensions/render-output";
 import { MoveOverlay } from "../../../src/ui/overlays/panels/move-overlay";
 import { nativeShell } from "../../helpers/native-shell";
@@ -124,6 +121,11 @@ describe("MoveOverlay", () => {
 		expect(drive(tmp, ...steps).result).toEqual(
 			directory === undefined ? undefined : { directory: directory.replace("{tmp}", tmp) },
 		);
+	});
+
+	it("confirms the accepted directory even if it contains subdirectories", () => {
+		fs.mkdirSync(path.join(tmp, "alpha", "child"));
+		expect(drive(tmp, "tab", "enter").result).toEqual({ directory: path.join(tmp, "alpha") });
 	});
 
 	it("does not stat every directory entry per keystroke", () => {

@@ -93,7 +93,7 @@ import { formatCompactQuota } from "../../advisor/advisor-config-types";
 import { resolveTernPane, type TernPane } from "../../tools/browser/tern/kind";
 import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from "../../tools/browser/tern/wire";
 import { outputMeta } from "../../tools/output-meta";
-import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
+import { resolveMovePath } from "../../tools/path-utils";
 import { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
 import { sanitizeDisplayWarning, shortenEmbeddedPaths } from "../../utils/render-utils";
 import {
@@ -1859,14 +1859,12 @@ export class CommandController {
 			input = result.directory;
 		}
 
-		const unquoted = stripOuterDoubleQuotes(input);
-		if (!unquoted) {
+		const cwd = this.ctx.sessionManager.getCwd();
+		const resolvedPath = resolveMovePath(input, cwd);
+		if (!resolvedPath) {
 			this.ctx.showError("Usage: /move <path>");
 			return;
 		}
-
-		const cwd = this.ctx.sessionManager.getCwd();
-		const resolvedPath = resolveToCwd(unquoted, cwd);
 
 		// If the directory doesn't exist, offer to create it.
 		let isDirectory: boolean;
