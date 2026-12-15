@@ -68,13 +68,21 @@ let words: Intl.Segmenter | undefined;
 const JOINERS = "/-+\\~_.";
 
 function wordAt(text: string, offset: number): [number, number] {
+	// URL punctuation joins the whole link, but remains a separator in ordinary prose.
+	for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'`]+/gi)) {
+		if (match.index > offset) break;
+		const end = match.index + match[0].replace(/[.,;:!?)\]}]+$/, "").length;
+		if (offset < end) return [match.index, end];
+	}
 	let start = 0;
 	let end = 0;
 	let previousWord = false;
 	let previousJoiner = false;
 	words ??= new Intl.Segmenter(undefined, { granularity: "word" });
 	for (const part of words.segment(text)) {
-		const joiner = part.segment.length === 1 && JOINERS.includes(part.segment);
+		const joiner =
+			part.segment.length === 1 &&
+			(JOINERS.includes(part.segment) || (part.segment === ":" && /\d/.test(text.charAt(part.index + 1))));
 		const word = !!part.isWordLike || joiner;
 		if (!(previousWord && word && (previousJoiner || joiner))) {
 			if (end > offset) break;
@@ -161,12 +169,11 @@ export class TranscriptPointer {
 	#focus?: Span;
 	#unit: Unit = "cell";
 	#active = false;
-	#press?: Pointer;
+	#press?: { col: number; pointer: Pointer };
 	#lastClick?: { word: Span; time: number; count: number };
 	#grab?: number;
 	#thumbRow = 0;
 	#preferredColumn: number | undefined;
-	#edge?: Pointer;
 	#timer?: Timer;
 
 	constructor(readonly host: PointerHost) {}
@@ -221,7 +228,7 @@ export class TranscriptPointer {
 		this.#view = view;
 		if (!view.scrollbar) this.#grab = undefined;
 		if (!view.scrollbar || view.top >= view.doc.rows - view.rows) this.#tailHover = false;
-		if (this.#edge && previous?.top !== view.top) this.#extend(this.#edge);
+		if (this.holdingTranscript && previous?.top !== view.top) this.#extend(this.#press!.pointer);
 		const bounds = this.#bounds(doc, block);
 		if (bounds) {
 			for (
@@ -420,7 +427,7 @@ export class TranscriptPointer {
 
 	#stopEdge(): void {
 		clearInterval(this.#timer);
-		this.#timer = this.#edge = undefined;
+		this.#timer = undefined;
 	}
 
 	#autoScroll(pointer: Pointer): void {
@@ -429,15 +436,14 @@ export class TranscriptPointer {
 			this.#stopEdge();
 			return;
 		}
-		this.#edge = pointer;
 		if (this.#timer) return;
 		this.#timer = setInterval(() => {
 			const current = this.#view;
-			if (!this.host.available() || !current || !this.#edge) {
+			if (!this.host.available() || !current || !this.#press) {
 				this.blur();
 				return;
 			}
-			const next = current.top + (this.#edge.row <= 0 ? -1 : 1);
+			const next = current.top + (this.#press.pointer.row <= 0 ? -1 : 1);
 			if (next < 0 || next > current.doc.rows - current.rows) this.#stopEdge();
 			else this.host.scrollTo(next);
 		}, 50);
@@ -491,6 +497,7 @@ export class TranscriptPointer {
 			if (this.host.copyOnSelect()) this.copy();
 		} else {
 			this.#lastClick = undefined;
+			this.#press!.pointer = pointer;
 			if (!this.#inDock) this.#autoScroll(pointer);
 		}
 		return true;
@@ -549,7 +556,7 @@ export class TranscriptPointer {
 		this.#lastClick = { word, time, count };
 		this.#unit = count === 2 ? "word" : count === 3 ? "row" : "cell";
 		this.#origin = this.#focus = this.#unit === "word" ? word : spanAt(source, pointer, this.#unit);
-		this.#press = pointer;
+		this.#press = { col: pointer.col, pointer };
 		this.#active = count > 1;
 	}
 }
