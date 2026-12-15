@@ -74,6 +74,15 @@ describe("fullscreen transcript pointer", () => {
 		expect(term.backend.copySelection()).toBe(false);
 	});
 
+	it("double-clicks a complete file location or URL without adjacent prose", () => {
+		mount(["see src/a-b.ts:31:7: error", "see (https://example.org/a-b?q=5#section)."], { columns: 60 });
+		click(0, 6);
+		click(0, 17);
+		click(1, 15);
+		click(1, 15);
+		expect(copied).toEqual(["src/a-b.ts:31:7", "https://example.org/a-b?q=5#section"]);
+	});
+
 	it("keeps the press word when a double-click drag reverses across it", () => {
 		mount(["one two three"], { copyOnSelect: () => false });
 		click(0, 5);
@@ -161,6 +170,20 @@ describe("fullscreen transcript pointer", () => {
 		mouse("release", 0, 2);
 		expect(term.backend.copySelection()).toBe(false);
 		expect(copied).toEqual(["old", "new"]);
+	});
+
+	it("keeps the anchor on the text and the held end under the pointer when wheeling mid-pane", () => {
+		mount(many, { wheelLines: () => 1 });
+		mouse("press", 1, 0);
+		mouse("drag", 3, 6);
+		mouse("press", 3, 6, "wheel-up");
+		expect(term.screen()[3]).toStartWith("line 17 ");
+		expect(term.backend.copySelection()).toBe(true);
+		expect(copied).toEqual(["line 16\nline 17"]);
+		mouse("release", 3, 6);
+		mouse("press", 3, 6, "wheel-down");
+		expect(term.backend.copySelection()).toBe(true);
+		expect(copied.at(-1)).toBe("line 16\nline 17");
 	});
 
 	it("extends a held drag offscreen, including hidden document rows but excluding the dock, then stops", () => {

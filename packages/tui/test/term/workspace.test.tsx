@@ -570,7 +570,7 @@ it("uses fullscreen word boundaries for paths and URLs and triple-clicks the dis
 			expect(host.copySelection()).toBe(true);
 			click(17, 3, 2);
 			expect(host.copySelection()).toBe(true);
-			expect(copied).toEqual(["beta", lines[0]!, "/tmp/foo-bar_baz.ts", "//example.com/a-b"]);
+			expect(copied).toEqual(["beta", lines[0]!, "/tmp/foo-bar_baz.ts:42", "https://example.com/a-b?x=1#top"]);
 		},
 		{ columns: 50, copySelection: text => copied.push(text) },
 	);
