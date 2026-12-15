@@ -625,6 +625,12 @@ export function normalizePathLikeInput(input: string): string {
 	return stripOuterDoubleQuotes(input.trim());
 }
 
+/** A session move names a directory, including `/`. An empty quoted argument names no target. */
+export function resolveMovePath(input: string, cwd: string): string {
+	const target = normalizePathLikeInput(input);
+	return target && path.resolve(resolveShellDirectory(target, cwd));
+}
+
 const GLOB_PATH_CHARS = ["*", "?", "[", "{"] as const;
 
 export function hasGlobPathChars(filePath: string): boolean {

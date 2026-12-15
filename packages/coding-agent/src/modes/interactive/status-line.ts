@@ -27,7 +27,7 @@ import { getNextTimeBasedPricingTransition, getTimeBasedPricingPeriod } from "@o
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
-import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
+import { getActiveProfile } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { SleepModeState } from "../../session/agent-session-types";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
@@ -747,10 +747,11 @@ export class SessionStatusLine implements StatusLineModel {
 			{ nano: stats.aiuNano ?? 0, unknownCalls: stats.aiuUnknownCalls ?? 0 },
 			this.#focusedAgentId === undefined ? modes.subagentTreeAiu : undefined,
 		);
-		const vcsFacts = this.#vcsFacts(segments);
+		const sessionManager = session.sessionManager;
+		const cwd = sessionManager.getCwd();
+		const vcsFacts = this.#vcsFacts(segments, cwd);
 		const goal = modes.goal ? session.getGoalModeState()?.goal : undefined;
 		const thinkingLevel = session.state.thinkingLevel;
-		const sessionManager = session.sessionManager;
 		const forkBaseline = sessionManager.getForkBaseline();
 		const subagents = this.#subagents();
 		const turnStartedAt = this.#meter().since;
@@ -815,7 +816,7 @@ export class SessionStatusLine implements StatusLineModel {
 				: {}),
 			...(model?.cost ? { pricingPeriod: getTimeBasedPricingPeriod(model.cost, now) } : {}),
 			autoCompact,
-			cwd: getProjectDir(),
+			cwd,
 			home: os.homedir(),
 			...vcsFacts,
 			...(segments.includes("hostname") ? { hostname: (shortHostname ??= os.hostname().split(".")[0]) } : {}),
@@ -867,7 +868,7 @@ export class SessionStatusLine implements StatusLineModel {
 	// ─── VCS ────────────────────────────────────────────────────────────────
 
 	/** Git facts for the bar when a git segment shows; starts a refresh when the cached ones are stale. */
-	#vcsFacts(segments: readonly string[]): Pick<StatusFacts, "git" | "worktree" | "activeRepoRoot"> {
+	#vcsFacts(segments: readonly string[], cwd: string): Pick<StatusFacts, "git" | "worktree" | "activeRepoRoot"> {
 		// Tern reads and shows the checkout itself: nothing to read here.
 		if (!this.#live() || this.#checkoutHomed) return {};
 		const wantsGit = segments.includes("git") || segments.includes("pr");
@@ -875,7 +876,6 @@ export class SessionStatusLine implements StatusLineModel {
 		if (!wantsGit && !wantsPath) return {};
 		if (this.#workspacePane ? !cfgGitEnabled.get(this.#session.settings) : !statusLineHost.gitEnabled()) return {};
 		const snapshot = this.#vcs();
-		const cwd = this.#workspacePane ? this.#session.sessionManager.getCwd() : getProjectDir();
 		const wantsPr = segments.includes("pr");
 		// A preset switch can newly show `pr`: the cached snapshot was read without it.
 		// Read again now — the rate-limited stale path would leave the segment empty for seconds.

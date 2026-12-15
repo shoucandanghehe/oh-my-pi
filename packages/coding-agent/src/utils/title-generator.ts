@@ -29,7 +29,8 @@ import { isLowSignalTitleInput, isNoTitleSentinel, normalizeGeneratedTitle } fro
 import { tinyTitleClient } from "../tiny/title-client";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "../config/spinner-interval";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
-import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
+import { isWslInWindowsTern } from "@oh-my-pi/pi-tui/driver/caps/env";
+import { detectTerminalId, isTernPane } from "@oh-my-pi/pi-tui/driver/caps/identity";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { reportProgramResume } from "./program-resume";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -815,7 +816,7 @@ export function osc7Url(cwd: string, options?: url.PathToFileUrlOptions): string
 }
 
 /**
- * Tell Tern (`TERM_PROGRAM=tern`, nowhere else) what changed about the session:
+ * Tell Tern what changed about the session:
  * the file as an OSC 1337 user variable holding its absolute path in base64 (no
  * file removes the variable), preceded by {@link TERN_RESTORE_VAR}, and the working
  * directory as OSC 7 ({@link osc7Url}), as a shell reports it at each prompt.
@@ -823,7 +824,9 @@ export function osc7Url(cwd: string, options?: url.PathToFileUrlOptions): string
 export function reportTernSession(): void {
 	// OSC 7577 works in any supporting terminal (Tern, Rex, ...), gated by OSC7577_TOKEN.
 	reportProgramResume();
-	if (terminalTitleRuntime.disposed || $env.TERM_PROGRAM?.toLowerCase() !== "tern") return;
+	if (terminalTitleRuntime.disposed) return;
+	// WSL can inherit the Windows Tern pane socket without TERM_PROGRAM.
+	if (!(Bun.env.TERM_PROGRAM ? isTernPane(Bun.env) : isWslInWindowsTern())) return;
 	if (!process.stdout.isTTY || isTerminalHeadless()) return;
 	const file = sessionSource?.file();
 	const resolvedFile = file ? path.resolve(file) : undefined;

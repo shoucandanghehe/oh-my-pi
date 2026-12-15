@@ -36,7 +36,7 @@ import {
 	runSessionWorktreeHook,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
-import { resolveToCwd } from "../tools/path-utils";
+import { resolveMovePath, resolveToCwd } from "../tools/path-utils";
 import { commandConsumed, usage } from "./helpers/parse";
 import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
@@ -893,10 +893,10 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		inlineHint: "[<path>]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
-			if (!command.args) return usage("Usage: /move <path>", runtime);
 			const fromCwd = runtime.sessionManager.getCwd();
+			const resolvedPath = resolveMovePath(command.args, fromCwd);
+			if (!resolvedPath) return usage("Usage: /move <path>", runtime);
 			const quiet = isEmptySession(runtime.session);
-			const resolvedPath = resolveToCwd(command.args, runtime.cwd);
 			const missing = await requireDirectory(resolvedPath, runtime);
 			if (missing) return missing;
 			// A turn still running would keep issuing tool calls against the directory

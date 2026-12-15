@@ -133,7 +133,7 @@ function materializeTuiBuiltinSlashCommand(
 	} else {
 		const complete =
 			cmd.name === "move"
-				? buildDirectoryArgumentCompletions()
+				? buildDirectoryArgumentCompletions(runtime)
 				: runtime && cmd.name === "local"
 					? buildLocalFileArgumentCompletions(runtime)
 					: runtime && cmd.name === "dose"

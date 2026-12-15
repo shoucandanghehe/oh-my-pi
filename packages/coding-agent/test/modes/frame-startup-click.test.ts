@@ -4,6 +4,7 @@
  * from empty), and a click on the prediction lands once the interactive mode's input pipeline is ready.
  */
 import { expect, it, vi } from "bun:test";
+import * as env from "@oh-my-pi/pi-tui/driver/caps/env";
 import { AppFrame } from "../../src/modes/interactive/frame";
 import { predictedStatusLine } from "../../src/modes/interactive/status-prediction";
 import type { ComposerBarRoutes } from "../../src/ui/status/composer-facts";
@@ -52,6 +53,23 @@ async function predictedFrame() {
 	frame.setStatusLine(prediction, null);
 	return { frame, ui };
 }
+
+it("routes Windows Tern folder picks to the existing Linux path in WSL", async () => {
+	const { frame, ui } = await predictedFrame();
+	await using _ui = ui;
+	const routes = sessionRoutes();
+	frame.setStatusLine(prediction, { actions: routes });
+	using wsl = vi.spyOn(env, "isWslInWindowsTern").mockReturnValue(true);
+	const pick = (value: string) =>
+		ui.send({ ev: "action", sf: ui.sf, id: ui.node("status", "extras").id, act: "session.move", value });
+	pick(String.raw`\home\user\code\tern-plugins`);
+	expect(routes["session.move"]).toHaveBeenLastCalledWith("/home/user/code/tern-plugins");
+	pick(String.raw`/home/user/code\tern-plugins`);
+	expect(routes["session.move"]).toHaveBeenLastCalledWith("/home/user/code/tern-plugins");
+	wsl.mockReturnValue(false);
+	pick(String.raw`\home\user`);
+	expect(routes["session.move"]).toHaveBeenLastCalledWith(String.raw`\home\user`);
+});
 
 it("replays the last click on the predicted bar once the session's input is ready", async () => {
 	const { frame, ui } = await predictedFrame();
