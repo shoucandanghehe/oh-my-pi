@@ -896,6 +896,11 @@ export function installProcessHandlers(): void {
 		});
 }
 
+/** True from the start of process shutdown, including after cleanup callbacks settle. */
+export function isExiting(): boolean {
+	return cleanupStage !== "idle" && !activeCleanupKeepAlive;
+}
+
 /** Controls when a registered cleanup callback participates in cleanup passes. */
 export interface CleanupRegistrationOptions {
 	/**

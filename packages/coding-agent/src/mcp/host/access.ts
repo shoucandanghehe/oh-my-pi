@@ -3,7 +3,7 @@
  * is on and a daemon with that module answers, else the host inside this
  * process.
  */
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { canonicalProjectDir, daemonClient } from "../../daemon/client";
 import { type DaemonClient, GLOBAL_SCOPE, projectScope } from "../../daemon/protocol";
 import { createMCPJsonRpcError } from "../errors";
@@ -96,8 +96,8 @@ class DaemonMcpAccess implements McpHostAccess {
 }
 
 /**
- * The host this process's MCP links attach to right now. Never fails: any
- * problem reaching a daemon that serves MCP means the in-process host.
+ * Fall back to the in-process host when the daemon is unavailable, unless
+ * shutdown has begun and a new host would be disposed immediately.
  */
 export async function mcpHostAccess(): Promise<McpHostAccess> {
 	if (sharedMcpHolds.at(-1)?.enabled) {
@@ -109,5 +109,6 @@ export async function mcpHostAccess(): Promise<McpHostAccess> {
 			logger.debug("Daemon unavailable; hosting MCP servers in-process", { error: String(error) });
 		}
 	}
+	if (postmortem.isExiting()) throw new Error("Cannot start an MCP host during shutdown");
 	return localMcpHost();
 }
