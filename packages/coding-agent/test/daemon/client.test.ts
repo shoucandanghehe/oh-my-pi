@@ -317,6 +317,32 @@ describe("daemon client upgrade deferral", () => {
 });
 
 describe("daemon client", () => {
+	it("keeps pending and late MCP host lookups from launching a daemon during exit", async () => {
+		const script = `
+			import { postmortem } from "@oh-my-pi/pi-utils";
+			import { holdSharedMcp, mcpHostAccess } from "./src/mcp/host/access";
+			holdSharedMcp(true);
+			const pending = mcpHostAccess();
+			postmortem.register("mcp-disconnect", async () => {
+				// Let daemon-client cleanup clear the shared connection before re-attaching.
+				await Promise.resolve();
+				const hosts = await Promise.allSettled([pending, mcpHostAccess()]);
+				console.log(JSON.stringify(hosts.map(host => host.status)));
+			});
+			await postmortem.quit();
+		`;
+		const child = Bun.spawn([process.execPath, "-e", script], {
+			cwd: path.join(import.meta.dir, "../.."),
+			env: parentEnv(),
+			stdout: "pipe",
+			stderr: "inherit",
+		});
+		const output = await child.stdout.text();
+		expect(await child.exited).toBe(0);
+		expect(await Bun.file(daemonLaunchClaimPath()).exists()).toBe(false);
+		expect(JSON.parse(output)).toEqual(["rejected", "rejected"]);
+	});
+
 	it("talks to the successor when the old daemon disconnects just after welcome", async () => {
 		const daemon = await scriptedDaemon([], { handoverOnWelcome: true });
 		const dial = IpcConnection.connect.bind(IpcConnection);

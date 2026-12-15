@@ -758,6 +758,7 @@ class DaemonConnection implements DaemonClient {
 		let launchCheckedAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
+			if (this.#closed || postmortem.isExiting()) throw new Error("Daemon client is closed");
 			let conn: IpcConnection | undefined;
 			try {
 				conn = await dial();
@@ -774,7 +775,11 @@ class DaemonConnection implements DaemonClient {
 					}
 					launchCheckedAt = Date.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
-					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
+					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) {
+						// Shutdown can begin while the launch claim is being acquired.
+						if (this.#closed || postmortem.isExiting()) throw new Error("Daemon client is closed");
+						spawnDaemon();
+					}
 				}
 			}
 			if (conn) {
