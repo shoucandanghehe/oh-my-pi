@@ -761,6 +761,7 @@ function resolveOpenAIResponsesPolicy(
 		supportsImageDetailOriginal:
 			isOpenAIUrl || endpoint.hosts.url.azureOpenAI || (isAzure && !baseUrl) || endpoint.hosts.url.openaiCodex,
 		supportsVideoRead: undefined,
+		supportsVideoView: undefined,
 		supportsReasoningSummary: !isXaiHost,
 		statefulResponses: undefined,
 		supportsAllTurnsReasoningContext: false,
@@ -888,6 +889,7 @@ function pickResponsesOnly(compat: ResolvedOpenAIResponsesCompat): ResponsesOnly
 		strictResponsesPairing: compat.strictResponsesPairing,
 		supportsImageDetailOriginal: compat.supportsImageDetailOriginal,
 		supportsVideoRead: compat.supportsVideoRead,
+		supportsVideoView: compat.supportsVideoView,
 		supportsObfuscationOptOut: compat.supportsObfuscationOptOut,
 		storeResponses: compat.storeResponses,
 		toolNamePrefix: compat.toolNamePrefix,

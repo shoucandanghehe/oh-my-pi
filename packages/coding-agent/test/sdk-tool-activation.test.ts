@@ -375,14 +375,15 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getActiveToolNames()).not.toContain("video_read");
 		expect(listed()).toBe(false);
 		for (const [model, active] of [
-			[getBundledModel("openai", "gpt-6.3-astra"), true],
-			[getBundledModel("openai-codex", "gpt-6.3-astra"), false],
-			[getBundledModel("openai", "gpt-6.3-astra"), true],
-			[getBundledModel("anthropic", "claude-opus-5-5"), false],
+			[getBundledModel("openai", "gpt-6.3-astra"), "video_read"],
+			[getBundledModel("openai-codex", "gpt-6.3-astra"), "video_view"],
+			[getBundledModel("openai", "gpt-6.3-astra"), "video_read"],
+			[getBundledModel("anthropic", "claude-opus-5-5"), undefined],
 		] as const) {
 			await session.setModel(model);
-			expect(session.getActiveToolNames().includes("video_read")).toBe(active);
-			expect(listed()).toBe(active);
+			expect(session.getActiveToolNames().filter(name => name.startsWith("video_"))).toEqual(active ? [active] : []);
+			expect(listed()).toBe(active === "video_read");
+			expect(promptText(session).includes("video_view")).toBe(active === "video_view");
 		}
 	});
 

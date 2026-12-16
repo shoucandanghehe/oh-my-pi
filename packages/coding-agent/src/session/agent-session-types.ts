@@ -372,8 +372,7 @@ export interface AgentSessionConfig {
 	parentMemoryScope?: SubagentMemoryScope;
 	/** Creates the private `think` scratchpad tool for runtime setting changes. */
 	createThinkTool?: () => Promise<AgentTool | null>;
-	/** Creates the native `video_read` tool when a model switch lands on a model that supports it. */
-	createVideoReadTool?: () => Promise<AgentTool | null>;
+	createVideoReadTool?: (name: "video_read" | "video_view") => Promise<AgentTool | null>;
 	/** Model registry for API key resolution and model discovery. */
 	modelRegistry: ModelRegistry;
 	/**

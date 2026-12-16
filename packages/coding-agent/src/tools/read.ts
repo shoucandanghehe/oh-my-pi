@@ -164,7 +164,7 @@ import {
 	splitPdfImageReadPath,
 } from "./read-pdf";
 import { ternShowsMedia } from "./tern-media";
-import { supportsVideoRead } from "./video-read";
+import { videoToolForModel } from "./video-read";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import {
 	VideoError,
@@ -1900,9 +1900,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, range, signal, url);
 		}
 		const activeModel = this.session.getActiveModel?.();
-		const native = supportsVideoRead(activeModel);
+		const videoTool = videoToolForModel(activeModel);
 		const inline =
-			activeModel !== undefined && !native && sendsVideoInputOnWire(activeModel, activeModel.toolResultInput);
+			activeModel !== undefined && !videoTool && sendsVideoInputOnWire(activeModel, activeModel.toolResultInput);
 		const inlineBudget = inline ? inlineMediaBudget(activeModel) : Infinity;
 		const frame = selector?.kind === "range" ? null : selector;
 		// A clip, or a container the model cannot read, becomes an MP4 the rest of this read works on.
@@ -1929,7 +1929,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const sizeNote = fits
 			? ""
 			: "\nToo large to send as video: read a shorter clip with :<start>-<end> (e.g. :0-60).";
-		if ((native || inline) && frame === null && fits) {
+		if ((videoTool || inline) && frame === null && fits) {
 			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
 			if ((tmp || url) && !kept) throw new ToolError("The video could not be stored in the session.");
 			const sourcePath = kept?.url ?? absolutePath;
@@ -1943,9 +1943,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			} catch {
 				// Contact sheet is only needed as a fallback when switching to a model that takes no video.
 			}
-			const text = applySuffix(
-				`Video: ${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\n${inline ? "Attached as video." : `Attached for native video_read inspection (video_id: ${videoId}).`}`,
-			);
+			const reference = inline
+				? "Attached as video."
+				: videoTool === "video_view"
+					? `source_ref: ${videoId}`
+					: `Attached for native video_read inspection (video_id: ${videoId}).`;
+			const text = applySuffix(`${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\n${reference}`);
 			return toolResult<ReadToolDetails>({
 				resolvedPath: sourceFile,
 				contentType: mimeType,
@@ -2047,7 +2050,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			audio: model !== undefined && sendsAudioInputOnWire(model, model.toolResultInput),
 			video:
 				model !== undefined &&
-				(supportsVideoRead(model) || sendsVideoInputOnWire(model, model.toolResultInput)),
+				(videoToolForModel(model) !== undefined || sendsVideoInputOnWire(model, model.toolResultInput)),
 		};
 	}
 

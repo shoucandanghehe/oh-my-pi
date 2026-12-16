@@ -79,7 +79,7 @@ import { getApprovalGrants } from "../tools/approval-cache";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
-import { supportsVideoRead } from "../tools/video-read";
+import { videoToolForModel } from "../tools/video-read";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
 import {
@@ -240,8 +240,7 @@ interface SessionToolsOptions {
 	createVibeTools?: () => AgentTool[];
 	/** Creates the private `think` scratchpad tool for runtime setting changes. */
 	createThinkTool?: () => Promise<AgentTool | null>;
-	/** Creates the native `video_read` tool when a model switch lands on a model that supports it. */
-	createVideoReadTool?: () => Promise<AgentTool | null>;
+	createVideoReadTool?: (name: "video_read" | "video_view") => Promise<AgentTool | null>;
 	builtInToolNames?: Iterable<string>;
 	/**
 	 * Whether a native built-in of this name is still available behind a same-name
@@ -3214,14 +3213,13 @@ export class SessionTools {
 		);
 	}
 
-	/**
-	 * Keeps the native `video_read` tool active exactly while the active model can call it, so a
-	 * model without native video reads is never told about a tool its requests do not carry.
-	 *
-	 * @returns false when enabling was requested but this session cannot build the tool.
-	 */
-	reconcileVideoReadTool(): Promise<boolean> {
-		return this.#setGatedToolActive("video_read", supportsVideoRead(this.#host.model()), this.#createVideoReadTool);
+	async reconcileVideoReadTool(): Promise<boolean> {
+		const selected = videoToolForModel(this.#host.model());
+		for (const name of ["video_read", "video_view"] as const) {
+			if (name !== selected) await this.#setGatedToolActive(name, false, undefined);
+		}
+		const create = this.#createVideoReadTool;
+		return !selected || this.#setGatedToolActive(selected, true, create && (() => create(selected)));
 	}
 
 	/** Activates or deactivates built-in `name`, constructing it with `create` the first time it is enabled. */

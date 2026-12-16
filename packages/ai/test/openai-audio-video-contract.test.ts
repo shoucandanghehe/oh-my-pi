@@ -361,6 +361,7 @@ describe("OpenAI Responses client-side video_read contract", () => {
 		expect(JSON.stringify(codexBody.tools)).not.toContain("video_read");
 		expect(JSON.stringify(codexBody.input)).not.toContain("input_video_reference");
 		expect(JSON.stringify(codexBody.input)).toContain("input_image");
+		expect(JSON.stringify(codexBody.input)).toContain("source_ref: vid_1");
 
 		// Earlier models omit video_read and fall back to the contact-sheet preview image.
 		const { params: prevParams } = buildParams(prevResponses, videoContext, undefined, undefined);

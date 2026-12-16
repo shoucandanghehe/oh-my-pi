@@ -173,6 +173,7 @@ import {
 	logOpenAIResponsesReasoningRemovals,
 	mapOpenAIResponsesStopReason,
 	modelSupportsVideoRead,
+	modelSupportsVideoView,
 	normalizeOpenAIPromptCacheKey,
 	pickUnrecordedResponsesToolCalls,
 	populateResponsesUsageFromResponse,
@@ -4924,6 +4925,7 @@ function normalizeInputMessageContent(
 			escapeControlTokens,
 			model.input.includes("audio"),
 			modelSupportsVideoRead(model),
+			modelSupportsVideoView(model),
 		) ?? []
 	);
 }
