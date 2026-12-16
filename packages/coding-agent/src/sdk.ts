@@ -6270,7 +6270,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			createThinkTool: async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
 			createVideoReadTool: restrictToolNames
 				? undefined
-				: async () => (await HIDDEN_TOOLS.video_read(toolSession)) ?? null,
+				: async name => (await HIDDEN_TOOLS[name](toolSession)) ?? null,
 			createVibeTools:
 				(options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix
 					? () => {

@@ -15,6 +15,7 @@ import { prepareEntryForPersistence } from "@oh-my-pi/pi-coding-agent/session/se
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/registry";
 import { VideoReadTool } from "@oh-my-pi/pi-coding-agent/tools/video-read";
+import { VideoViewTool } from "@oh-my-pi/pi-coding-agent/tools/video-view";
 import { formatAtomChip } from "@oh-my-pi/pi-coding-agent/atoms";
 import { buildAtomHovercard } from "@oh-my-pi/pi-coding-agent/ui/transcript/atom-hovercard";
 import { AUDIO_WAVEFORM_BINS, AudioError, prepareAudioContent } from "@oh-my-pi/pi-coding-agent/utils/audio";
@@ -229,6 +230,75 @@ describeMedia("client-side video_read and native audio understanding", () => {
 			execution: "client",
 			output: { width: 320, height: 240, has_audio: true },
 		});
+	});
+
+	test("video_view pages timestamped PNGs and 24 kHz audio independently and binds cursors to the window", async () => {
+		const file = path.join(tmpDir, "paged.mp4");
+		await runFfmpeg([
+			"-y",
+			"-f",
+			"lavfi",
+			"-i",
+			"color=red:s=160x96:d=30:r=4",
+			"-f",
+			"lavfi",
+			"-i",
+			"sine=frequency=440:duration=30",
+			"-c:v",
+			"libx264",
+			"-c:a",
+			"aac",
+			file,
+		]);
+		const tool = new VideoViewTool({
+			resolveVideoAttachment: (id: string) => (id === "clip" ? file : undefined),
+		} as ToolSession);
+		const args = { source_ref: "clip", start: 3, end: 30, modalities: ["frames", "audio"] } as const;
+		const page = async (cursor?: string) => {
+			const { content } = await tool.execute("view", { ...args, modalities: [...args.modalities], cursor });
+			const header = content[0];
+			if (header.type !== "text") throw new Error("missing window metadata");
+			const meta: { next_cursor: string | null; frame_count: number; audio_status: string } = JSON.parse(
+				header.text,
+			);
+			return { content, meta };
+		};
+		const first = await page();
+		expect(first.meta).toMatchObject({ frame_count: 12, audio_status: "present", window_seconds: [3, 30] });
+		expect(first.content[1]).toMatchObject({ text: "Frame at 3.000000000 seconds." });
+		expect(first.content[2]).toMatchObject({
+			type: "image",
+			mimeType: "image/png",
+			data: expect.stringMatching(/^iVBOR/),
+		});
+		expect(first.content.at(-2)).toMatchObject({ text: "Audio samples [72000, 648000) at 24000 Hz." });
+		const audio = first.content.at(-1);
+		if (audio?.type !== "audio") throw new Error("missing audio");
+		const wav = Buffer.from(audio.data, "base64");
+		expect(wav.readUInt32LE(24)).toBe(24000);
+		expect(wav.length).toBe(44 + 24 * 24000 * 2);
+		await expect(
+			tool.execute("changed", { source_ref: "clip", cursor: first.meta.next_cursor, fps: 2 }),
+		).rejects.toThrow(/cursor/i);
+		const second = await page(first.meta.next_cursor!);
+		expect(second.content[1]).toMatchObject({ text: "Frame at 15.000000000 seconds." });
+		expect(second.content.at(-2)).toMatchObject({ text: "Audio samples [648000, 720000) at 24000 Hz." });
+		const last = await page(second.meta.next_cursor!);
+		expect(last.meta).toMatchObject({ frame_count: 3, audio_status: "complete", next_cursor: null });
+		expect(last.content.some(block => block.type === "audio")).toBe(false);
+	});
+
+	test("video_view resolves only session references and reports silent audio requests without images", async () => {
+		const tool = new VideoViewTool({
+			resolveVideoAttachment: (id: string) => (id === "silent" ? silentVideoPath : undefined),
+		} as ToolSession);
+		await expect(tool.execute("bad", { source_ref: silentVideoPath })).rejects.toThrow(/source_ref/);
+		const result = await tool.execute("audio", { source_ref: "silent", modalities: ["audio"] });
+		expect(result.content).toEqual([
+			{ type: "text", text: expect.stringContaining('"audio_status":"no_audio_stream"') },
+		]);
+		const frames = await tool.execute("frames", { source_ref: "silent", start: 1.5, end: 3, fps: 60 });
+		expect(frames.content.filter(block => block.type === "image")).toHaveLength(5);
 	});
 
 	test("prepares native WAV audio verbatim and transcodes FLAC audio to audio/mp4", async () => {

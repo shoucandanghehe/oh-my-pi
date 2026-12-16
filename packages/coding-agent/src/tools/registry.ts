@@ -82,7 +82,8 @@ import { type PlanProposalHandler, specialToolCommands } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
 import { TodoTool } from "./todo";
-import { supportsVideoRead, VideoReadTool } from "./video-read";
+import { videoToolForModel, VideoReadTool } from "./video-read";
+import { VideoViewTool } from "./video-view";
 import { WriteTool } from "./write";
 import type * as VibeTools from "./vibe";
 import { WaitTool } from "./wait";
@@ -686,6 +687,7 @@ export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
 	video_read: s => new VideoReadTool(s),
+	video_view: s => new VideoViewTool(s),
 };
 
 export type ToolName = BuiltinToolName;
@@ -752,7 +754,7 @@ async function buildBuiltinToolPlan(
 	const goalModeActive = !restrictToolNames && goalEnabled && session.getGoalModeState?.()?.enabled === true;
 	const externalThinkingActive =
 		cfgExternalThinking.get(session.settings) && supportsExternalThinking(session.getActiveModel?.());
-	const videoReadActive = !restrictToolNames && supportsVideoRead(session.getActiveModel?.());
+	const videoTool = videoToolForModel(session.getActiveModel?.());
 	if (goalModeActive && requestedTools && !requestedTools.includes("goal")) {
 		requestedTools.push("goal");
 	}
@@ -903,6 +905,7 @@ async function buildBuiltinToolPlan(
 				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings))
 			);
 		}
+		if (name === "video_view" || name === "video_read") return name === videoTool;
 		if (name === "task") return canUseTaskTool(session);
 		return true;
 	};
@@ -928,11 +931,8 @@ async function buildBuiltinToolPlan(
 		...(externalThinkingActive ? ["think"] : []),
 		...(includeYield ? ["yield"] : []),
 		...(goalModeActive ? ["goal"] : []),
-		...(videoReadActive ? ["video_read"] : []),
 	];
-	if (requestedTools && videoReadActive && !names.includes("video_read")) {
-		names.push("video_read");
-	}
+	if (!restrictToolNames && videoTool && !names.includes(videoTool)) names.push(videoTool);
 	return { requestedTools, names, isAllowed: isToolAllowed };
 }
 

@@ -156,7 +156,7 @@ import {
 	splitPdfImageReadPath,
 } from "./read-pdf";
 import { ternShowsMedia } from "./tern-media";
-import { supportsVideoRead } from "./video-read";
+import { videoToolForModel } from "./video-read";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import {
 	VideoError,
@@ -1871,7 +1871,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, signal);
 		}
 		const activeModel = this.session.getActiveModel?.();
-		if (supportsVideoRead(activeModel) && selector === null) {
+		const videoTool = videoToolForModel(activeModel);
+		if (videoTool && selector === null) {
 			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
 			const sourcePath = kept?.url ?? absolutePath;
 			const videoId = `vid_r_${Bun.hash(sourcePath).toString(36).slice(0, 12)}`;
@@ -1882,9 +1883,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			} catch {
 				// Contact sheet is only needed as a fallback when switching to a non-video_read model.
 			}
-			const text = applySuffix(
-				`Video: ${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\nAttached for native video_read inspection (video_id: ${videoId}).`,
-			);
+			const reference =
+				videoTool === "video_view"
+					? `source_ref: ${videoId}`
+					: `Attached for native video_read inspection (video_id: ${videoId}).`;
+			const text = applySuffix(`${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\n${reference}`);
 			return toolResult<ReadToolDetails>({
 				resolvedPath: absolutePath,
 				contentType: mimeType,
