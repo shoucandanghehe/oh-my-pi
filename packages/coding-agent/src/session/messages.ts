@@ -21,7 +21,7 @@ import {
 	type SkillPromptDetails,
 	BTW_INJECT_MESSAGE_TYPE,
 } from "./transcript/messages";
-import { modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { modelSupportsVideoRead, modelSupportsVideoView } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 export {
 	SKILL_PROMPT_MESSAGE_TYPE,
@@ -1574,9 +1574,9 @@ function precedingVideoAttachments(
 	return byImageIndex;
 }
 
-/** Whether a video reaches `model` as itself, through `video_read` or inline, and not only as its contact sheet. */
+/** Keep the source ID when the model can inspect the attachment through a tool or inline. */
 export function takesVideoReferences(model: Model): boolean {
-	return modelSupportsVideoRead(model) || sendsVideoInputOnWire(model);
+	return modelSupportsVideoRead(model) || modelSupportsVideoView(model) || sendsVideoInputOnWire(model);
 }
 
 /** Replace the contact sheets of attached videos with references to the videos. */

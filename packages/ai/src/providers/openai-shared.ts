@@ -1705,6 +1705,15 @@ export function modelSupportsVideoRead(model: Model<Api>): boolean {
 	return model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
 }
 
+export function modelSupportsVideoView(model: Model<Api>): boolean {
+	return (
+		model.compat !== undefined &&
+		"supportsVideoView" in model.compat &&
+		model.compat.supportsVideoView === true &&
+		(model.toolResultInput ?? model.input).includes("image")
+	);
+}
+
 /** True when `input` carries any video reference or video-read call/output requiring the `video_read` tool. */
 export function hasResponsesVideoItems(input: ResponseInput | undefined): boolean {
 	if (!Array.isArray(input)) return false;
@@ -2158,6 +2167,7 @@ export function convertResponsesInputContent(
 	escapeControlTokens = false,
 	supportsAudio = false,
 	supportsVideoRead = false,
+	supportsVideoView = false,
 ): ResponseInputContent[] | undefined {
 	if (typeof content === "string") {
 		if (content.trim().length === 0) return undefined;
@@ -2197,7 +2207,17 @@ export function convertResponsesInputContent(
 			if (!("videoId" in item)) throw new AIError.ValidationError("Responses has no inline video input encoder");
 			if (supportsVideoRead) {
 				normalizedContent.push(convertResponsesInputVideoReference(item));
-			} else if (item.preview) {
+				continue;
+			}
+			if (supportsVideoView) {
+				const label = `Video source_ref: ${item.videoId}`;
+				normalizedContent.push({
+					type: "input_text",
+					text: escapeControlTokens ? escapeHarmonyControlTokens(label) : label,
+				});
+				if (!item.preview) continue;
+			}
+			if (item.preview) {
 				if (supportsImages)
 					normalizedContent.push(convertResponsesInputImage(item.preview, supportsImageDetailOriginal));
 				else omittedImages = true;
@@ -2728,6 +2748,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				escapeControlTokens,
 				supportsAudio,
 				supportsVideoRead,
+				modelSupportsVideoView(options.model),
 			);
 			if (!content) continue;
 			const developerText =

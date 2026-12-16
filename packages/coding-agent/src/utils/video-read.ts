@@ -11,7 +11,14 @@
  */
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import type { VideoMetadataWireOutput, VideoReadFrameOptions, VideoReadMediaWireOutput } from "@oh-my-pi/pi-ai";
+import type {
+	AudioContent,
+	ImageContent,
+	TextContent,
+	VideoMetadataWireOutput,
+	VideoReadFrameOptions,
+	VideoReadMediaWireOutput,
+} from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { inlineDataUrlLength } from "./audio";
 import { parseFrameRate, requireMediaBinary, VideoError, waitForMediaProcess } from "./video";
@@ -20,8 +27,8 @@ import { parseFrameRate, requireMediaBinary, VideoError, waitForMediaProcess } f
 export const MAX_VIDEO_INLINE_BYTES = 512 * 1024 * 1024 - 1;
 /** Maximum frames returned by a single `video_read_call_output`. */
 export const MAX_VIDEO_FRAMES = 16_384;
-/** Maximum decoded JPEG size before base64 encoding per frame (50 MiB). */
-export const MAX_VIDEO_JPEG_BYTES = 50 * 1024 * 1024;
+/** Maximum encoded image size before base64 per frame (50 MiB). */
+export const MAX_VIDEO_FRAME_BYTES = 50 * 1024 * 1024;
 /** Maximum inline audio data URL size including prefix and base64 payload (50 MiB). */
 export const MAX_VIDEO_AUDIO_URL_BYTES = 50 * 1024 * 1024;
 /** Mono PCM sample rate used for WAV audio slices (matches OpenAI reference client). */
@@ -60,6 +67,7 @@ interface FfprobeDetailedFormat {
 
 interface ProbedVideoReadInfo {
 	readonly metadata: VideoMetadataWireOutput;
+	readonly videoDuration: number;
 	readonly sarRatio: number;
 }
 
@@ -163,6 +171,7 @@ async function probeVideoReadInfo(absolutePath: string, signal?: AbortSignal): P
 			source_fps: sourceFps,
 			has_audio: hasAudio,
 		},
+		videoDuration: Number.isFinite(streamDuration) && streamDuration > 0 ? streamDuration : duration,
 		sarRatio,
 	};
 }
@@ -212,6 +221,7 @@ async function extractVideoReadFrames(
 	options: VideoReadFrameOptions,
 	remainingBytes: number,
 	signal: AbortSignal | undefined,
+	pngPageSize?: number,
 ): Promise<{ frames: Array<{ timestamp_seconds: number; image_url: string }>; bytesUsed: number }> {
 	if (!Number.isFinite(options.fps) || options.fps <= 0) {
 		throw new SafeVideoReadError("Choose a positive frame rate.");
@@ -267,13 +277,19 @@ async function extractVideoReadFrames(
 	if (size && (size.width !== w || size.height !== h)) {
 		filters.push(`scale=${size.width}:${size.height}:flags=lanczos`);
 	}
-	filters.push(`fps=${options.fps}:start_time=0:round=near`);
-	filters.push("showinfo");
+	if (pngPageSize) {
+		// Sample before resizing so sparse overviews scale only the requested frames.
+		filters.unshift(`fps=${options.fps}:start_time=0:round=up:eof_action=pass`);
+	} else {
+		filters.push(`fps=${options.fps}:start_time=0:round=near`, "showinfo");
+	}
 
 	const tmp = TempDir.createSync("@pi-video-read-frames-");
 	try {
-		const outPattern = path.join(tmp.path(), "frame_%06d.jpg");
-		const fastSeek = start > 2 ? start - 1.5 : 0;
+		const ext = pngPageSize ? ".png" : ".jpg";
+		const outPattern = path.join(tmp.path(), `frame_%06d${ext}`);
+		// Each page's sampling grid starts at the window offset, without native preroll.
+		const fastSeek = pngPageSize ? start : start > 2 ? start - 1.5 : 0;
 		const postSeek = start - fastSeek;
 		const args = [
 			ffmpeg,
@@ -282,20 +298,19 @@ async function extractVideoReadFrames(
 			"-loglevel",
 			"info",
 			...(fastSeek > 0 ? ["-ss", fastSeek.toFixed(6)] : []),
+			...(pngPageSize ? ["-t", duration.toFixed(6)] : []),
 			"-i",
 			absolutePath,
 			...(postSeek > 0 ? ["-ss", postSeek.toFixed(6)] : []),
-			"-t",
-			duration.toFixed(6),
+			...(pngPageSize ? [] : ["-t", duration.toFixed(6)]),
 			"-an",
 			"-sn",
 			"-dn",
 			"-vf",
 			filters.join(","),
 			"-frames:v",
-			String(MAX_VIDEO_FRAMES + 1),
-			"-q:v",
-			"5",
+			String(pngPageSize ?? MAX_VIDEO_FRAMES + 1),
+			...(pngPageSize ? ["-pix_fmt", "rgb24"] : ["-q:v", "5"]),
 			outPattern,
 		];
 		const child = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
@@ -312,7 +327,7 @@ async function extractVideoReadFrames(
 		}
 
 		const files = (await fsp.readdir(tmp.path()))
-			.filter(name => name.startsWith("frame_") && name.endsWith(".jpg"))
+			.filter(name => name.startsWith("frame_") && name.endsWith(ext))
 			.sort();
 		if (files.length === 0) {
 			throw new SafeVideoReadError("No frame falls inside this interval. Try a wider interval.");
@@ -335,17 +350,17 @@ async function extractVideoReadFrames(
 				timestamp = lastTimestamp + 1e-6;
 				if (timestamp >= end) break;
 			}
-			const jpeg = Buffer.from(await Bun.file(path.join(tmp.path(), files[i]!)).arrayBuffer());
-			if (jpeg.byteLength === 0) continue;
-			if (jpeg.byteLength > MAX_VIDEO_JPEG_BYTES) {
+			const image = Buffer.from(await Bun.file(path.join(tmp.path(), files[i]!)).arrayBuffer());
+			if (image.byteLength === 0) continue;
+			if (image.byteLength > MAX_VIDEO_FRAME_BYTES) {
 				throw new SafeVideoReadError("An image exceeds 50 MiB. Try smaller frames.");
 			}
-			const url = `data:image/jpeg;base64,${jpeg.toBase64()}`;
+			const url = `data:image/${pngPageSize ? "png" : "jpeg"};base64,${image.toBase64()}`;
 			bytesUsed += url.length;
 			if (bytesUsed > remainingBytes) {
 				throw new SafeVideoReadError(TOO_LARGE_DIAGNOSTIC);
 			}
-			frames.push({ timestamp_seconds: Number(timestamp.toFixed(6)), image_url: url });
+			frames.push({ timestamp_seconds: pngPageSize ? timestamp : Number(timestamp.toFixed(6)), image_url: url });
 			lastTimestamp = timestamp;
 		}
 		if (frames.length === 0) {
@@ -363,6 +378,7 @@ async function extractVideoReadAudio(
 	end: number,
 	remainingBytes: number,
 	signal: AbortSignal | undefined,
+	wavOnly = false,
 ): Promise<{ audioUrl: string; bytesUsed: number }> {
 	const duration = end - start;
 	const samples = Math.round(duration * VIDEO_READ_AUDIO_RATE);
@@ -394,6 +410,7 @@ async function extractVideoReadAudio(
 		];
 
 		const useM4a = estimatedWavUrlBytes > maxAudioUrlBytes;
+		if (wavOnly && useM4a) throw new SafeVideoReadError(TOO_LARGE_DIAGNOSTIC);
 		const outPath = path.join(tmp.path(), useM4a ? "slice.m4a" : "slice.wav");
 		const mimeType = useM4a ? "audio/mp4" : "audio/wav";
 		const codecArgs = useM4a
@@ -410,7 +427,19 @@ async function extractVideoReadAudio(
 					"-movflags",
 					"+faststart",
 				]
-			: ["-vn", "-ac", "1", "-ar", String(VIDEO_READ_AUDIO_RATE), "-c:a", "pcm_s16le", "-f", "wav"];
+			: [
+					"-vn",
+					"-ac",
+					"1",
+					"-ar",
+					String(VIDEO_READ_AUDIO_RATE),
+					"-c:a",
+					"pcm_s16le",
+					"-f",
+					"wav",
+					// WAV loses stream timestamps. Retain any leading delay on the video clock.
+					...(wavOnly ? ["-af", `aresample=${VIDEO_READ_AUDIO_RATE}:first_pts=0`, "-bitexact"] : []),
+				];
 
 		const child = Bun.spawn(
 			[ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", ...seekArgs, ...codecArgs, outPath],
@@ -440,6 +469,137 @@ async function extractVideoReadAudio(
 		return { audioUrl: url, bytesUsed: url.length };
 	} finally {
 		tmp.removeSync();
+	}
+}
+
+const FRAMES_PER_PAGE = 12;
+const SAMPLES_PER_PAGE = 24 * VIDEO_READ_AUDIO_RATE;
+
+interface VideoViewRequest {
+	source_ref: string;
+	start?: number;
+	end?: number | null;
+	fps?: number;
+	modalities?: readonly ("frames" | "audio")[];
+	resolution?: number | { width: number; height: number };
+	cursor?: string | null;
+}
+
+/** Decode a Codex-style page. Frame and audio offsets advance independently within the same window. */
+export async function executeVideoView(
+	absolutePath: string,
+	request: VideoViewRequest,
+	options: VideoReadExecutionOptions,
+): Promise<(TextContent | ImageContent | AudioContent)[] | string> {
+	const { signal } = options;
+	try {
+		const info = await probeVideoReadInfo(absolutePath, signal);
+		const { width, height, source_fps, has_audio } = info.metadata;
+		// The container may include audio padding beyond the last video frame.
+		const duration_seconds = info.videoDuration;
+		const { start = 0, fps = 1, resolution = 360, modalities = ["frames"], cursor } = request;
+		const end = Math.min(request.end ?? start + 600, duration_seconds);
+		if (start >= end) return "The requested window is outside the video duration.";
+		if (end - start > 10800) return "Choose a window of at most three hours.";
+
+		const rate = Math.min(fps, source_fps ?? fps);
+		const frames = modalities.includes("frames") ? Math.max(1, Math.ceil((end - start) * rate - 1e-9)) : 0;
+		const wantsAudio = modalities.includes("audio");
+		const firstSample = Math.round(start * VIDEO_READ_AUDIO_RATE);
+		const samples = wantsAudio && has_audio ? Math.round(end * VIDEO_READ_AUDIO_RATE) - firstSample : 0;
+		const key = Bun.SHA256.hash(
+			JSON.stringify([request.source_ref, start, end, fps, modalities, resolution]),
+			"hex",
+		).slice(0, 24);
+		let frameOffset = 0;
+		let sampleOffset = 0;
+		if (cursor != null) {
+			const parts = cursor.split(".");
+			frameOffset = Number(parts[1]);
+			sampleOffset = Number(parts[2]);
+			const page = Math.max(frameOffset / FRAMES_PER_PAGE, sampleOffset / SAMPLES_PER_PAGE);
+			if (
+				parts.length !== 3 ||
+				parts[0] !== key ||
+				!Number.isInteger(page) ||
+				page < 1 ||
+				frameOffset !== Math.min(frames, page * FRAMES_PER_PAGE) ||
+				sampleOffset !== Math.min(samples, page * SAMPLES_PER_PAGE) ||
+				(frameOffset === frames && sampleOffset === samples)
+			) {
+				return "This cursor belongs to a different video or window. Restart without a cursor.";
+			}
+		}
+		const nextFrame = Math.min(frameOffset + FRAMES_PER_PAGE, frames);
+		const nextSample = Math.min(sampleOffset + SAMPLES_PER_PAGE, samples);
+		const content: (TextContent | ImageContent | AudioContent)[] = [];
+		let remaining = options.remainingInlineBytes ?? MAX_VIDEO_INLINE_BYTES;
+		let frameCount = 0;
+		if (nextFrame > frameOffset) {
+			let size = resolution;
+			if (typeof size === "number") {
+				const scale = Math.min(1, size / Math.min(width, height));
+				size = { width: Math.round(width * scale), height: Math.round(height * scale) };
+			}
+			const page = await extractVideoReadFrames(
+				absolutePath,
+				info,
+				start + frameOffset / rate,
+				Math.min(end, start + nextFrame / rate),
+				{ fps: rate, size },
+				remaining,
+				signal,
+				nextFrame - frameOffset,
+			);
+			remaining -= page.bytesUsed;
+			frameCount = page.frames.length;
+			for (const frame of page.frames) {
+				content.push(
+					{ type: "text", text: `Frame at ${frame.timestamp_seconds.toFixed(9)} seconds.` },
+					{ type: "image", mimeType: "image/png", data: frame.image_url.slice("data:image/png;base64,".length) },
+				);
+			}
+		}
+		if (nextSample > sampleOffset) {
+			const from = firstSample + sampleOffset;
+			const to = firstSample + nextSample;
+			const audio = await extractVideoReadAudio(
+				absolutePath,
+				from / VIDEO_READ_AUDIO_RATE,
+				to / VIDEO_READ_AUDIO_RATE,
+				remaining,
+				signal,
+				true,
+			);
+			content.push(
+				{ type: "text", text: `Audio samples [${from}, ${to}) at ${VIDEO_READ_AUDIO_RATE} Hz.` },
+				{ type: "audio", mimeType: "audio/wav", data: audio.audioUrl.slice("data:audio/wav;base64,".length) },
+			);
+		}
+		const header = {
+			duration_seconds,
+			video_duration_seconds: duration_seconds,
+			width,
+			height,
+			source_fps,
+			has_audio,
+			window_seconds: [start, end],
+			frame_count: frameCount,
+			audio_status: !wantsAudio
+				? "not_requested"
+				: !has_audio
+					? "no_audio_stream"
+					: nextSample > sampleOffset
+						? "present"
+						: "complete",
+			timestamp_basis: "research_fps_grid",
+			next_cursor: nextFrame < frames || nextSample < samples ? `${key}.${nextFrame}.${nextSample}` : null,
+		};
+		content.unshift({ type: "text", text: JSON.stringify(header) });
+		return content;
+	} catch (error) {
+		if (error instanceof SafeVideoReadError) return error.message;
+		return "The decoder could not read this interval.";
 	}
 }
 

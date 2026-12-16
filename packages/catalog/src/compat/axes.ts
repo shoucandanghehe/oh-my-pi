@@ -181,6 +181,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-developer-role": wire("supportsDeveloperRole", OAI),
 	"supports-image-detail-original": wire("supportsImageDetailOriginal", ["openai-responses"]),
 	"supports-video-read": wire("supportsVideoRead", ["openai-responses"]),
+	"supports-video-view": wire("supportsVideoView", ["openai-responses"]),
 	"supports-long-prompt-cache-retention": wire("supportsLongPromptCacheRetention", [...OAI, "bedrock"]),
 	"supports-multiple-system-messages": wire("supportsMultipleSystemMessages", ["openai"]),
 	"supports-named-tool-choice": wire("supportsNamedToolChoice", OAI),

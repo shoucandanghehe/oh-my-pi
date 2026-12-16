@@ -650,6 +650,8 @@ export interface OpenAICompat {
 	supportsObfuscationOptOut?: boolean;
 	/** Whether the Responses API accepts the native `video_read` tool and `input_video_reference` user inputs. Default: rule-detected (`true` for GPT-6.3 Astra on Responses APIs). */
 	supportsVideoRead?: boolean;
+	/** Enable local timestamped video inspection through the video_view function tool. */
+	supportsVideoView?: boolean;
 	/**
 	 * Whether the Responses endpoint accepts `configuration_update` input items
 	 * that change `reasoning.effort` mid-conversation while the request-level
@@ -1287,6 +1289,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsImageDetailOriginal"
 			| "supportsObfuscationOptOut"
 			| "supportsVideoRead"
+			| "supportsVideoView"
 			| "supportsConfigurationUpdate"
 			| "supportsMidConversationToolChanges"
 			| "supportsSteering"
@@ -1325,6 +1328,7 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	supportsImageDetailOriginal: boolean;
 	/** Whether the Responses endpoint accepts the native `video_read` tool and `input_video_reference` user inputs. */
 	supportsVideoRead?: boolean;
+	supportsVideoView?: boolean;
 	supportsObfuscationOptOut: boolean;
 	/**
 	 * Whether `reasoning.context: "all_turns"` (full cross-turn reasoning
