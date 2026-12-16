@@ -238,7 +238,7 @@ export interface ComposerSlots {
 	/** The flexible status facts (a spacer keeps Send at the end without them). */
 	readonly extras?: JSXNode;
 	readonly usage?: JSXNode;
-	readonly dictation?: JSXNode;
+	readonly voice?: Accessor<JSXNode>;
 	/** The host's own chips the bar shows (`place`, `git`, `pull`); all of them when unset. */
 	readonly hostChips?: () => readonly TspHostChip[];
 }
@@ -3366,7 +3366,7 @@ export class Composer {
 					keys={["enter"]}
 					role="omp.composer.send"
 					tone={this.#options.dictating?.() ? "muted" : undefined}
-					title={this.#options.dictating?.() ? "Finish dictation before sending" : "Send  ⏎"}
+					title={this.#options.dictating?.() ? "Finish voice input before sending" : "Send  ⏎"}
 				/>
 			);
 		const popup = (): JSXNode => {
@@ -3613,8 +3613,17 @@ export class Composer {
 					{() => this.#slots().controls}
 					{() => this.#slots().extras ?? <row key="gap" grow={1} />}
 					{() => this.#slots().usage}
-					{() => this.#slots().dictation}
-					{submitControl}
+					{() => {
+						const voice = this.#slots().voice?.();
+						if (!voice) return submitControl();
+						if (this.#state().skipsAsk || this.#options.dictating?.()) return [voice, submitControl()];
+						return (
+							<row key="send-stack" role="omp.composer.send-stack" align="center" gap="xs">
+								{voice}
+								{submitControl}
+							</row>
+						);
+					}}
 				</row>
 				{popup}
 			</col>

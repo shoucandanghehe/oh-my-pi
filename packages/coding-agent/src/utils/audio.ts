@@ -168,7 +168,7 @@ export interface PreparedAudioResult {
 }
 
 /** Bucket signed 16-bit PCM samples into `bins` normalized 0–1 amplitude bars. */
-function computeWaveformPeaksFromPcm16(samples: Int16Array, stride: number, bins: number): number[] | undefined {
+export function computeWaveformPeaksFromPcm16(samples: Int16Array, stride: number, bins: number): number[] | undefined {
 	const frames = Math.floor(samples.length / stride);
 	if (frames === 0 || bins <= 0) return undefined;
 	const raw = new Float64Array(bins);

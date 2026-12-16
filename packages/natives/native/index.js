@@ -60,6 +60,7 @@ export const TouchSession = nativeBindings.TouchSession ?? missingNativeClass("T
 export const VcsGitRepo = nativeBindings.VcsGitRepo ?? missingNativeClass("VcsGitRepo");
 export const VcsJjWorkspace = nativeBindings.VcsJjWorkspace ?? missingNativeClass("VcsJjWorkspace");
 export const VcsRepo = nativeBindings.VcsRepo ?? missingNativeClass("VcsRepo");
+export const WebRtcAudioReceiver = nativeBindings.WebRtcAudioReceiver ?? missingNativeClass("WebRtcAudioReceiver");
 
 // functions
 export const __ompInstallTokioRuntime = nativeBindings.__ompInstallTokioRuntime ?? missingNativeExport("__ompInstallTokioRuntime");

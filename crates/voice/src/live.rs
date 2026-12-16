@@ -63,8 +63,10 @@ use crate::{
 };
 
 mod microphone;
+mod receiver;
 
 use microphone::{MicDumps, MicPipeline, MicStats, MicWorker};
+pub use receiver::WebRtcAudioReceiver;
 
 pub use crate::processing::AudioProcessing;
 
@@ -73,8 +75,6 @@ const DATA_CHANNEL_LABEL: &str = "oai-events";
 const MIC_PACKET_DURATION: Duration = Duration::from_millis(20);
 const MAX_ENCODED_OPUS_BYTES: usize = 1_275;
 const OUTPUT_SAMPLE_RATE: u32 = 48_000;
-const MAX_DECODED_OPUS_SAMPLES: usize = 5_760;
-const OUTPUT_FRAME_SAMPLES: usize = 960;
 /// Playback depth target, and (re)buffer level, before arrival history
 /// says otherwise.
 pub(crate) const OUTPUT_DEPTH_INITIAL_MS: u64 = 100;
@@ -95,8 +95,12 @@ const CLOSE_TASK_TIMEOUT: Duration = Duration::from_secs(1);
 const OPUS_PAYLOAD_TYPE: PayloadType = 111;
 const OPUS_CHANNELS: u16 = 2;
 /// Wildcards expand to one UDP socket per usable local IPv4 and IPv6
-/// interface, so the offer carries a host candidate for each.
+/// interface, so the SDP carries a host candidate for each.
+#[cfg(not(test))]
 const UDP_BIND_ADDRS: [&str; 2] = ["0.0.0.0:0", "[::]:0"];
+/// Keep peer-to-peer tests on loopback, including on offline hosts.
+#[cfg(test)]
+const UDP_BIND_ADDRS: [&str; 1] = ["127.0.0.1:0"];
 const TRACK_STREAM_ID: &str = "omp-live";
 const TRACK_ID: &str = "audio";
 
@@ -574,16 +578,6 @@ impl LivePeerCore {
 		let pipeline = MicPipeline::new(self.options.processing, Arc::clone(&self.muted), mic_dumps)?;
 		let playback_tx = playback.writer()?;
 		let _ = self.stats.playback.set(playback.state());
-		let mut media_engine = MediaEngine::default();
-		let codec = opus_codec();
-		media_engine
-			.register_codec(
-				RTCRtpCodecParameters { rtp_codec: codec.clone(), payload_type: OPUS_PAYLOAD_TYPE },
-				RtpCodecKind::Audio,
-			)
-			.map_err(|error| format!("Failed to register the live Opus codec: {error}"))?;
-		let registry = register_default_interceptors(Registry::new(), &mut media_engine)
-			.map_err(|error| format!("Failed to configure live WebRTC interceptors: {error}"))?;
 		let (input_tx, input_rx) = flume::unbounded();
 		let events = PeerEvents {
 			core:     Arc::downgrade(self),
@@ -592,41 +586,14 @@ impl LivePeerCore {
 			state:    Arc::new(Mutex::new(RTCPeerConnectionState::New)),
 			stats:    Arc::clone(&self.stats),
 		};
-		let build = PeerConnectionBuilder::new()
-			.with_media_engine(media_engine)
-			.with_interceptor_registry(registry)
-			.with_handler(Arc::new(events))
-			.with_udp_addrs(UDP_BIND_ADDRS.to_vec())
-			.build();
-		let peer: Arc<dyn PeerConnection> = Arc::new(
-			Box::pin(build)
-				.await
-				.map_err(|error| format!("Failed to create the live WebRTC peer: {error}"))?,
-		);
+		let peer = audio_peer(events).await?;
 
 		let ssrc = RandomState::new().hash_one(Instant::now()) as SSRC;
-		let track = match TrackLocalStaticSample::new(
-			Instant::now(),
-			MediaStreamTrack::new(
-				TRACK_STREAM_ID.to_owned(),
-				TRACK_ID.to_owned(),
-				TRACK_ID.to_owned(),
-				RtpCodecKind::Audio,
-				vec![RTCRtpEncodingParameters {
-					rtp_coding_parameters: RTCRtpCodingParameters {
-						ssrc: Some(ssrc),
-						..Default::default()
-					},
-					active: true,
-					codec,
-					..Default::default()
-				}],
-			),
-		) {
-			Ok(track) => Arc::new(track),
+		let track = match microphone_track(ssrc) {
+			Ok(track) => track,
 			Err(error) => {
 				let _ = peer.close().await;
-				return Err(format!("Failed to create the live audio track: {error}"));
+				return Err(error);
 			},
 		};
 		let sender = match peer
@@ -861,6 +828,55 @@ impl LivePeerCore {
 	}
 }
 
+/// Both live conversations and remote recordings negotiate just Opus, with
+/// host ICE candidates from the same set of network interfaces.
+async fn audio_peer(
+	events: impl PeerConnectionEventHandler,
+) -> VoiceResult<Arc<dyn PeerConnection>> {
+	let mut media_engine = MediaEngine::default();
+	media_engine
+		.register_codec(
+			RTCRtpCodecParameters { rtp_codec: opus_codec(), payload_type: OPUS_PAYLOAD_TYPE },
+			RtpCodecKind::Audio,
+		)
+		.map_err(|error| format!("Failed to register the live Opus codec: {error}"))?;
+	let registry = register_default_interceptors(Registry::new(), &mut media_engine)
+		.map_err(|error| format!("Failed to configure live WebRTC interceptors: {error}"))?;
+	let build = PeerConnectionBuilder::new()
+		.with_media_engine(media_engine)
+		.with_interceptor_registry(registry)
+		.with_handler(Arc::new(events))
+		.with_udp_addrs(UDP_BIND_ADDRS.to_vec())
+		.build();
+	let peer = Box::pin(build)
+		.await
+		.map_err(|error| format!("Failed to create the live WebRTC peer: {error}"))?;
+	Ok(Arc::new(peer))
+}
+
+fn microphone_track(ssrc: SSRC) -> VoiceResult<Arc<TrackLocalStaticSample>> {
+	TrackLocalStaticSample::new(
+		Instant::now(),
+		MediaStreamTrack::new(
+			TRACK_STREAM_ID.to_owned(),
+			TRACK_ID.to_owned(),
+			TRACK_ID.to_owned(),
+			RtpCodecKind::Audio,
+			vec![RTCRtpEncodingParameters {
+				rtp_coding_parameters: RTCRtpCodingParameters {
+					ssrc: Some(ssrc),
+					..Default::default()
+				},
+				active: true,
+				codec: opus_codec(),
+				..Default::default()
+			}],
+		),
+	)
+	.map(Arc::new)
+	.map_err(|error| format!("Failed to create the live audio track: {error}"))
+}
+
 fn opus_codec() -> RTCRtpCodec {
 	RTCRtpCodec {
 		mime_type:     MIME_TYPE_OPUS.to_owned(),
@@ -1065,46 +1081,8 @@ async fn receive_output_audio(
 	core: Weak<LivePeerCore>,
 	stats: Arc<LiveStatsShared>,
 ) {
-	let ssrc = track.ssrcs().await.first().copied();
-	let codec = match ssrc {
-		Some(ssrc) => track.codec(ssrc).await,
-		None => None,
-	};
-	let mime_type = codec.map_or_else(String::new, |codec| codec.mime_type);
-	if !mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS) {
-		if let Some(core) = core.upgrade() {
-			core.report_failure(format!("Codex live negotiated unsupported audio codec {mime_type}"));
-		}
-		return;
-	}
-	let mut decoder = match OutputDecoder::new() {
-		Ok(decoder) => decoder,
-		Err(error) => {
-			if let Some(core) = core.upgrade() {
-				core.report_failure(format!("Failed to initialize the live Opus decoder: {error}"));
-			}
-			return;
-		},
-	};
 	let mut depth = DepthTargetTracker::new(stats.target.clone(), Instant::now());
-
-	loop {
-		let packet = match track.poll().await {
-			Some(TrackRemoteEvent::OnRtpPacket(packet)) => packet,
-			Some(TrackRemoteEvent::OnError) => {
-				if let Some(core) = core.upgrade() {
-					core.report_failure("Live remote audio track failed".to_owned());
-				}
-				return;
-			},
-			Some(TrackRemoteEvent::OnEnded) | None => {
-				if let Some(core) = core.upgrade() {
-					core.report_failure("Live remote audio track ended".to_owned());
-				}
-				return;
-			},
-			Some(_) => continue,
-		};
+	let result = read_opus_track(track.as_ref(), OUTPUT_SAMPLE_RATE, |decoder, packet| {
 		let arrival = Instant::now();
 		let gap = decoder
 			.stats
@@ -1118,15 +1096,46 @@ async fn receive_output_audio(
 			write_output(&output.playback, samples, &core)
 		});
 		*stats.receive.lock() = decoder.stats;
-		match decoded {
-			Ok(true) => {},
-			Ok(false) => return,
-			Err(error) => {
-				if let Some(core) = core.upgrade() {
-					core.report_failure(error);
+		decoded
+	})
+	.await;
+	if let Err(error) = result
+		&& let Some(core) = core.upgrade()
+	{
+		core.report_failure(error);
+	}
+}
+
+async fn read_opus_track(
+	track: &dyn TrackRemote,
+	sample_rate: u32,
+	mut process: impl FnMut(&mut OutputDecoder, rtc::rtp::Packet) -> VoiceResult<bool>,
+) -> VoiceResult<()> {
+	let ssrc = track.ssrcs().await.first().copied();
+	let codec = match ssrc {
+		Some(ssrc) => track.codec(ssrc).await,
+		None => None,
+	};
+	let mime_type = codec.map_or_else(String::new, |codec| codec.mime_type);
+	if !mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS) {
+		return Err(format!("WebRTC negotiated unsupported audio codec {mime_type}"));
+	}
+	let mut decoder = OutputDecoder::new(sample_rate)
+		.map_err(|error| format!("Failed to initialize the live Opus decoder: {error}"))?;
+	loop {
+		match track.poll().await {
+			Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
+				if !process(&mut decoder, packet)? {
+					return Ok(());
 				}
-				return;
 			},
+			Some(TrackRemoteEvent::OnError) => {
+				return Err("Live remote audio track failed".to_owned());
+			},
+			Some(TrackRemoteEvent::OnEnded) | None => {
+				return Err("Live remote audio track ended".to_owned());
+			},
+			Some(_) => {},
 		}
 	}
 }
@@ -1137,15 +1146,18 @@ async fn receive_output_audio(
 struct OutputDecoder {
 	decoder:           Decoder,
 	decoded:           Box<[f32]>,
+	frame_samples:     usize,
 	expected_sequence: Option<u16>,
 	stats:             ReceiveStats,
 }
 
 impl OutputDecoder {
-	fn new() -> Result<Self, opus::Error> {
+	fn new(sample_rate: u32) -> Result<Self, opus::Error> {
+		// Opus allows 120 ms per packet. Tern sends 20 ms frames.
 		Ok(Self {
-			decoder:           Decoder::new(OUTPUT_SAMPLE_RATE, Channels::Mono)?,
-			decoded:           vec![0.0; MAX_DECODED_OPUS_SAMPLES].into_boxed_slice(),
+			decoder:           Decoder::new(sample_rate, Channels::Mono)?,
+			decoded:           vec![0.0; sample_rate as usize * 120 / 1000].into_boxed_slice(),
+			frame_samples:     sample_rate as usize / 50,
 			expected_sequence: None,
 			stats:             ReceiveStats::default(),
 		})
@@ -1186,7 +1198,7 @@ impl OutputDecoder {
 		let samples = self
 			.decoder
 			.decode_float(payload, &mut self.decoded, false)
-			.map_err(|error| format!("Failed to decode live speaker audio: {error}"))?;
+			.map_err(|error| format!("Failed to decode live Opus audio: {error}"))?;
 		self.stats.opus.observe(toc);
 		self.stats.decoded_bytes += payload.len() as u64;
 		self.stats.decoded_samples += samples as u64;
@@ -1207,8 +1219,8 @@ impl OutputDecoder {
 		// it must match the lost audio: assume the next packet's duration.
 		let frame = next
 			.and_then(|payload| self.decoder.get_nb_samples(payload).ok())
-			.filter(|&samples| samples > 0 && samples <= MAX_DECODED_OPUS_SAMPLES)
-			.unwrap_or(OUTPUT_FRAME_SAMPLES);
+			.filter(|&samples| samples > 0 && samples <= self.decoded.len())
+			.unwrap_or(self.frame_samples);
 		let concealed = gap.min(5);
 		let plc_frames = if next.is_some() {
 			concealed - 1
@@ -1262,6 +1274,8 @@ mod tests {
 
 	use super::*;
 
+	const OUTPUT_FRAME_SAMPLES: usize = 960;
+
 	/// Regression guard for #17114: each lost 20 ms frame must be concealed
 	/// with 20 ms of audio, not the whole 120 ms decode buffer.
 	#[test]
@@ -1275,7 +1289,8 @@ mod tests {
 				.expect("Opus encoder initializes");
 			encoder.set_inband_fec(true).expect("FEC enables");
 			encoder.set_packet_loss_perc(10).expect("loss hint applies");
-			let mut decoder = OutputDecoder::new().expect("Opus decoder initializes");
+			let mut decoder =
+				OutputDecoder::new(OUTPUT_SAMPLE_RATE).expect("Opus decoder initializes");
 			let mut played = 0;
 			for sequence in 0..10u16 {
 				let mut packet = [0; MAX_ENCODED_OPUS_BYTES];
@@ -1304,7 +1319,7 @@ mod tests {
 			.collect();
 		let mut encoder = Encoder::new(OUTPUT_SAMPLE_RATE, Channels::Mono, Application::Voip)
 			.expect("Opus encoder initializes");
-		let mut decoder = OutputDecoder::new().expect("Opus decoder initializes");
+		let mut decoder = OutputDecoder::new(OUTPUT_SAMPLE_RATE).expect("Opus decoder initializes");
 		let mut played = 0;
 		for (sequence, empty) in [(0u16, false), (1, true), (2, false)] {
 			let mut packet = [0; MAX_ENCODED_OPUS_BYTES];

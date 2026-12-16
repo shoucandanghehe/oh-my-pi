@@ -8,7 +8,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use napi::{
-	bindgen_prelude::Result,
+	bindgen_prelude::{Float32Array, Result},
 	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
 };
 use napi_derive::napi;
@@ -18,6 +18,54 @@ use omp_voice::live::{
 
 type StringCallback = ThreadsafeFunction<String, UnknownReturnValue>;
 type LevelsCallback = ThreadsafeFunction<LiveLevels, UnknownReturnValue>;
+
+/// Receive a remote WebRTC microphone as 16 kHz mono PCM without opening local
+/// audio devices.
+#[napi]
+pub struct WebRtcAudioReceiver {
+	inner: omp_voice::live::WebRtcAudioReceiver,
+}
+
+#[napi]
+impl WebRtcAudioReceiver {
+	/// Register audio and terminal error callbacks for one recording.
+	#[napi(constructor)]
+	pub fn new(
+		#[napi(ts_arg_type = "(error: Error | null, samples: Float32Array) => void")]
+		on_audio: ThreadsafeFunction<Float32Array, UnknownReturnValue>,
+		#[napi(ts_arg_type = "(error: Error | null, message: string) => void")]
+		on_failure: StringCallback,
+	) -> Self {
+		Self {
+			inner: omp_voice::live::WebRtcAudioReceiver::new(
+				move |samples| {
+					on_audio.call(
+						Ok(Float32Array::new(samples.to_vec())),
+						ThreadsafeFunctionCallMode::NonBlocking,
+					);
+				},
+				move |error| {
+					on_failure.call(Ok(error), ThreadsafeFunctionCallMode::NonBlocking);
+				},
+			),
+		}
+	}
+
+	/// Accept the remote SDP offer and return an answer with local ICE
+	/// candidates.
+	#[napi]
+	pub async fn create_answer(&self, offer: String) -> Result<String> {
+		Box::pin(self.inner.create_answer(offer))
+			.await
+			.map_err(napi::Error::from_reason)
+	}
+
+	/// Cancel negotiation or stop recording and close the peer.
+	#[napi]
+	pub async fn close(&self) {
+		self.inner.close().await;
+	}
+}
 
 /// One level report: RMS in `[0, 1]` over a 50 ms window.
 #[napi(object)]

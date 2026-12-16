@@ -27,6 +27,7 @@ import { isWslInWindowsTern } from "@oh-my-pi/pi-tui/driver/caps/env";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { setBlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import { floats } from "@oh-my-pi/pi-tui/native/reconcile";
+import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import type { ScreenMode } from "@oh-my-pi/pi-tui/term/backend";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
@@ -83,6 +84,8 @@ import { composerShape, type StatusAttachment } from "../../ui/styles/composer/s
 import { welcomeTip } from "../../ui/welcome/tips";
 import { Welcome, WelcomeModel } from "../../ui/welcome/welcome";
 import type { DockModels, StatusLineView } from "../types";
+import voiceStyles from "./voice-message.css" with { type: "text" };
+import type { VoiceMessage } from "./voice-message";
 
 /** How the frame starts. */
 export interface AppFrameOptions {
@@ -116,6 +119,7 @@ export interface AppFrameOptions {
 
 /** What the live session adds to the bar ({@link AppFrame.setStatusLine}): its controls' routes and its own inputs. */
 interface LiveBar {
+	readonly voice?: VoiceMessage;
 	readonly actions: ComposerBarRoutes;
 	readonly effortLevels?: Accessor<readonly string[]>;
 	readonly rate?: Accessor<number | undefined>;
@@ -206,7 +210,7 @@ export class AppFrame {
 			imeSafeCursor: options.imeSafeCursor === true,
 			dictating: () => {
 				const state = this.dictation();
-				return state === "recording" || state === "transcribing";
+				return state === "recording" || state === "transcribing" || this.#barLive()?.voice?.active === true;
 			},
 			// Folded under a dialog drawn over it until a click on the folded row gives it the keys back.
 			held: () => this.dialogInPlace() && this.shell.focused() !== this.composer.field,
@@ -216,6 +220,7 @@ export class AppFrame {
 			symbol: key => currentTheme().symbols.symbol(key),
 		});
 		this.composer.addActionHandler((act, value) => {
+			if (this.#barLive.peek()?.voice?.handleAction(act)) return true;
 			if (!isComposerBarAction(act)) return false;
 			// Windows Tern joins the WSL picker root and its selection with backslashes.
 			if (act === "session.move" && value?.includes("\\") && !value.startsWith("\\\\") && isWslInWindowsTern()) {
@@ -231,6 +236,11 @@ export class AppFrame {
 		// popup keeps its paging; inline no transcript window takes them), and a submitted prompt
 		// brings the transcript back to its live end.
 		this.composer.addKeyHandler(key => {
+			const voice = this.#barLive.peek()?.voice;
+			if (key.id === "escape" && key.kind !== "release" && voice?.active) {
+				voice.cancel();
+				return true;
+			}
 			if (this.composer.completing() || this.screen.peek() !== "fullscreen") return false;
 			return handleTranscriptKey(
 				key,
@@ -376,6 +386,7 @@ export class AppFrame {
 			rate: () => this.#barLive()?.rate?.(),
 			effortLevels: computed(() => this.#barLive()?.effortLevels?.()),
 			providerIcon: () => this.#barLive()?.providerIcon?.() ?? false,
+			voice: () => this.#barLive()?.voice,
 			dictation: { state: this.dictation, level: this.dictationLevel },
 		});
 		this.#statusPreview = line.preview;
@@ -579,6 +590,7 @@ export interface ComposerStatusOptions {
 	readonly providerIcon?: Accessor<boolean>;
 	/** Pane-specific controls next to the model and effort, separate from status facts. */
 	readonly controls?: JSXNode;
+	readonly voice?: Accessor<VoiceMessage | undefined>;
 	/** Natively, the attachment chips offer annotation. */
 	readonly annotate?: () => boolean;
 	/** The speech-to-text control. */
@@ -599,6 +611,7 @@ export function bindComposerStatus(
 	const line = createStatusLine({ settings: statusLine.settings, facts: statusLine.facts, placement });
 	composer.setStatus(line.chrome.composerStatus);
 	const { clickable, dictation } = options;
+	if (options.voice || dictation) installNativeStylesheet("omp-voice", voiceStyles);
 	const click = (action: ComposerBarAction) => (clickable ? { click: action } : undefined);
 	const facts = composerFacts({
 		settings: statusLine.settings,
@@ -697,43 +710,61 @@ export function bindComposerStatus(
 		extras: facts.extras,
 		usage: facts.usage,
 		hostChips: facts.hostChips,
-		dictation: () => {
+		voice: () => {
+			const voice = options.voice?.();
+			if (voice?.active) return voice.control();
 			const state = dictation?.state();
-			if (!dictation || state === undefined) return undefined;
-			const busy = state === "starting" || state === "transcribing";
+			if (!dictation || state === undefined || state === "idle") {
+				const mic = voice?.control();
+				if (!mic && !state) return undefined;
+				return (
+					<row key="voice-input" role="omp.composer.voice" align="center" gap="xs">
+						{state === "idle" && (
+							<button
+								key="dictation"
+								role="omp.composer.dictation"
+								icon="type"
+								variant="quiet"
+								title={DICTATION_TITLES.idle}
+								actions={click("dictation.toggle")}
+							/>
+						)}
+						{mic}
+					</row>
+				);
+			}
 			return (
 				<row
 					key="dictation"
 					role="omp.composer.dictation"
 					align="center"
 					gap="xs"
-					tone={state === "recording" ? "error" : busy ? "pending" : undefined}
+					tone={state === "recording" ? "error" : "pending"}
 					title={DICTATION_TITLES[state]}
 					// A start stays cancellable: the model can take a while to load on first use.
 					actions={state === "transcribing" ? undefined : click("dictation.toggle")}
 				>
-					{busy ? (
+					{state !== "recording" ? (
 						<spinner key="pending" style="orbit" label={state === "starting" ? "Starting…" : "Transcribing…"} />
 					) : (
 						[
-							<icon key="icon" name={state === "recording" ? "stop" : "mic"} />,
-							state === "recording" &&
-								(nativeRendering() ? (
-									// Natively the voice as a wave and the time recorded say "recording".
-									[
-										<meter
-											key="wave"
-											role="omp.composer.dictation.wave"
-											value={() => dictation.level()}
-											style="wave"
-											size="sm"
-											tone="error"
-										/>,
-										<elapsed key="time" age={0} format="clock" />,
-									]
-								) : (
-									<text key="label" text="Recording · Stop" wrap="none" />
-								)),
+							<icon key="icon" name="stop" />,
+							nativeRendering() ? (
+								// Natively the voice as a wave and the time recorded say "recording".
+								[
+									<meter
+										key="wave"
+										role="omp.composer.dictation.wave"
+										value={() => dictation.level()}
+										style="wave"
+										size="sm"
+										tone="error"
+									/>,
+									<elapsed key="time" age={0} format="clock" />,
+								]
+							) : (
+								<text key="label" text="Recording · Stop" wrap="none" />
+							),
 						]
 					)}
 				</row>

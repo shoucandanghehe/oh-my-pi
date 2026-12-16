@@ -5,15 +5,24 @@ title: Voice
 lede: Hold a spoken conversation with omp, dictate prompts instead of typing them, and have replies read aloud.
 ---
 
-omp has three voice features. They are independent: turn on the ones you want.
+Choose how to use voice in omp:
 
 | You want to | Use | What it needs |
 | --- | --- | --- |
+| Send a recording to the current model | Microphone beside **Send** | Tern and a model that accepts WAV audio |
 | Talk with omp hands-free | Live voice, `/live` | A ChatGPT sign-in, or your own realtime voice server |
 | Speak a prompt instead of typing it | Dictation | `stt.enabled`, and a speech model that omp downloads once |
 | Hear omp's replies | Speech output | `speech.enabled`, and a small voice model that omp downloads once |
 
 Dictation and speech output run on your machine by default. Live voice sends your audio to the voice service.
+
+## Send a voice message
+
+In Tern, hover over **Send** or **Stop** to reveal the microphone and, when dictation is enabled, **T**. On narrow windows the controls stay visible. Click the microphone to record. If a remote desktop viewer offers live audio, choose **Host microphone** or **Remote** with the viewer's name. Wait for the wave and timer before speaking.
+
+In the recording bar, click the paper plane to send the recording with your draft. Click the stop square to attach it and keep editing. **×** or `Esc` discards just the recording. At 20 minutes, omp stops and attaches the recording for review.
+
+The model receives the recording as a WAV attachment. Dictation and `/live` can stay off.
 
 ## Talk to omp live
 
@@ -72,7 +81,7 @@ The first recording downloads the speech model. To choose a model and download i
 omp setup speech
 ```
 
-In [Tern](/docs/tern), the composer also has a microphone button, so you can dictate with a click.
+In [Tern](/docs/tern), click the **T** button in the composer to dictate.
 
 ### Send without pressing Enter
 

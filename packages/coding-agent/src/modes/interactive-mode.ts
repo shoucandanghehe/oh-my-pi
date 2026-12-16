@@ -552,6 +552,7 @@ import { NoticeLine } from "../ui/transcript/messages/notices";
 import { applyFileLinkSetting } from "../utils/file-links";
 import { openPath } from "../utils/open";
 import { AppFrame } from "./interactive/frame";
+import { VoiceMessage } from "./interactive/voice-message";
 import { SessionStatusLine } from "./interactive/status-line";
 import type { MessageFaceEnv } from "./interactive/messages";
 import { type DisplayFlags, TranscriptPresenter } from "./interactive/transcript";
@@ -1822,6 +1823,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	clearTransientSessionUi(options?: { viewOnly?: boolean; sessionReplaced?: boolean }): void {
+		this.#voiceMessage.cancel();
 		this.#hideSessionInfo();
 		this.#working.clear();
 		this.#presenter.clearPendingExecRuns();
@@ -1850,6 +1852,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #uiHelpers: UiHelpers;
 	#sttController: STTController | undefined;
 	#dictationStarting = false;
+	readonly #voiceMessage: VoiceMessage;
 	#micCursor: MicCursor | undefined;
 	#observerRegistry: SessionObserverRegistry;
 	/** Click override for the pinned jump-list density; undefined follows `display.pinnedAgents`. */
@@ -2298,6 +2301,21 @@ export class InteractiveMode implements InteractiveModeContext {
 			shown: () => this.#eventController.composerPrediction.shown(),
 			accepted: rank => this.#eventController.composerPrediction.accepted(rank),
 		});
+		this.#voiceMessage = new VoiceMessage(
+			this.composer,
+			() => {
+				this.statusLine.facts();
+				const dictation = this.#frame.dictation();
+				return (
+					this.viewSession === this.session &&
+					this.session.model?.input?.includes("audio") === true &&
+					(!dictation || dictation === "idle") &&
+					!this.#sttController?.busy &&
+					!this.#liveCommandController.active
+				);
+			},
+			message => this.showWarning(message),
+		);
 		// Reads the viewed session through the focus controller: after every controller exists.
 		this.#attachStatusLine();
 		const syncDictation = (enabled: boolean): void =>
@@ -2316,6 +2334,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const showUsage = () => void this.handleUsageCommand();
 		let choices: { session: AgentViewSession; model?: Model; levels: readonly string[] } | undefined;
 		this.#frame.setStatusLine(this.statusLine, {
+			voice: this.#voiceMessage,
 			effortLevels: () => {
 				// Status facts update every token. Only a new model or viewed session changes the menu.
 				this.statusLine.facts();
@@ -7053,6 +7072,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		clearInterval(this.#jobsSheetTimer);
 		this.#jobsSheetTimer = undefined;
+		this.#voiceMessage.cancel();
 		this.#sttController?.dispose();
 		this.#sttController = undefined;
 		this.#extensionUiController.disposeSessionSwitchSubscription();
@@ -8328,6 +8348,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** The speech-to-text controller, created on first use; undefined (warned) under live mode or disabled STT. */
 	#readySTTController(): STTController | undefined {
+		if (this.#voiceMessage.active) {
+			this.showWarning("Finish the voice message before starting dictation.");
+			return undefined;
+		}
 		if (this.#liveCommandController.active) {
 			this.showWarning("End live mode before using push-to-talk speech input.");
 			return undefined;
@@ -8408,7 +8432,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Why live mode cannot start right now, or `undefined` when it can. */
 	#liveStartBlocker(): string | undefined {
-		return this.#dictationStarting || (this.#sttController && this.#sttController.state !== "idle")
+		if (this.#voiceMessage.active) return "Finish the voice message before starting live mode.";
+		return this.#dictationStarting || this.#sttController?.busy
 			? "Finish the current speech-to-text capture before starting live mode."
 			: undefined;
 	}
