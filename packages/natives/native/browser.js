@@ -142,6 +142,7 @@ export const TouchSession = lazyWasmClass("TouchSession");
 export const VcsGitRepo = lazyWasmClass("VcsGitRepo");
 export const VcsJjWorkspace = lazyWasmClass("VcsJjWorkspace");
 export const VcsRepo = lazyWasmClass("VcsRepo");
+export const WebRtcAudioReceiver = lazyWasmClass("WebRtcAudioReceiver");
 
 // functions
 export const __ompInstallTokioRuntime = (...args) => callWasmExport("__ompInstallTokioRuntime", args);
