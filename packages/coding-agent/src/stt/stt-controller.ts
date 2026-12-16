@@ -155,6 +155,11 @@ export class STTController {
 		return this.#state;
 	}
 
+	/** Includes microphone startup while the recognizer is loading and state is still idle. */
+	get busy(): boolean {
+		return this.#startAbort !== null || this.#state !== "idle";
+	}
+
 	#setState(state: SttState, options: SttCallbacks): void {
 		this.#state = state;
 		options.onStateChange(state);

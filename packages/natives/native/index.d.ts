@@ -1534,6 +1534,22 @@ export declare class VcsRepo {
 }
 
 /**
+ * Receive a remote WebRTC microphone as 16 kHz mono PCM without opening local
+ * audio devices.
+ */
+export declare class WebRtcAudioReceiver {
+  /** Register audio and terminal error callbacks for one recording. */
+  constructor(onAudio: (error: Error | null, samples: Float32Array) => void, onFailure: (error: Error | null, message: string) => void)
+  /**
+   * Accept the remote SDP offer and return an answer with local ICE
+   * candidates.
+   */
+  createAnswer(offer: string): Promise<string>
+  /** Cancel negotiation or stop recording and close the peer. */
+  close(): Promise<void>
+}
+
+/**
  * Install the bounded Tokio runtime napi-rs adopts for async exports and the
  * bounded Rayon global pool used by native parallel iterators.
  *

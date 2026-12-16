@@ -1,0 +1,110 @@
+[data-role="omp.composer.send-stack"],
+[data-role="omp.composer.voice"] {
+	flex: none;
+	gap: 0;
+}
+[data-role="omp.composer.send-stack"] > [data-role="omp.composer.stop"] {
+	min-height: 32px;
+}
+/* Tern overlays the running caption on the collapsed bar. Reserve Stop and
+   one or two voice controls (32px each plus the 6px gap before the next). */
+[data-role="omp.composer.bar"]:has(> [data-role="omp.composer.send-stack"]) > .sf-caption.sf-busy {
+	right: 70px;
+	overflow: hidden;
+}
+[data-role="omp.composer.bar"]:has([data-role="omp.composer.voice"] > :nth-child(2)) > .sf-caption.sf-busy {
+	right: 108px;
+}
+[data-role="omp.composer.voice"] > .sf-button,
+[data-role="omp.composer.voice"] > .sf-menu > .sf-menu-trigger {
+	min-width: 32px;
+	height: 32px;
+	padding: 0;
+	display: flex;
+	justify-content: center;
+	align-items: center;
+	border-radius: 50%;
+	background: color-mix(in srgb, var(--t1) 8%, transparent) !important;
+	transition: background-color 140ms, transform 120ms;
+}
+[data-role="omp.composer.voice"] > .sf-button,
+[data-role="omp.composer.voice"] > .sf-menu {
+	margin-right: 4px;
+	transition: margin-right 220ms cubic-bezier(.2,.8,.25,1), background-color 140ms, transform 120ms;
+}
+[data-role="omp.composer.voice"] .ico {
+	transition: opacity 120ms, transform 180ms ease-out;
+}
+/* The last child stays anchored at Send. Each earlier disc reveals a crescent. */
+[data-role="omp.composer.send-stack"]:not(:hover) [data-role="omp.composer.voice"] > .sf-button,
+[data-role="omp.composer.send-stack"]:not(:hover) [data-role="omp.composer.voice"] > .sf-menu {
+	margin-right: -31px;
+}
+[data-role="omp.composer.send-stack"]:not(:hover) [data-role="omp.composer.voice"] > .sf-button,
+[data-role="omp.composer.send-stack"]:not(:hover) [data-role="omp.composer.voice"] > .sf-menu > .sf-menu-trigger {
+	background: color-mix(in srgb, var(--t1) 10%, var(--bg-4)) !important;
+	box-shadow: 0 0 0 1px var(--bg-4);
+}
+[data-role="omp.composer.send-stack"]:not(:hover) [data-role="omp.composer.voice"] > .sf-button:where(:first-child:not(:only-child)) {
+	margin-right: -32px;
+	background: color-mix(in srgb, var(--t1) 7%, var(--bg-4)) !important;
+}
+[data-role="omp.composer.send-stack"]:not(:hover) [data-role="omp.composer.voice"] .ico {
+	opacity: 0;
+	transform: scale(0.65);
+}
+/* Keep Send or Stop clickable while the microphone slides out underneath it. */
+[data-role="omp.composer.send-stack"] > :is([data-role="omp.composer.send"], [data-role="omp.composer.stop"]) {
+	position: relative;
+	z-index: 1;
+	border-radius: 50%;
+}
+[data-role="omp.composer.send-stack"]:not(:hover) > [data-role="omp.composer.send"] {
+	background: var(--bg-4);
+	box-shadow: 0 0 0 1px var(--bg-4);
+}
+[data-role="omp.composer.voice"] > .sf-button:hover,
+[data-role="omp.composer.voice"] > .sf-menu > .sf-menu-trigger:hover {
+	background: color-mix(in srgb, var(--t1) 16%, transparent) !important;
+	transform: scale(1.05);
+}
+[data-role="omp.composer.voice"] > .sf-button:active,
+[data-role="omp.composer.voice"] > .sf-menu > .sf-menu-trigger:active {
+	transform: scale(0.92);
+}
+/* Tern has no hover media query. Keep both actions exposed on phone-sized windows. */
+@media (max-width: 600px) {
+	[data-role="omp.composer.send-stack"]:not(:hover) [data-role="omp.composer.voice"] > .sf-button,
+	[data-role="omp.composer.send-stack"]:not(:hover) [data-role="omp.composer.voice"] > .sf-menu {
+		margin-right: 4px;
+	}
+	[data-role="omp.composer.send-stack"]:not(:hover) [data-role="omp.composer.voice"] .ico {
+		opacity: 1;
+		transform: none;
+	}
+}
+[data-role="omp.composer.recording"],
+.sf-row[data-role="omp.composer.dictation"][data-tone="error"] {
+	border-radius: 999px;
+	padding: 2px 5px;
+	background-color: color-mix(in srgb, var(--sf-c-error) 12%, transparent);
+	animation: voice-in 180ms ease-out, voice-glow 1.8s ease-in-out infinite;
+	transform-origin: right center;
+}
+[data-role="omp.composer.recording"] > .sf-button {
+	border-radius: 50%;
+}
+[data-role="omp.composer.recording"] > .sf-button:first-child {
+	color: var(--sf-c-error);
+}
+@keyframes voice-in {
+	from { opacity: 0.4; transform: scaleX(0.55); }
+	to { opacity: 1; transform: scaleX(1); }
+}
+@keyframes voice-glow {
+	0%, 100% { box-shadow: 0 0 0 0 transparent; }
+	50% { box-shadow: 0 0 9px 1px color-mix(in srgb, var(--sf-c-error) 24%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) {
+	[data-role="omp.composer.recording"], .sf-row[data-role="omp.composer.dictation"] { animation: none; }
+}
