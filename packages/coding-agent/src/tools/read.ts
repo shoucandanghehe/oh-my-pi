@@ -182,7 +182,6 @@ import {
 	formatVideoDetails,
 	isInlineVideoMime,
 	type MediaRange,
-	parseMediaRange,
 	parseTranscriptSelector,
 	parseVideoSelector,
 	probeVideo,
@@ -192,8 +191,16 @@ import {
 	type VideoPng,
 	writeMp4,
 } from "../utils/video";
-import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent, probeAudio } from "../utils/audio";
 import { resolveTranscriptModel, transcribeRecording, transcriptHint } from "../utils/media-transcript";
+import {
+	AudioError,
+	type AudioMetadata,
+	formatAudioDetails,
+	parseAudioRange,
+	prepareAudioContent,
+	probeAudio,
+	splitAudioReadTarget,
+} from "../utils/audio";
 import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
@@ -1015,6 +1022,10 @@ function isMediaQuestionTarget(readPath: string): boolean {
 	return queryIndex !== -1 && MEDIA_QUESTION_TARGET.test(readPath.slice(0, queryIndex));
 }
 
+function splitMediaReadTarget(path: string): { path: string; sel: string } | null {
+	return splitAudioReadTarget(path) ?? splitVideoReadTarget(path);
+}
+
 // Maximum image file size (20MB) - larger images will be rejected to prevent OOM during serialization
 const MAX_IMAGE_SIZE = MAX_IMAGE_INPUT_BYTES;
 
@@ -1804,7 +1815,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}
 
 	/**
-	 * Reinterpret a read target pointing at a video file. Timestamp selectors
+	 * Reinterpret a read target pointing at a video or audio file. Timestamp selectors
 	 * (`clip.mp4:1h5m42s`, `clip.mp4:0:05`) never survive line-selector parsing,
 	 * so peel one off the raw path whenever it parses as a video frame or
 	 * timestamp selector; a literal file named by the peeled path wins, and
@@ -1813,21 +1824,21 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * the session cwd: unique workspace suffixes still resolve it, and a genuinely
 	 * missing file then reports its path instead of a colon-mangled one.
 	 */
-	async #applyVideoSelectorFallback(
+	async #applyMediaSelectorFallback(
 		literalSplit: { path: string; sel?: string },
 		readPath: string,
 	): Promise<{ path: string; sel?: string }> {
-		const videoSplit = splitVideoReadTarget(readPath);
-		if (!videoSplit) return literalSplit;
+		const mediaSplit = splitMediaReadTarget(readPath);
+		if (!mediaSplit) return literalSplit;
 		if ((await probeLiteralPathExists(literalSplit.path, this.session.cwd)) === "exists") return literalSplit;
-		return videoSplit;
+		return mediaSplit;
 	}
 
 	async #readAudioFile(
 		absolutePath: string,
+		sel: string | undefined,
 		fileSize: number,
 		suffixResolution: { from: string; to: string } | undefined,
-		range: MediaRange | undefined,
 		signal?: AbortSignal,
 		/** Where the file was downloaded from; the file itself is then temporary. */
 		url?: string,
@@ -1846,38 +1857,39 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const detailsLine = formatAudioDetails(resolvedDisplayPath, meta, fileSize, mimeType);
 		const activeModel = this.session.getActiveModel?.();
 		const supportsAudio = activeModel && sendsAudioInputOnWire(activeModel, activeModel.toolResultInput);
-		if (!supportsAudio) {
-			const target = range ? `${resolvedDisplayPath}:${range.start}-${range.end}` : resolvedDisplayPath;
-			const speech = transcriptHint(this.session, target);
-			return toolResult<ReadToolDetails>({
-				resolvedPath: absolutePath,
-				contentType: mimeType,
-				fileSize,
-				suffixResolution,
-			})
-				.text(applySuffix(`${detailsLine}\n(active model does not support native audio input)${speech}`))
-				.sourcePath(absolutePath)
-				.done();
-		}
 		try {
-			const prepared = await prepareAudioContent(absolutePath, {
-				signal,
-				meta,
-				mimeType,
-				range,
-			});
-			// Only now: a refused recording must not leave a copy behind.
-			const kept = range ? undefined : await this.session.keepMediaFile?.(absolutePath, "audio");
-			const audio = { ...prepared.audio, sourcePath: kept?.url ?? url ?? absolutePath };
-			const clip = range ? `\nClip: ${range.start}s to ${range.end}s` : "";
-			const note = `${clip}${prepared.transcoded ? "\n(converted to MP3)" : ""}`;
+			const range = sel && sel !== "raw" && sel !== "info" ? parseAudioRange(sel, meta.durationSec) : undefined;
+			if (sel === "info" || !supportsAudio) {
+				const target = range ? `${resolvedDisplayPath}:${range.start}-${range.end}` : resolvedDisplayPath;
+				const note =
+					sel === "info"
+						? ""
+						: `\n(active model does not support native audio input)${transcriptHint(this.session, target)}`;
+				return toolResult<ReadToolDetails>({
+					resolvedPath: absolutePath,
+					contentType: mimeType,
+					fileSize,
+					suffixResolution,
+				})
+					.text(applySuffix(`${detailsLine}${note}`))
+					.sourcePath(absolutePath)
+					.done();
+			}
+			const prepared = await prepareAudioContent(absolutePath, { signal, meta, mimeType, range });
+			// Keep the original for local interval replay, but never copy a refused recording.
+			const kept = url && range ? undefined : await this.session.keepMediaFile?.(absolutePath, "audio");
+			prepared.audio.sourcePath = kept?.url ?? url ?? absolutePath;
+			const interval = range
+				? `\nAudio interval: ${range.start}s-${range.end}s${meta.durationSec === undefined ? "" : ` of ${meta.durationSec}s`}.`
+				: "";
+			const note = prepared.transcoded ? `\n(transcoded to ${prepared.audio.mimeType})` : "";
 			return toolResult<ReadToolDetails>({
 				resolvedPath: absolutePath,
 				contentType: prepared.audio.mimeType,
 				fileSize,
 				suffixResolution,
 			})
-				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, audio])
+				.content([{ type: "text", text: applySuffix(`${detailsLine}${interval}${note}`) }, prepared.audio])
 				.sourcePath(absolutePath)
 				.done();
 		} catch (error) {
@@ -1949,11 +1961,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const selector = parseVideoSelector(sel);
 		const resolvedDisplayPath = selector?.kind === "range" ? `${filePath}:${sel?.trim()}` : filePath;
 		let mimeType = videoMimeForPath(absolutePath);
-		if (selector === null && sel !== undefined) {
-			throw new ToolError(
-				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, :<start>-<end> (e.g. :90-150, :1:30-2:30) for a clip, :transcript for what is said, or read without a selector for a preview grid.`,
-			);
-		}
 		const applySuffix = (text: string): string =>
 			suffixResolution ? prependSuffixResolutionNotice(text, suffixResolution) : text;
 		let meta: VideoMetadata;
@@ -1966,7 +1973,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const range = selector?.kind === "range" ? selector : undefined;
 		// Audio-only WebM containers share the `.webm` extension with video.
 		if (!meta.videoCodec && meta.audioCodec && (selector === null || range)) {
-			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, range, signal, url);
+			return this.#readAudioFile(absolutePath, sel, fileSize, suffixResolution, signal, url);
+		}
+		if (selector === null && sel !== undefined) {
+			throw new ToolError(
+				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, :<start>-<end> (e.g. :90-150, :1:30-2:30) for a clip, :transcript for what is said, or read without a selector for a preview grid.`,
+			);
 		}
 		const activeModel = this.session.getActiveModel?.();
 		const videoTool = videoToolForModel(activeModel);
@@ -2144,14 +2156,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			? await this.#readTranscript(file, bytes.byteLength, undefined, transcript.range, signal, url)
 			: isVideoPath(file)
 				? await this.#readVideoFile(file, sel, bytes.byteLength, undefined, undefined, signal, url)
-				: await this.#readAudioFile(
-						file,
-						bytes.byteLength,
-						undefined,
-						parseMediaRange(sel) ?? undefined,
-						signal,
-						url,
-					);
+				: await this.#readAudioFile(file, sel, bytes.byteLength, undefined, signal, url);
 		const method = details?.contentType?.startsWith("audio/") ? "audio" : "video";
 		return toolResult<ReadToolDetails>({
 			...entry,
@@ -2686,7 +2691,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const question = imageQuestion.question;
 
 		// `https://host/clip.mp4:1:30-2:30`: a clip or frame of a recording, not lines of a page.
-		const split = isReadableUrlPath(readPath) ? splitVideoReadTarget(readPath) : null;
+		const split = isReadableUrlPath(readPath) ? splitMediaReadTarget(readPath) : null;
 		// `https://site.mov:8443` is a host and port.
 		const mediaTarget = split && /[^/]\/[^/]/.test(split.path) ? split : null;
 		const parsedUrlTarget = mediaTarget
@@ -2783,6 +2788,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			programmatic && /:raw$/i.test(normalizedPath) && schemeSpec !== undefined && schemeSpec.selectors !== "lines";
 		if (selectorFreeRaw) normalizedPath = normalizedPath.slice(0, -":raw".length);
 		if (internalRouter.canResolve(normalizedPath)) {
+			const localMediaTarget = normalizedScheme === "local" ? splitMediaReadTarget(normalizedPath) : null;
+			if (localMediaTarget) normalizedPath = localMediaTarget.path;
 			// Reject a malformed peeled selector before any handler resolves the URL.
 			const peeled = internalRouter.split(normalizedPath);
 			const parsed: ParsedSelector = selectorFreeRaw ? { kind: "raw" } : parseSel(peeled.sel);
@@ -2852,7 +2859,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					located = {
 						url,
 						path: target.path,
-						sel: target.sel,
+						sel: localMediaTarget?.sel ?? target.sel,
 						spec: target.spec,
 						jsonSelector: selector ?? undefined,
 					};
@@ -3055,21 +3062,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const localTarget = pdfImageRead
 			? { path: pdfImageRead.pdfPath, sel: undefined }
-			: await this.#applyVideoSelectorFallback(literalSplit, readPath);
+			: await this.#applyMediaSelectorFallback(literalSplit, readPath);
 		const localReadPath = localTarget.path;
-		const transcript =
-			isVideoPath(localTarget.path) || isAudioPath(localTarget.path)
-				? parseTranscriptSelector(localTarget.sel)
-				: null;
-		// Video frame selectors (`:412`, `:1h5m42s`, `:0:05`) and `:transcript` are not line
-		// selectors; keep them out of the line parser so they reach the media readers intact.
-		const parsed =
-			transcript ||
-			(isVideoPath(localTarget.path) &&
-				(localTarget.sel === undefined || parseVideoSelector(localTarget.sel) !== null)) ||
-			(isAudioPath(localTarget.path) && parseMediaRange(localTarget.sel) !== null)
-				? { kind: "none" as const }
-				: parseSel(localTarget.sel);
+		// Media timestamps, intervals and transcripts belong to the media readers, not the line parser.
+		const isMedia = isVideoPath(localReadPath) || isAudioPath(localReadPath);
+		const transcript = isMedia ? parseTranscriptSelector(localTarget.sel) : null;
+		const parsed = isMedia ? { kind: "none" as const } : parseSel(localTarget.sel);
 
 		let absolutePath = await resolveReadPath(localReadPath, this.session.cwd);
 		let suffixResolution: { from: string; to: string } | undefined;
@@ -3306,8 +3304,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			return this.#readVideoFile(absolutePath, localTarget.sel, fileSize, suffixResolution, question, signal);
 		}
 		if (isAudioPath(absolutePath)) {
-			const range = parseMediaRange(localTarget.sel) ?? undefined;
-			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, range, signal);
+			return this.#readAudioFile(absolutePath, localTarget.sel, fileSize, suffixResolution, signal);
 		}
 		if (parsed.kind === "image") {
 			({ content, details, sourcePath } = await this.#loadImageContent({

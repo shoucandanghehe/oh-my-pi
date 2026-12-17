@@ -25,6 +25,7 @@ Sources:
 - Directory: complete root; child listings cap at 12 (`… N more`), read child; page via :N-M/:-N.
 - URLs: reader text/markdown, :raw original HTML; bare host:port needs trailing slash.
 - PDF/DOCX/PPTX/XLSX/EPUB: extracted text; notebooks: editable cells; images: decoded inline.
+- Audio: `clip.mp3:info` for metadata, bare path for the whole recording (≤20 min). Prefer intervals for long recordings or replays: `clip.mp3:30s-60s`, `clip.mp3:1m20s-2m`, `clip.mp3:5m-` to end. Each interval ≤20 min.
 - If you can see images, MUST inspect the original with a bare image path, `attachment://N`, or `.svg:img`.
 - Use image `?q=<question>` when direct viewing is unavailable or a separate opinion is requested. Automatic routing may return the original image when you can view it and no vision role is set. NEVER present a separate model's answer as your observation.
 - Also, with selectors in help://read/sources (read it before first use):
