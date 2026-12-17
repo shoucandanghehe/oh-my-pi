@@ -18,7 +18,12 @@ import { VideoReadTool } from "@oh-my-pi/pi-coding-agent/tools/video-read";
 import { VideoViewTool } from "@oh-my-pi/pi-coding-agent/tools/video-view";
 import { formatAtomChip } from "@oh-my-pi/pi-coding-agent/atoms";
 import { buildAtomHovercard } from "@oh-my-pi/pi-coding-agent/ui/transcript/atom-hovercard";
-import { AUDIO_WAVEFORM_BINS, AudioError, prepareAudioContent } from "@oh-my-pi/pi-coding-agent/utils/audio";
+import {
+	AUDIO_WAVEFORM_BINS,
+	AudioError,
+	prepareAudioContent,
+	probeAudio,
+} from "@oh-my-pi/pi-coding-agent/utils/audio";
 import { generateFileMentionMessages } from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import { videoPreviewSource } from "@oh-my-pi/pi-coding-agent/utils/video-preview";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
@@ -160,7 +165,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 			prevTs = frame.timestamp_seconds;
 		}
 		expect(readResult.audio?.start_seconds).toBe(1);
-		expect(readResult.audio?.audio_url.startsWith("data:audio/wav;base64,")).toBe(true);
+		expect(readResult.audio?.audio_url.startsWith("data:audio/mp4;base64,")).toBe(true);
 
 		// Silent video: omit audio when frames requested, return diagnostic when only audio requested.
 		const silentBoth = await executeVideoRead(silentVideoPath, {
@@ -274,9 +279,12 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		expect(first.content.at(-2)).toMatchObject({ text: "Audio samples [72000, 648000) at 24000 Hz." });
 		const audio = first.content.at(-1);
 		if (audio?.type !== "audio") throw new Error("missing audio");
-		const wav = Buffer.from(audio.data, "base64");
-		expect(wav.readUInt32LE(24)).toBe(24000);
-		expect(wav.length).toBe(44 + 24 * 24000 * 2);
+		expect(audio.durationSeconds).toBe(24);
+		const slice = path.join(tmpDir, "slice.m4a");
+		await Bun.write(slice, Buffer.from(audio.data, "base64"));
+		const meta = await probeAudio(slice);
+		expect(meta).toMatchObject({ sampleRate: 24000, channels: 1, audioCodec: "aac" });
+		expect(meta.durationSec).toBeCloseTo(24, 1);
 		await expect(
 			tool.execute("changed", { source_ref: "clip", cursor: first.meta.next_cursor, fps: 2 }),
 		).rejects.toThrow(/cursor/i);
@@ -301,10 +309,22 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		expect(frames.content.filter(block => block.type === "image")).toHaveLength(5);
 	});
 
-	test("prepares native WAV audio verbatim and transcodes FLAC audio to audio/mp4", async () => {
+	test("normalizes high bitrate audio, preserves lower sample rates and keeps compatible audio byte-identical", async () => {
 		const native = await prepareAudioContent(wavAudioPath, { sourcePath: wavAudioPath });
-		expect(native.transcoded).toBe(false);
-		expect(native.audio.mimeType).toBe("audio/wav");
+		expect(native.audio.mimeType).toBe("audio/mp4");
+		const output = path.join(tmpDir, "normalized.m4a");
+		await Bun.write(output, Buffer.from(native.audio.data, "base64"));
+		expect(await probeAudio(output)).toMatchObject({ sampleRate: 16000, channels: 1, audioCodec: "aac" });
+		const low = path.join(tmpDir, "low.mp3");
+		await runFfmpeg(["-y", "-i", wavAudioPath, "-b:a", "64k", low]);
+		expect((await prepareAudioContent(low)).audio.data).toBe((await fsp.readFile(low)).toBase64());
+		const stereo = path.join(tmpDir, "stereo.wav");
+		await runFfmpeg(["-y", "-i", wavAudioPath, "-ar", "48000", "-ac", "2", stereo]);
+		const high = await prepareAudioContent(stereo);
+		await Bun.write(output, Buffer.from(high.audio.data, "base64"));
+		const normalized = await probeAudio(output);
+		expect(normalized).toMatchObject({ sampleRate: 24000, channels: 1, audioCodec: "aac" });
+		expect(normalized.bitrate).toBeLessThanOrEqual(128000);
 		expect(native.audio.durationSeconds).toBeGreaterThan(1.5);
 		expect(native.waveform).toHaveLength(AUDIO_WAVEFORM_BINS);
 		expect(Math.max(...(native.waveform ?? []))).toBe(1);
@@ -354,7 +374,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		const [preview] = cli.images;
 		expect(preview.type === "image" && videoPreviewSource(preview)).toBe(avVideoPath);
 		expect(cli.audios).toMatchObject([
-			{ type: "audio", mimeType: "audio/wav", sourcePath: expect.stringMatching(/^local:\/\/attached-audio-/) },
+			{ type: "audio", mimeType: "audio/mp4", sourcePath: expect.stringMatching(/^local:\/\/attached-audio-/) },
 		]);
 		expect(cli.audios[0].durationSeconds).toBeGreaterThan(1.5);
 
@@ -374,7 +394,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 					sourcePath: expect.stringMatching(/^local:\/\/attached-video-/),
 					preview: { type: "image" },
 				},
-				{ type: "audio", data: (await fsp.readFile(wavAudioPath)).toString("base64") },
+				{ type: "audio", data: cli.audios[0].data },
 			],
 		});
 	});
@@ -391,7 +411,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 			} as unknown as ToolSession);
 
 		const audioRes = await makeTool(astraModel).execute("r1", { path: wavAudioPath });
-		expect(audioRes.content.some(b => b.type === "audio" && b.mimeType === "audio/wav")).toBe(true);
+		expect(audioRes.content.some(b => b.type === "audio" && b.mimeType === "audio/mp4")).toBe(true);
 
 		const audioFallback = await makeTool(nonMediaModel).execute("r2", { path: wavAudioPath });
 		expect(audioFallback.content.some(b => b.type === "audio")).toBe(false);

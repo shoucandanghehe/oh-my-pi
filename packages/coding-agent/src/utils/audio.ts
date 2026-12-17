@@ -3,9 +3,8 @@
  *
  * OpenAI Responses API (`gpt-6.3-astra`) accepts inline `input_audio` data URLs up to
  * 20 minutes and 50 MiB (including the data URL prefix and base64 payload) in WAV, MP3,
- * M4A, WebM, Ogg, or raw PCM. Native formats within those limits ship verbatim without
- * requiring ffmpeg; other formats (FLAC, AAC, AIFF, Opus, WMA) or oversized uncompressed
- * WAV files transcode to M4A via system ffmpeg.
+ * M4A, WebM, Ogg, or raw PCM. Keep compatible recordings verbatim; normalize larger
+ * streams and unsupported formats to mono AAC with system ffmpeg.
  */
 import * as path from "node:path";
 import type { AudioContent } from "@oh-my-pi/pi-ai";
@@ -22,6 +21,27 @@ import {
 
 /** Maximum single-recording duration accepted by the OpenAI Responses API (20 minutes). */
 export const MAX_AUDIO_DURATION_SEC = 20 * 60;
+const MAX_AUDIO_SAMPLE_RATE = 24_000;
+const MAX_AUDIO_BITRATE = 128_000;
+
+/** Shared AAC-LC target for recordings and video audio. Keep lower source rates. */
+export function audioEncodingArgs(sampleRate?: number, bitrate?: number): string[] {
+	return [
+		"-vn",
+		"-ac",
+		"1",
+		"-ar",
+		String(Math.min(sampleRate ?? MAX_AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLE_RATE)),
+		"-c:a",
+		"aac",
+		"-profile:a",
+		"aac_low",
+		"-b:a",
+		String(Math.min(bitrate ?? MAX_AUDIO_BITRATE, MAX_AUDIO_BITRATE)),
+		"-movflags",
+		"+faststart",
+	];
+}
 /** Maximum inline `audio_url` data URL length accepted by the OpenAI Responses API (50 MiB). */
 export const MAX_INLINE_AUDIO_DATA_URL_BYTES = 50 * 1024 * 1024;
 /** Number of normalized amplitude bins extracted for audio attachment waveforms. */
@@ -307,6 +327,8 @@ export async function prepareAudioContent(
 		meta?: AudioMetadata;
 		/** Override detected MIME (e.g. `audio/webm` for audio-only `.webm` files). */
 		mimeType?: string;
+		/** Skip waveform decoding for callers that already have samples or don't display a chip. */
+		skipWaveform?: boolean;
 	},
 ): Promise<PreparedAudioResult> {
 	const signal = options?.signal;
@@ -329,9 +351,15 @@ export async function prepareAudioContent(
 		isNativeResponsesAudioMime(detectedMime) &&
 		inlineDataUrlLength(detectedMime, byteSize) <= MAX_INLINE_AUDIO_DATA_URL_BYTES;
 
-	if (nativeOk) {
+	const normalize =
+		(meta.sampleRate ?? 0) > MAX_AUDIO_SAMPLE_RATE ||
+		(meta.channels ?? 0) > 1 ||
+		(meta.bitrate ?? 0) > MAX_AUDIO_BITRATE;
+	if (nativeOk && (!normalize || !findMediaBinary("ffmpeg"))) {
 		const bytes = Buffer.from(await file.arrayBuffer());
-		const waveform = await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal, bytes);
+		const waveform = options?.skipWaveform
+			? undefined
+			: await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal, bytes);
 		return {
 			audio: {
 				type: "audio",
@@ -362,21 +390,7 @@ export async function prepareAudioContent(
 		const outPath = path.join(tmp.path(), "audio.m4a");
 		try {
 			await runFfmpeg(
-				[
-					"-y",
-					"-i",
-					absolutePath,
-					"-vn",
-					"-ac",
-					"1",
-					"-c:a",
-					"aac",
-					"-b:a",
-					"96k",
-					"-movflags",
-					"+faststart",
-					outPath,
-				],
+				["-y", "-i", absolutePath, ...audioEncodingArgs(meta.sampleRate, meta.bitrate), outPath],
 				signal,
 			);
 		} catch (error) {
@@ -393,7 +407,9 @@ export async function prepareAudioContent(
 				`Audio '${path.basename(absolutePath)}' exceeds the 50 MiB inline limit even after transcoding.`,
 			);
 		}
-		const waveform = await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal);
+		const waveform = options?.skipWaveform
+			? undefined
+			: await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal);
 		return {
 			audio: {
 				type: "audio",
