@@ -41,8 +41,9 @@ provider "openai-codex" {
 	image-count-budget 200
 	official-image-count-budget 2000
 	// The backend decodes zstd request bodies, as the official client sends.
-	// Its rejection body is undocumented, so any 400/415 re-checks uncompressed.
+	// A decoded-audio rejection proves the server already read the body.
 	request-encodings "zstd"
+	request-encoding-rejection #"^(?![\s\S]*"(?:code|type)"\s*:\s*"audio_too_large")"#
 	// Logged-in Codex accounts keep prompt-cache entries with no TTL, so
 	// idle compaction would only discard a prefix that stays warm.
 	prompt-cache-persistent #true

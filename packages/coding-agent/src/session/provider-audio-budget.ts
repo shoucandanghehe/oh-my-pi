@@ -1,4 +1,5 @@
 import type { Context, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import { estimateDecodedAudioBytes } from "@oh-my-pi/pi-ai/providers/openai-codex/audio-budget";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
 import { modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAIResponsesHistoryItems } from "@oh-my-pi/pi-ai/utils";
@@ -16,7 +17,7 @@ const HEADER_BASE64_CHARS = 4096;
 type AudioOmissionReason = "limit" | "oversize";
 
 type RecordingSite =
-	| { kind: "block"; blockIndex: number }
+	| { kind: "block"; blockIndex: number; budgetedOnWire: boolean }
 	| { kind: "soundtrack" }
 	| { kind: "replay"; itemIndex: number; partIndex: number }
 	| { kind: "replaySoundtrack"; itemIndex: number };
@@ -183,7 +184,12 @@ function collectRecordings(
 						: payloadSeconds(block.data, block.mimeType, block.format?.sampleRate);
 				add(
 					messageIndex,
-					{ kind: "block", blockIndex },
+					{
+						kind: "block",
+						blockIndex,
+						budgetedOnWire:
+							model.api === "openai-codex-responses" && estimateDecodedAudioBytes(block) !== undefined,
+					},
 					length,
 					length.estimated ? undefined : length.seconds,
 					block.sourcePath,
@@ -333,6 +339,9 @@ export function clampProviderContextAudio(
 		const reason = reasons[i];
 		if (!reason) continue;
 		const recording = recordings[i]!;
+		// Count these against replay, but let the Codex encoder pin unheard recordings
+		// and journal omissions by their original ordinal for retries and /shake audio.
+		if (recording.site.kind === "block" && recording.site.budgetedOnWire) continue;
 		const note = formatAudioOmission(reason, recording.durationSeconds, recording.sourcePath);
 		const list = notesByMessage.get(recording.messageIndex);
 		if (list) list.push([recording.site, note]);
