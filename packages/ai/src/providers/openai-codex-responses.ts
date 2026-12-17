@@ -107,6 +107,7 @@ import {
 	planSteeredRequest,
 	toSteerInputItems,
 } from "./openai-codex/live-steering";
+import { AUDIO_LIMIT_MESSAGE, CodexAudioBudget } from "./openai-codex/audio-budget";
 import { CodexApiError } from "./openai-codex/response-handler";
 import { getCodexAttestationHeader } from "./openai-codex-attestation";
 import { applyFinalizeResult, stampStreamTiming } from "./assistant-stream";
@@ -1424,8 +1425,16 @@ async function buildCodexRequestContext(
 	model: Model<"openai-codex-responses">,
 	context: Context,
 	options: OpenAICodexResponsesOptions | undefined,
+	audio: CodexAudioBudget,
 ): Promise<CodexRequestContext> {
-	const body = await buildCodexRequestBody(model, context, options, getOpenAIPromptCacheKey(options));
+	const body = await buildCodexRequestBody(
+		model,
+		context,
+		options,
+		getOpenAIPromptCacheKey(options),
+		undefined,
+		audio,
+	);
 	return createCodexRequestContext(model, body, options, {
 		isolateCompactionTransport: true,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
@@ -1470,8 +1479,9 @@ async function buildCodexRequestBody(
 	options: OpenAICodexResponsesOptions | undefined,
 	promptCacheKey: string | undefined,
 	inputPrefix?: InputItem[],
+	audio?: CodexAudioBudget,
 ): Promise<RequestBody> {
-	const input = convertMessages(model, context);
+	const input = convertMessages(model, context, audio);
 	const params: RequestBody = {
 		model: model.requestModelId ?? model.id,
 		input: inputPrefix?.length ? [...inputPrefix, ...input] : input,
@@ -3433,33 +3443,51 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 		let requestContext: CodexRequestContext | undefined;
 
 		try {
-			requestContext = await buildCodexRequestContext(model, context, options);
-			const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
-			const runtime = new CodexStreamRuntime({
-				...initialTransport,
-				websocketState: requestContext.websocketState,
-			});
-			if (requestContext.websocketState) {
-				requestContext.websocketState.lastTransport = initialTransport.transport;
+			const audio = new CodexAudioBudget();
+			requestContext = await buildCodexRequestContext(model, context, options, audio);
+			while (true) {
+				try {
+					const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
+					const runtime = new CodexStreamRuntime({
+						...initialTransport,
+						websocketState: requestContext.websocketState,
+					});
+					if (requestContext.websocketState) {
+						requestContext.websocketState.lastTransport = initialTransport.transport;
+					}
+
+					processingContext = new CodexStreamProcessor({
+						runtime,
+						model,
+						output,
+						stream,
+						options,
+						requestSetup,
+						requestContext,
+						startTime,
+						tools: context.tools,
+					});
+
+					const completion = await processingContext.process();
+					processingContext.firstTokenTime = completion.firstTokenTime;
+					const message = processingContext.finalize(completion);
+					if (audio.omitted.length) message.codexAudioOmissions = audio.omitted;
+					stream.push({ type: "done", reason: message.stopReason as "stop" | "length" | "toolUse", message });
+					stream.end();
+					break;
+				} catch (error) {
+					if (
+						!(error instanceof CodexProviderStreamError || error instanceof CodexApiError) ||
+						error.code !== "audio_too_large" ||
+						output.content.length ||
+						options?.signal?.aborted
+					)
+						throw error;
+					if (!audio.trimForRetry()) throw new AIError.ValidationError(AUDIO_LIMIT_MESSAGE);
+					if (requestContext.websocketState) resetCodexWebSocketAppendState(requestContext.websocketState);
+					resetOutputState(output);
+				}
 			}
-
-			processingContext = new CodexStreamProcessor({
-				runtime,
-				model,
-				output,
-				stream,
-				options,
-				requestSetup,
-				requestContext,
-				startTime,
-				tools: context.tools,
-			});
-
-			const completion = await processingContext.process();
-			processingContext.firstTokenTime = completion.firstTokenTime;
-			const message = processingContext.finalize(completion);
-			stream.push({ type: "done", reason: message.stopReason as "stop" | "length" | "toolUse", message });
-			stream.end();
 		} catch (error) {
 			const failureContext =
 				processingContext ??
@@ -4594,7 +4622,11 @@ export function resolveCodexAlphaSearchUrl(baseUrl: string | undefined): string 
 	return `${normalized}/codex/alpha/search`;
 }
 
-function convertMessages(model: Model<"openai-codex-responses">, context: Context): ResponseInput {
+function convertMessages(
+	model: Model<"openai-codex-responses">,
+	context: Context,
+	audio = new CodexAudioBudget(),
+): ResponseInput {
 	const messages: ResponseInput = [];
 
 	const normalizeCodexToolCallId = (id: string): string => {
@@ -4621,10 +4653,11 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	const knownCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
 	const videoCallIds: ResponsesVideoCallIds = { metadata: new Set<string>(), read: new Set<string>() };
-	const pendingToolResultMedia: ResponseInputContent[] = [];
+	let pendingToolResultMedia: ResponseInputContent[] = [];
 	const flushPendingToolResultMedia = (): void => {
 		if (pendingToolResultMedia.length === 0) return;
-		messages.push({ role: "user", content: pendingToolResultMedia.splice(0) });
+		messages.push({ role: "user", content: pendingToolResultMedia });
+		pendingToolResultMedia = [];
 	};
 	/** Records the tool-call ids replayed native history items carry, so rebuilt calls and outputs pair with them. */
 	const recordReplayCallIds = (items: ResponseInput): void => {
@@ -4673,6 +4706,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 
 			const normalizedContent = normalizeInputMessageContent(model, msg.content);
 			if (normalizedContent.length === 0) continue;
+			audio.add(msg, normalizedContent);
 			messages.push({ role: msg.role, content: normalizedContent });
 			msgIndex += 1;
 			continue;
@@ -4680,6 +4714,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 
 		if (msg.role === "assistant") {
 			const assistantMsg = msg as AssistantMessage;
+			audio.assistant(assistantMsg);
 			// Native items are model-bound (reasoning carries encrypted content
 			// minted by the producing model); after a mid-session model switch fall
 			// back to block re-encode, which strips foreign signatures.
@@ -4727,6 +4762,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 						messages.push(...replayItems);
 					} else {
 						messages.splice(0, messages.length, ...replayItems);
+						audio.replaceHistory();
 						// Keep customCallIds from the pre-splice state since historyItems may re-introduce them.
 					}
 					msgIndex += 1;
@@ -4762,6 +4798,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 		}
 
 		if (msg.role === "toolResult") {
+			const mediaStart = pendingToolResultMedia.length;
 			appendResponsesToolResultMessages(
 				messages,
 				model.supportsComputerUse === true ? msg : unrollCodexComputerToolResult(msg),
@@ -4775,11 +4812,13 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				videoCallIds,
 				pendingToolResultMedia,
 			);
+			audio.add(msg, pendingToolResultMedia, mediaStart);
 		}
 
 		msgIndex += 1;
 	}
 	flushPendingToolResultMedia();
+	audio.apply();
 
 	return messages;
 }

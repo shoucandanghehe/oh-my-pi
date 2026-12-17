@@ -204,6 +204,70 @@ describe("Stencil Cloud audio requests", () => {
 });
 
 describe("OpenAI Responses native audio inputs", () => {
+	test("Codex keeps the two newest reads after a failed 64 MiB request without rewriting the source transcript", async () => {
+		const context: Context = { messages: [{ role: "user", content: "Listen", timestamp: 0 }] };
+		for (const [index, durationSeconds] of [946.726, 192.024, 271.008].entries()) {
+			const id = `call_${index}|fc_${index}`;
+			context.messages.push(
+				makeAssistant(
+					[
+						{ type: "text", text: `Analysis ${index}` },
+						{ type: "toolCall", id, name: "read", arguments: {} },
+					],
+					astraCodex,
+				),
+				{
+					role: "toolResult",
+					toolCallId: id,
+					toolName: "read",
+					timestamp: index + 2,
+					isError: false,
+					content: [
+						{
+							type: "audio",
+							mimeType: "audio/mpeg",
+							data: ["QQ==", "Qg==", "Qw=="][index]!,
+							durationSeconds,
+							sourcePath: `${index}.mp3`,
+						},
+					],
+				},
+			);
+		}
+		context.messages.push({ ...makeAssistant([], astraCodex), stopReason: "error", errorMessage: "audio_too_large" });
+		const wire = JSON.stringify((await buildTransformedCodexRequestBody(astraCodex, context, undefined)).input);
+		expect(wire).not.toContain("base64,QQ==");
+		expect(wire).toContain("0.mp3");
+		expect(wire).toContain("Analysis 1");
+		expect(wire).toContain("base64,Qg==");
+		expect(wire).toContain("base64,Qw==");
+		expect(context.messages[2]?.content).toMatchObject([{ data: "QQ==" }]);
+	});
+
+	test("Codex pins uploads and unheard reads through a failed turn, up to the last PCM sample", async () => {
+		// The two recordings leave two 24 kHz samples before the 64 MiB boundary.
+		const pcm: AudioContent = { ...SAMPLE_PCM, format: { type: "audio/pcm", sampleRate: 24_000 } };
+		const context: Context = {
+			messages: [
+				{ role: "user", content: [{ ...SAMPLE_AUDIO, durationSeconds: 1000 }], timestamp: 0 },
+				makeAssistant([{ type: "toolCall", id: "a|fc_a", name: "read", arguments: {} }], astraCodex),
+				{
+					role: "toolResult",
+					toolCallId: "a|fc_a",
+					toolName: "read",
+					isError: false,
+					timestamp: 2,
+					content: [{ ...SAMPLE_AUDIO, durationSeconds: 398.10125 }, pcm],
+				},
+				{ ...makeAssistant([], astraCodex), stopReason: "error" },
+			],
+		};
+		const body = await buildTransformedCodexRequestBody(astraCodex, context, undefined);
+		expect(JSON.stringify(body.input).match(/"input_audio"/g)).toHaveLength(3);
+		pcm.data = "AAAAAAAA";
+		await expect(buildTransformedCodexRequestBody(astraCodex, context, undefined)).rejects.toThrow(/split/i);
+	});
+
 	test("encodes inline input_audio with optional raw PCM format on gpt-6.3-astra and falls back on earlier models", () => {
 		const context: Context = {
 			messages: [

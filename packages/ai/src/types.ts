@@ -1890,6 +1890,8 @@ export interface AssistantMessage {
 	requestControls?: AnthropicRequestControls;
 	/** Tool declaration an OpenAI Responses request kept stable; see {@link ResponsesToolControls}. */
 	responsesToolControls?: ResponsesToolControls;
+	/** Audio occurrences removed from this Codex request; replay keeps those omissions on this branch. */
+	codexAudioOmissions?: string[];
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
