@@ -114,7 +114,7 @@ function m4aUrl(seconds: number | "open-v1"): string {
 describe("clampProviderContextAudio", () => {
 	it("drops oldest recordings in cache-stable steps and keeps the newest", () => {
 		const messages = reads(...Array(113).fill(12.35));
-		const first = clampProviderContextAudio({ messages }, CODEX_ASTRA);
+		const first = clampProviderContextAudio({ messages }, OPENAI_ASTRA);
 
 		expect(keptSeconds(first)).toBeLessThanOrEqual(BUDGET_SECONDS);
 		const sent = texts(first);
@@ -124,12 +124,12 @@ describe("clampProviderContextAudio", () => {
 		expect(dropped.lastIndexOf(true)).toBeLessThan(dropped.indexOf(false));
 
 		// Next clip within the same eviction step preserves the emitted prefix verbatim.
-		const next = clampProviderContextAudio({ messages: [...messages, readResult("c113", 12.35)] }, CODEX_ASTRA);
+		const next = clampProviderContextAudio({ messages: [...messages, readResult("c113", 12.35)] }, OPENAI_ASTRA);
 		expect(next.messages.slice(0, first.messages.length)).toEqual(first.messages);
 	});
 
 	it("keeps a long recording that fits rather than dropping it to round out a step", () => {
-		expect(texts(clampProviderContextAudio({ messages: reads(600, 600, 600) }, CODEX_ASTRA))).toEqual([
+		expect(texts(clampProviderContextAudio({ messages: reads(600, 600, 600) }, OPENAI_ASTRA))).toEqual([
 			"runtime/c0.wav|[audio omitted: provider audio limit; 600s; source: runtime/c0.wav]",
 			"runtime/c1.wav|<audio>",
 			"runtime/c2.wav|<audio>",
@@ -164,11 +164,23 @@ describe("clampProviderContextAudio", () => {
 			messages: [readResult("short", 30), readResult("huge", BUDGET_SECONDS + 60), readResult("newest", 30)],
 		};
 
-		expect(texts(clampProviderContextAudio(context, CODEX_ASTRA))).toEqual([
+		expect(texts(clampProviderContextAudio(context, OPENAI_ASTRA))).toEqual([
 			"runtime/short.wav|<audio>",
 			"runtime/huge.wav|[audio omitted: recording exceeds the provider audio limit; 1371s; source: runtime/huge.wav]",
 			"runtime/newest.wav|<audio>",
 		]);
+	});
+
+	it("reports oversized current Codex audio instead of silently sending a text-only turn", async () => {
+		const context = clampProviderContextAudio(
+			{
+				messages: [{ role: "user", timestamp: 1, content: readResult("current", 1500).content }],
+			},
+			CODEX_ASTRA,
+		);
+		await expect(
+			buildTransformedCodexRequestBody(CODEX_ASTRA as Model<"openai-codex-responses">, context, {}),
+		).rejects.toThrow("audio_too_large");
 	});
 
 	it("evicts audio from replayed native Responses history", async () => {

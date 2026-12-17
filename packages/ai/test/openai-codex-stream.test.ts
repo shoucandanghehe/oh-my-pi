@@ -199,6 +199,101 @@ function answerToolCall(context: Context, reply: AssistantMessage, text = "file 
 	return { ...context, messages: [...context.messages, reply, toolResult(call.id, call.name, text)] };
 }
 describe("openai-codex streaming", () => {
+	it("retries a rejected audio delta with history removed and resumes incremental replay after reload", async () => {
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index === 2)
+				return socket.sendJson({
+					type: "error",
+					code: "audio_too_large",
+					message: "The combined audio input is too large.",
+				});
+			replyWithAnswer(socket, request, index);
+		});
+		const model = createCodexTestModel();
+		model.input = ["text", "audio"];
+		using options = wsSession("audio-recovery");
+		const context: Context = { messages: [] };
+		for (const [timestamp, data] of ["QQ==", "Qg==", "Qw==", "RA=="].entries()) {
+			context.messages.push({ role: "user", timestamp, content: [{ type: "audio", mimeType: "audio/mpeg", data }] });
+			const result = await runCodex(model, context, options);
+			expect(result.stopReason).toBe("stop");
+			context.messages.push(JSON.parse(JSON.stringify(result)));
+		}
+		expect(ws.requests.map(frame => frame.previous_response_id)).toEqual([
+			undefined,
+			"resp_1",
+			"resp_2",
+			undefined,
+			"resp_4",
+		]);
+		expect(JSON.stringify(ws.requests[3]?.input)).not.toContain("base64,QQ==");
+		expect(JSON.stringify(ws.requests[3]?.input)).toContain("base64,Qg==");
+		expect(JSON.stringify(ws.requests[3]?.input)).toContain("base64,Qw==");
+		expect(JSON.stringify(ws.requests[4]?.input)).toContain("base64,RA==");
+		expect(ws.requests[4]?.input).toHaveLength(1);
+	});
+
+	it("bounds HTTP audio retries and asks for smaller inputs when the new upload alone is rejected", async () => {
+		const model = createSseTestModel();
+		model.input = ["text", "audio"];
+		const history: Context = {
+			messages: [
+				{
+					role: "user",
+					timestamp: 0,
+					content: ["QQ==", "Qg==", "Qw==", "RA=="].map(data => ({ type: "audio", mimeType: "audio/mpeg", data })),
+				},
+			],
+		};
+		const reply = await runCodex(model, history, {
+			fetch: captureFetch(() => sseResponse(createCompletedCodexSse("Heard"))),
+		});
+		const fetch = captureFetch(() =>
+			Response.json({ error: { code: "audio_too_large", message: "Too large" } }, { status: 400 }),
+		);
+		const result = await runCodex(
+			model,
+			{
+				messages: [
+					...history.messages,
+					reply,
+					{
+						role: "user",
+						timestamp: 1,
+						content: [{ type: "audio", mimeType: "audio/mpeg", data: "RQ==" }],
+					},
+				],
+			},
+			{ fetch },
+		);
+		expect(fetch.requests.map(request => JSON.stringify(request.body.input).match(/base64,\w+==/g))).toEqual([
+			["base64,QQ==", "base64,Qg==", "base64,Qw==", "base64,RA==", "base64,RQ=="],
+			["base64,Qg==", "base64,Qw==", "base64,RA==", "base64,RQ=="],
+			["base64,Qw==", "base64,RA==", "base64,RQ=="],
+			["base64,RQ=="],
+		]);
+		expect(result.errorMessage).toMatch(/split/i);
+	});
+
+	it("does not replay an audio rejection after output starts", async () => {
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index === 0) return replyWithAnswer(socket, request, index);
+			socket.sendJson(itemAdded(message("msg_partial", "in_progress")));
+			socket.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
+			socket.sendJson({ type: "response.output_text.delta", delta: "Partial" });
+			socket.sendJson({ type: "error", code: "audio_too_large", message: "The combined audio input is too large." });
+		});
+		const model = createCodexTestModel();
+		model.input = ["text", "audio"];
+		using options = wsSession("audio-partial");
+		const context: Context = {
+			messages: [{ role: "user", timestamp: 0, content: [{ type: "audio", mimeType: "audio/mpeg", data: "QQ==" }] }],
+		};
+		const { replies } = await runTurns(model, options, [context, "Continue"]);
+		expect(replies[1]?.errorMessage).toContain("audio_too_large");
+		expect(replies[1]?.content).toMatchObject([{ type: "text", text: "Partial" }]);
+		expect(ws.requests).toHaveLength(2);
+	});
 	it("notifies response observers of SSE metadata before reading the body", async () => {
 		const model = createSseTestModel();
 		const order: string[] = [];
