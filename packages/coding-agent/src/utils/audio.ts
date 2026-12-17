@@ -15,6 +15,7 @@ import {
 	formatByteSize,
 	formatDurationLong,
 	type MediaRange,
+	parseMediaRange,
 	rangeInputArgs,
 	runFfmpeg,
 	VideoError,
@@ -67,6 +68,28 @@ export interface AudioMetadata {
 
 /** Raised when an audio file cannot be probed, transcoded, or exceeds inline media limits. */
 export class AudioError extends Error {}
+
+/** Peel audio selectors before a clock timestamp can be mistaken for a line number. */
+export function splitAudioReadTarget(raw: string): { path: string; sel: string } | null {
+	const match = /^(.+\.[^/\\:]+):(info|[\d.:hms]+-[\d.:hms]*)$/i.exec(raw);
+	if (!match || !audioMimeForPath(match[1]!)) return null;
+	return { path: match[1]!, sel: match[2]!.toLowerCase() };
+}
+
+export function parseAudioRange(sel: string, duration: number | undefined): MediaRange {
+	const open = sel.endsWith("-");
+	if (open && duration === undefined) {
+		throw new AudioError("Unknown recording duration. Specify an end time, e.g. :30s-60s.");
+	}
+	const range = parseMediaRange(open ? `${sel}${duration}` : sel);
+	if (!range) {
+		throw new AudioError(`Invalid audio interval ':${sel}'. Use :30s-60s or :1m20s- with an end after the start.`);
+	}
+	if (duration !== undefined && range.start >= duration) {
+		throw new AudioError("Audio interval starts after the recording ends.");
+	}
+	return { start: range.start, end: Math.min(range.end, duration ?? range.end) };
+}
 
 interface FfprobeAudioStream {
 	codec_type?: string;
