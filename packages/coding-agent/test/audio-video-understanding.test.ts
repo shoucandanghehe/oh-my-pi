@@ -399,6 +399,38 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		});
 	});
 
+	test("read inspects long recordings without attaching them and clips the original through local://", async () => {
+		const mediaSession = { getArtifactsDir: () => artifactsDir, getSessionId: () => "sess-interval" };
+		const tool = new ReadTool({
+			cwd: tmpDir,
+			hasUI: false,
+			settings: Settings.isolated(),
+			...mediaSession,
+			getSessionFile: () => undefined,
+			getActiveModel: () => astraModel,
+			keepMediaFile: (p: string, kind: "video" | "audio") => persistSessionMediaFile(p, kind, mediaSession),
+		} as unknown as ToolSession);
+		const source = path.join(tmpDir, "long.mp3");
+		await runFfmpeg(["-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1205", "-b:a", "8k", source]);
+		const info = await tool.execute("info", { path: "long.mp3:info" });
+		expect(info.content).toMatchObject([{ type: "text", text: expect.stringContaining("long.mp3") }]);
+		await expect(tool.execute("whole", { path: source })).rejects.toThrow(/shorter intervals/);
+		const result = await tool.execute("clip", { path: `${source}:1m20s-1m22s` });
+		expect(result.content[0]).toMatchObject({ text: expect.stringContaining("80s-82s") });
+		const clip = result.content.find(block => block.type === "audio");
+		if (!clip?.sourcePath) throw new Error("missing audio source");
+		expect(clip.durationSeconds).toBe(2);
+		const file = path.join(tmpDir, "interval.m4a");
+		await Bun.write(file, Buffer.from(clip.data, "base64"));
+		expect((await probeAudio(file)).durationSec).toBeCloseTo(2, 1);
+		await fsp.unlink(source);
+		const tail = await tool.execute("tail", { path: `${clip.sourcePath}:20m-` });
+		expect(tail.content.find(block => block.type === "audio")?.durationSeconds).toBeCloseTo(5, 0);
+		await expect(tool.execute("invalid", { path: `${wavAudioPath}:2s-1s` })).rejects.toThrow(/interval/);
+		const clock = await tool.execute("clock", { path: `${wavAudioPath}:0:01-0:03` });
+		expect(clock.content.find(block => block.type === "audio")?.durationSeconds).toBe(1);
+	});
+
 	test("ReadTool returns AudioContent / VideoContent on gpt-6.3-astra and degrades cleanly on earlier models", async () => {
 		const mediaSession = { getArtifactsDir: () => artifactsDir, getSessionId: () => "sess-read" };
 		const makeTool = (model: Model) =>

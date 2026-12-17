@@ -14,6 +14,7 @@
   - Line ranges apply after the view (bin:main:10-40); bin:@x86_64:main analyzes a chosen universal slice.
   - For edits and Python scripting, use eval's `dsm` namespace → help://eval/dsm.
 {% endif %}
+- Audio: `:info` metadata, `:0:30-1:00` interval, `:5m-` through end. Intervals require ffmpeg; timestamps refer to the original recording. Use the same suffixes on `local://` audio files.
 - Video requires ffmpeg/ffprobe: bare preview grid+metadata, :412 frame, :1h5m42s/:90s/:01:23 time.
 - SVG/SVGZ default text; :img rasterizes an SVG/SVGZ into an image, :raw original.
   - Raster images (PNG, JPEG) need no selector; :img rejects them.

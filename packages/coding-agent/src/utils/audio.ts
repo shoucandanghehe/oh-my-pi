@@ -14,6 +14,7 @@ import {
 	findMediaBinary,
 	formatByteSize,
 	formatDurationLong,
+	parseVideoTimestamp,
 	runFfmpeg,
 	VideoError,
 	waitForMediaProcess,
@@ -63,6 +64,25 @@ export interface AudioMetadata {
 
 /** Raised when an audio file cannot be probed, transcoded, or exceeds inline media limits. */
 export class AudioError extends Error {}
+
+/** Peel audio selectors before a clock timestamp can be mistaken for a line number. */
+export function splitAudioReadTarget(raw: string): { path: string; sel: string } | null {
+	const match = /^(.+\.[^/\\:]+):(info|[\d.:hms]+-[\d.:hms]*)$/i.exec(raw);
+	if (!match || !audioMimeForPath(match[1]!)) return null;
+	return { path: match[1]!, sel: match[2]!.toLowerCase() };
+}
+
+export function parseAudioRange(sel: string, duration: number | undefined): { start: number; end: number } {
+	const [from, to] = sel.split("-");
+	const start = parseVideoTimestamp(from!);
+	const end = to ? parseVideoTimestamp(to) : duration;
+	if (end === undefined) throw new AudioError("Unknown recording duration. Specify an end time, e.g. :30s-60s.");
+	if (start === null || end === null || end <= start) {
+		throw new AudioError(`Invalid audio interval ':${sel}'. Use :30s-60s or :1m20s- with an end after the start.`);
+	}
+	if (duration !== undefined && start >= duration) throw new AudioError("Audio interval starts past the recording.");
+	return { start, end: Math.min(end, duration ?? end) };
+}
 
 interface FfprobeAudioStream {
 	codec_type?: string;
@@ -329,13 +349,16 @@ export async function prepareAudioContent(
 		mimeType?: string;
 		/** Skip waveform decoding for callers that already have samples or don't display a chip. */
 		skipWaveform?: boolean;
+		range?: { start: number; end: number };
 	},
 ): Promise<PreparedAudioResult> {
 	const signal = options?.signal;
 	const meta = options?.meta ?? (await probeAudio(absolutePath, signal));
-	if (meta.durationSec !== undefined && meta.durationSec > MAX_AUDIO_DURATION_SEC) {
+	const range = options?.range;
+	const duration = range ? range.end - range.start : meta.durationSec;
+	if (duration !== undefined && duration > MAX_AUDIO_DURATION_SEC) {
 		throw new AudioError(
-			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(meta.durationSec)}, exceeding the ${formatDurationLong(MAX_AUDIO_DURATION_SEC)} limit.`,
+			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(duration)}, exceeding the ${formatDurationLong(MAX_AUDIO_DURATION_SEC)} limit. Read shorter intervals, e.g. '${path.basename(absolutePath)}:0s-10m'.`,
 		);
 	}
 
@@ -355,7 +378,7 @@ export async function prepareAudioContent(
 		(meta.sampleRate ?? 0) > MAX_AUDIO_SAMPLE_RATE ||
 		(meta.channels ?? 0) > 1 ||
 		(meta.bitrate ?? 0) > MAX_AUDIO_BITRATE;
-	if (nativeOk && (!normalize || !findMediaBinary("ffmpeg"))) {
+	if (!range && nativeOk && (!normalize || !findMediaBinary("ffmpeg"))) {
 		const bytes = Buffer.from(await file.arrayBuffer());
 		const waveform = options?.skipWaveform
 			? undefined
@@ -375,6 +398,7 @@ export async function prepareAudioContent(
 	}
 
 	if (!findMediaBinary("ffmpeg")) {
+		if (range) throw new AudioError("Reading an audio interval requires ffmpeg.");
 		if (!isNativeResponsesAudioMime(detectedMime)) {
 			throw new AudioError(
 				`Audio format '${path.extname(absolutePath) || detectedMime || "unknown"}' requires ffmpeg to transcode (install ffmpeg, or convert to .mp3, .wav, .m4a, or .ogg).`,
@@ -390,7 +414,15 @@ export async function prepareAudioContent(
 		const outPath = path.join(tmp.path(), "audio.m4a");
 		try {
 			await runFfmpeg(
-				["-y", "-i", absolutePath, ...audioEncodingArgs(meta.sampleRate, meta.bitrate), outPath],
+				[
+					"-y",
+					...(range ? ["-ss", String(range.start)] : []),
+					"-i",
+					absolutePath,
+					...(range ? ["-t", String(range.end - range.start)] : []),
+					...audioEncodingArgs(meta.sampleRate, meta.bitrate),
+					outPath,
+				],
 				signal,
 			);
 		} catch (error) {
@@ -415,7 +447,7 @@ export async function prepareAudioContent(
 				type: "audio",
 				data: transcodedBytes.toBase64(),
 				mimeType: targetMime,
-				...(meta.durationSec !== undefined ? { durationSeconds: meta.durationSec } : {}),
+				...(duration !== undefined ? { durationSeconds: duration } : {}),
 				...(options?.sourcePath ? { sourcePath: options.sourcePath } : {}),
 			},
 			meta,
