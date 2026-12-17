@@ -12,6 +12,7 @@ import {
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
+	AudioContent,
 	ImageContent,
 	Model,
 	ProviderSessionState,
@@ -22,6 +23,7 @@ import type {
 import { type AgyConnection, AgyHost } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -646,6 +648,179 @@ describe("AgentSession shake", () => {
 			const custom = sessionManager.getModelBranch().find(entry => entry.type === "custom_message");
 			expect(JSON.stringify(custom)).not.toContain('"image"');
 			expect(sessionManager.getEntry(custom!.id)).toMatchObject({ content: [{ type: "text", text: "note" }, PNG] });
+		});
+	});
+
+	describe("audio", () => {
+		const model = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.3-astra")!;
+		const wire = (messages: AgentMessage[]) =>
+			JSON.stringify(convertCodexResponsesMessages(model, { messages: convertToLlm(messages, model) }));
+
+		it("removes uploaded and tool audio from the next request and resumed context, preserving sources, frames and analysis", async () => {
+			session.agent.setModel(model);
+			const sourcePath = path.join(tempDir.path(), "voice.mp3");
+			await Bun.write(sourcePath, "recording");
+			const upload: AudioContent = {
+				type: "audio",
+				mimeType: "audio/mpeg",
+				data: "cmVjb3JkaW5n",
+				durationSeconds: 60,
+				sourcePath,
+			};
+			sessionManager.appendMessage({
+				role: "user",
+				content: [{ ...upload, durationSeconds: 900 }, upload],
+				timestamp: 1,
+			});
+			const toolCallId = "call_1|fc_1";
+			sessionManager.appendMessage(
+				assistant(
+					[{ type: "toolCall", id: toolCallId, name: "video_view", arguments: { source_ref: "clip.mp4" } }],
+					{ stopReason: "toolUse", timestamp: 2 },
+					model,
+				),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId,
+				toolName: "video_view",
+				isError: false,
+				timestamp: 3,
+				content: [
+					PNG,
+					{ type: "text", text: "Audio samples [72000, 648000) at 24000 Hz." },
+					{ type: "audio", mimeType: "audio/wav", data: "Y2xpcA==", durationSeconds: 24 },
+				],
+			});
+			const leaf = sessionManager.appendMessage(
+				assistant(
+					[{ type: "text", text: "Two speakers overlap." }],
+					{ timestamp: 4, codexAudioOmissions: ["1:user:0"] },
+					model,
+				),
+			);
+			syncAgent();
+			expect(wire(session.agent.state.messages).match(/"input_audio"/g)).toHaveLength(2);
+
+			const result = await session.shake("audio");
+			// The first recording was already off the wire, so only the other 84 seconds free budget.
+			expect(result).toMatchObject({ audioDropped: 3, audioBytesFreed: 4_032_000, audioUnknownDuration: 0 });
+			expect(formatShakeSummary(result)).toMatch(/3 audio clips.*3\.8 MiB/);
+			for (const input of [
+				wire(session.agent.state.messages),
+				await withPersisted(persisted => wire(persisted.buildSessionContext().messages)),
+			]) {
+				expect(input).not.toContain("input_audio");
+				expect(input).toContain(sourcePath);
+				expect(input).toContain("clip.mp4");
+				expect(input).toContain("[72000, 648000)");
+				expect(input).toContain(PNG.data);
+				expect(input).toContain("Two speakers overlap.");
+			}
+			expect(await Bun.file(sourcePath).text()).toBe("recording");
+			const shaken = sessionManager.getLeafId();
+			expect(await session.shake("audio")).toMatchObject({ audioDropped: 0 });
+			expect(sessionManager.getLeafId()).toBe(shaken);
+			await withPersisted(persisted => {
+				persisted.branch(leaf);
+				expect(wire(persisted.buildSessionContext().messages).match(/"input_audio"/g)).toHaveLength(2);
+			});
+		});
+
+		it("counts PCM samples but not unprobed compressed bytes or audio behind /clear", async () => {
+			const unknown: AudioContent = { type: "audio", mimeType: "audio/ogg", data: "YWJj" };
+			sessionManager.appendMessage({ role: "user", content: [unknown], timestamp: 1 });
+			sessionManager.appendResetBoundary();
+			sessionManager.appendMessage({
+				role: "fileMention",
+				files: [
+					{
+						path: "raw.pcm",
+						content: "",
+						audio: {
+							type: "audio",
+							mimeType: "audio/pcm",
+							data: "AAAAAA==",
+							format: { type: "audio/pcm", sampleRate: 16_000 },
+						},
+					},
+				],
+				timestamp: 2,
+			});
+			sessionManager.appendCustomMessageEntry("audio-note", [unknown], true);
+			const result = await session.shake("audio");
+			// Two 16 kHz samples become three 24 kHz PCM16 samples.
+			expect(result).toMatchObject({ audioDropped: 2, audioBytesFreed: 6, audioUnknownDuration: 1 });
+			expect(formatShakeSummary(result)).toMatch(/6 B.*1 .*unknown duration/);
+			expect(branchUsers()[0]?.content).toEqual([unknown]);
+			const active = JSON.stringify(convertToLlm(session.agent.state.messages));
+			expect(active).toContain("raw.pcm");
+			expect(active).not.toContain('"type":"audio"');
+		});
+
+		it("shakes the audio replayed by native compaction instead of counting the original upload twice", async () => {
+			session.agent.setModel(model);
+			const leaf = sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "audio", data: "YQ==", mimeType: "audio/mpeg", durationSeconds: 2 }],
+				timestamp: 1,
+			});
+			const retained = {
+				role: "user",
+				content: [
+					{ type: "input_text", text: "Listen to voice.mp3" },
+					{ type: "input_audio", audio_url: "data:audio/mpeg;base64,YQ==" },
+				],
+			};
+			const compactionItem = { type: "compaction", encrypted_content: "opaque" };
+			sessionManager.appendCompaction("Summary", undefined, leaf, 500, {
+				method: "remote",
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: model.provider,
+						replacementHistory: [retained, compactionItem],
+						compactionItem,
+					},
+				},
+			});
+			syncAgent();
+			expect(wire(session.agent.state.messages)).toContain("input_audio");
+			expect(await session.shake("audio")).toMatchObject({ audioDropped: 1 });
+			await withPersisted(persisted => {
+				const input = wire(persisted.buildSessionContext({ model }).messages);
+				expect(input).not.toContain("input_audio");
+				expect(input).toContain("Listen to voice.mp3");
+				expect(input).toContain("opaque");
+			});
+		});
+
+		it("drops the native video_read audio URL without discarding frames or claiming a known size", async () => {
+			const frames = [{ timestamp_seconds: 3, image_url: `data:image/png;base64,${PNG.data}` }];
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "read",
+				toolName: "video_read",
+				isError: false,
+				timestamp: 1,
+				content: [{ type: "text", text: "audio slice" }],
+				providerMetadata: {
+					type: "video_read",
+					execution: "client",
+					output: {
+						frames,
+						audio: { start_seconds: 3, audio_url: "data:audio/wav;base64,YQ==" },
+					},
+				},
+			});
+			const result = await session.shake("audio");
+			expect(result).toMatchObject({ audioDropped: 1, audioUnknownDuration: 1 });
+			expect(formatShakeSummary(result)).toMatch(/unknown/);
+			expect(formatShakeSummary(result)).not.toContain("0 B");
+			expect(branchToolResults()[0]?.providerMetadata).toEqual({
+				type: "video_read",
+				execution: "client",
+				output: { frames },
+			});
 		});
 	});
 

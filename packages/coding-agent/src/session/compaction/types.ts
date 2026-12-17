@@ -1,11 +1,13 @@
 /**
- * Dependency-free leaf types for the unified compaction subsystem.
+ * Leaf types for the unified compaction subsystem.
  *
  * Kept free of `AgentSession` and `SessionMaintenance` so slash-command
  * registries, interactive controllers, settings schemas, and session storage
  * can all import method metadata, `/compact` modes, and shake summaries
  * without creating circular dependencies.
  */
+
+import { formatByteSize } from "../../utils/byte-size";
 
 /** Persisted sparse shake journal discriminator shared by replay and display. */
 export const SHAKE_DELTA_TYPE = "shake-delta-v1";
@@ -101,7 +103,7 @@ export interface PendingColdCompaction {
 }
 
 /** Mode selector for `AgentSession.shake`. */
-export type ShakeMode = "elide" | "images" | "thinking";
+export type ShakeMode = "elide" | "images" | "audio" | "thinking";
 
 /** Outcome of an `AgentSession.shake` (or Spotlight/Shake compaction) run. */
 export interface ShakeResult {
@@ -120,6 +122,12 @@ export interface ShakeResult {
 	proseCompacted?: number;
 	/** Image blocks removed (images mode only). */
 	imagesDropped?: number;
+	/** Recordings removed, including those without a duration. */
+	audioDropped?: number;
+	/** Estimated decoded 24 kHz mono PCM16 bytes for recordings with known length. */
+	audioBytesFreed?: number;
+	/** Recordings excluded from the byte estimate. */
+	audioUnknownDuration?: number;
 	/** Thinking blocks dropped. */
 	thinkingBlocksDropped?: number;
 	/** Separate interrupted-thinking continuity notes cleared (thinking mode only). */
@@ -150,6 +158,7 @@ export function countShakenItems(result: ShakeResult): number {
 		(result.proseDropped ?? 0) +
 		(result.proseCompacted ?? 0) +
 		(result.imagesDropped ?? 0) +
+		(result.audioDropped ?? 0) +
 		(result.thinkingBlocksDropped ?? 0) +
 		(result.interruptedThinkingNotesDropped ?? 0)
 	);
@@ -162,6 +171,16 @@ export function formatShakeSummary(result: ShakeResult, doneLabel?: string): str
 		return n === 0
 			? "No images in the model context."
 			: `${doneLabel ? `${doneLabel}: dropped` : "Dropped"} ${n} image${n === 1 ? "" : "s"} from the model context.`;
+	}
+	if (result.mode === "audio") {
+		const n = result.audioDropped ?? 0;
+		if (!n) return "No audio in the model context.";
+		const unknown = result.audioUnknownDuration ?? 0;
+		const budget =
+			unknown === n
+				? "cannot estimate the audio budget freed (unknown duration)"
+				: `~${formatByteSize(result.audioBytesFreed ?? 0)} of decoded audio budget freed${unknown ? `; ${unknown} with unknown duration excluded` : ""}`;
+		return `${doneLabel ? `${doneLabel}: dropped` : "Dropped"} ${n} audio clip${n === 1 ? "" : "s"}; ${budget}.`;
 	}
 	if (result.mode === "thinking") {
 		const dropped = result.thinkingBlocksDropped ?? 0;

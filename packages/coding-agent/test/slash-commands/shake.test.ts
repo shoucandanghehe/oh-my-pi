@@ -20,6 +20,7 @@ describe("/shake dispatch", () => {
 		["/shake", "elide"],
 		["/shake elide", "elide"],
 		["/shake images", "images"],
+		["/shake audio", "audio"],
 		["/shake thinking", "thinking"],
 	])("runs %j in %s mode over ACP and the TUI", async (input, mode) => {
 		const a = acp();
