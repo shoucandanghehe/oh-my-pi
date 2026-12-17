@@ -20,7 +20,7 @@ import type {
 	VideoReadMediaWireOutput,
 } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { inlineDataUrlLength } from "./audio";
+import { audioEncodingArgs } from "./audio";
 import { parseFrameRate, requireMediaBinary, VideoError, waitForMediaProcess } from "./video";
 
 /** Maximum combined inline media data URLs per Responses request (512 MiB - 1). */
@@ -49,6 +49,8 @@ interface FfprobeDetailedStream {
 	height?: number;
 	sample_aspect_ratio?: string;
 	avg_frame_rate?: string;
+	sample_rate?: string;
+	bit_rate?: string;
 	r_frame_rate?: string;
 	duration?: string;
 	disposition?: {
@@ -68,6 +70,7 @@ interface FfprobeDetailedFormat {
 interface ProbedVideoReadInfo {
 	readonly metadata: VideoMetadataWireOutput;
 	readonly videoDuration: number;
+	readonly audio: FfprobeDetailedStream | undefined;
 	readonly sarRatio: number;
 }
 
@@ -132,7 +135,9 @@ async function probeVideoReadInfo(absolutePath: string, signal?: AbortSignal): P
 		throw new SafeVideoReadError("The file has no video stream.");
 	}
 	const video = videoStreams.find(s => s.disposition?.default === 1) ?? videoStreams[0]!;
-	const hasAudio = streams.some(s => s.codec_type === "audio");
+	const audio =
+		streams.find(s => s.codec_type === "audio" && s.disposition?.default === 1) ??
+		streams.find(s => s.codec_type === "audio");
 
 	const formatDuration = parsed.format?.duration ? Number.parseFloat(parsed.format.duration) : Number.NaN;
 	const streamDuration = video.duration ? Number.parseFloat(video.duration) : Number.NaN;
@@ -169,8 +174,9 @@ async function probeVideoReadInfo(absolutePath: string, signal?: AbortSignal): P
 			width,
 			height,
 			source_fps: sourceFps,
-			has_audio: hasAudio,
+			has_audio: !!audio,
 		},
+		audio,
 		videoDuration: Number.isFinite(streamDuration) && streamDuration > 0 ? streamDuration : duration,
 		sarRatio,
 	};
@@ -378,15 +384,14 @@ async function extractVideoReadAudio(
 	end: number,
 	remainingBytes: number,
 	signal: AbortSignal | undefined,
-	wavOnly = false,
-): Promise<{ audioUrl: string; bytesUsed: number }> {
+	audio: FfprobeDetailedStream,
+): Promise<string> {
 	const duration = end - start;
 	const samples = Math.round(duration * VIDEO_READ_AUDIO_RATE);
 	if (samples < MIN_VIDEO_AUDIO_SAMPLES) {
 		throw new SafeVideoReadError("Request at least 12.5 milliseconds of audio.");
 	}
 	const maxAudioUrlBytes = Math.min(remainingBytes, MAX_VIDEO_AUDIO_URL_BYTES);
-	const estimatedWavUrlBytes = inlineDataUrlLength("audio/wav", 44 + 2 * samples);
 
 	let ffmpeg: string;
 	try {
@@ -409,38 +414,14 @@ async function extractVideoReadAudio(
 			duration.toFixed(6),
 		];
 
-		const useM4a = estimatedWavUrlBytes > maxAudioUrlBytes;
-		if (wavOnly && useM4a) throw new SafeVideoReadError(TOO_LARGE_DIAGNOSTIC);
-		const outPath = path.join(tmp.path(), useM4a ? "slice.m4a" : "slice.wav");
-		const mimeType = useM4a ? "audio/mp4" : "audio/wav";
-		const codecArgs = useM4a
-			? [
-					"-vn",
-					"-ac",
-					"1",
-					"-ar",
-					String(VIDEO_READ_AUDIO_RATE),
-					"-c:a",
-					"aac",
-					"-b:a",
-					"96k",
-					"-movflags",
-					"+faststart",
-				]
-			: [
-					"-vn",
-					"-ac",
-					"1",
-					"-ar",
-					String(VIDEO_READ_AUDIO_RATE),
-					"-c:a",
-					"pcm_s16le",
-					"-f",
-					"wav",
-					// WAV loses stream timestamps. Retain any leading delay on the video clock.
-					...(wavOnly ? ["-af", `aresample=${VIDEO_READ_AUDIO_RATE}:first_pts=0`, "-bitexact"] : []),
-				];
-
+		const outPath = path.join(tmp.path(), "slice.m4a");
+		const codecArgs = [
+			"-map",
+			`0:${audio.index}`,
+			"-af",
+			"aresample=first_pts=0",
+			...audioEncodingArgs(Number(audio.sample_rate) || undefined, Number(audio.bit_rate) || undefined),
+		];
 		const child = Bun.spawn(
 			[ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", ...seekArgs, ...codecArgs, outPath],
 			{
@@ -462,11 +443,11 @@ async function extractVideoReadAudio(
 		if (audioBytes.byteLength === 0) {
 			throw new SafeVideoReadError("The decoder produced no audio for this interval.");
 		}
-		const url = `data:${mimeType};base64,${audioBytes.toBase64()}`;
+		const url = `data:audio/mp4;base64,${audioBytes.toBase64()}`;
 		if (url.length > maxAudioUrlBytes) {
 			throw new SafeVideoReadError(TOO_LARGE_DIAGNOSTIC);
 		}
-		return { audioUrl: url, bytesUsed: url.length };
+		return url;
 	} finally {
 		tmp.removeSync();
 	}
@@ -560,7 +541,7 @@ export async function executeVideoView(
 				);
 			}
 		}
-		if (nextSample > sampleOffset) {
+		if (nextSample > sampleOffset && info.audio) {
 			const from = firstSample + sampleOffset;
 			const to = firstSample + nextSample;
 			const audio = await extractVideoReadAudio(
@@ -569,11 +550,16 @@ export async function executeVideoView(
 				to / VIDEO_READ_AUDIO_RATE,
 				remaining,
 				signal,
-				true,
+				info.audio,
 			);
 			content.push(
 				{ type: "text", text: `Audio samples [${from}, ${to}) at ${VIDEO_READ_AUDIO_RATE} Hz.` },
-				{ type: "audio", mimeType: "audio/wav", data: audio.audioUrl.slice("data:audio/wav;base64,".length) },
+				{
+					type: "audio",
+					mimeType: "audio/mp4",
+					data: audio.slice("data:audio/mp4;base64,".length),
+					durationSeconds: (to - from) / VIDEO_READ_AUDIO_RATE,
+				},
 			);
 		}
 		const header = {
@@ -648,9 +634,9 @@ export async function executeVideoRead(
 			output.frames = frameResult.frames;
 			remaining -= frameResult.bytesUsed;
 		}
-		if (wantsAudio && info.metadata.has_audio) {
-			const audioResult = await extractVideoReadAudio(absolutePath, start, end, remaining, signal);
-			output.audio = { start_seconds: start, audio_url: audioResult.audioUrl };
+		if (wantsAudio && info.audio) {
+			const audioUrl = await extractVideoReadAudio(absolutePath, start, end, remaining, signal, info.audio);
+			output.audio = { start_seconds: start, audio_url: audioUrl };
 		}
 		if (!output.frames && !output.audio) {
 			return "This video has no audio track.";

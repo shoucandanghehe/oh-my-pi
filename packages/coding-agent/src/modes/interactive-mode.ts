@@ -2335,6 +2335,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		this.#voiceMessage = new VoiceMessage(
 			this.composer,
+			() => this.sessionManager,
 			() => {
 				this.statusLine.facts();
 				const dictation = this.#frame.dictation();
