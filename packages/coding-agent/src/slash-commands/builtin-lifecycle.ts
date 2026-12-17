@@ -250,8 +250,8 @@ function relocateHandler(
 function parseShakeMode(args: string): ShakeMode | { error: string } {
 	const verb = args.trim().toLowerCase();
 	if (verb === "" || verb === "elide") return "elide";
-	if (verb === "images" || verb === "thinking") return verb;
-	return { error: `Unknown /shake mode "${verb}". Use elide, images, or thinking.` };
+	if (verb === "images" || verb === "audio" || verb === "thinking") return verb;
+	return { error: `Unknown /shake mode "${verb}". Use elide, images, audio, or thinking.` };
 }
 
 /** The session's workspace directories, the working directory first and marked as such. */
@@ -686,9 +686,10 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		subcommands: subcommands({
 			elide: "Strip tool results + large blocks (default)",
 			images: "Strip image blocks",
+			audio: "Strip audio blocks",
 			thinking: "Drop all thinking blocks",
 		}),
-		acpInputHint: "[elide|images|thinking]",
+		acpInputHint: "[elide|images|audio|thinking]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
 			const mode = parseShakeMode(command.args);

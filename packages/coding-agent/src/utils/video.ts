@@ -9,6 +9,7 @@
  */
 import * as path from "node:path";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
+import { formatByteSize } from "./byte-size";
 import { isVideoPath } from "./video-preview";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
@@ -317,16 +318,6 @@ export function formatVideoDetails(
 		`- Size: ${formatByteSize(fileSize)}`,
 	);
 	return lines.join("\n");
-}
-
-/** Binary-unit size (`512 B`, `1.5 KiB`, `3.2 MiB`) for resource details. */
-export function formatByteSize(bytes: number): string {
-	if (bytes < 1024) return `${bytes} B`;
-	const kib = bytes / 1024;
-	if (kib < 1024) return `${kib.toFixed(1)} KiB`;
-	const mib = kib / 1024;
-	if (mib < 1024) return `${mib.toFixed(1)} MiB`;
-	return `${(mib / 1024).toFixed(1)} GiB`;
 }
 
 /** Base64 PNG bytes plus its MIME, ready to attach as an image block. */

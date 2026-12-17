@@ -59,6 +59,7 @@ import {
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import type {
 	AssistantMessage,
+	AudioContent,
 	CodexCompactionContext,
 	Context,
 	Message,
@@ -69,6 +70,7 @@ import type {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { codexAudioKey, estimateDecodedAudioBytes } from "@oh-my-pi/pi-ai/providers/openai-codex/audio-budget";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -95,7 +97,7 @@ import type { CompactOptions, ContextUsage } from "../extensibility/extensions/t
 import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
-import { customMessageEntryMessage } from "./transcript/transcript-entry";
+import { customMessageEntryMessage, transcriptEntryMessage } from "./transcript/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
@@ -162,7 +164,7 @@ import {
 } from "./session-context";
 import type { CompactionEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
+import { applyShakeAudio, applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
@@ -1219,6 +1221,7 @@ export class SessionMaintenance {
 	 * Surgically reduce context by dropping heavy content ("shake").
 	 *
 	 * - `images` removes image blocks from the projected history.
+	 * - `audio` removes recordings from the current window and reports decoded audio savings.
 	 * - `thinking` removes assistant reasoning blocks and their interrupted-thinking
 	 *   continuity quotes without replacement text. Content the next request still
 	 *   replays natively is left untouched: removing it would save nothing at
@@ -1257,26 +1260,90 @@ export class SessionMaintenance {
 		assertCurrent();
 		const branchEntries = manager.getModelBranch();
 		const savings: [entryIndex: number, tokens: number][] = [];
-		if (mode === "images") {
+		if (mode === "images" || mode === "audio") {
 			const delta: ShakeDelta = { ops: [], at: Date.now() };
 			const countOptions = { excludeEncryptedReasoning: true } as const;
 			let removed = 0;
 			let tokensFreed = 0;
+			let audioBytesFreed = 0;
+			let audioUnknownDuration = 0;
+			const countAudio = (audio?: AudioContent) => {
+				removed++;
+				const bytes = audio && estimateDecodedAudioBytes(audio);
+				if (bytes === undefined) audioUnknownDuration++;
+				else audioBytesFreed += bytes;
+			};
+			// Count only recordings still in context after /clear or compaction. Restored
+			// custom messages and native summaries share their content with the entry, not the wrapper.
+			const omitted = new Set<string>();
+			const active = new Set<object>();
+			if (mode === "audio") {
+				for (const message of buildBranchContext(branchEntries, this.#contextBuildOptions).messages) {
+					if (message.role === "assistant" && message.codexAudioOmissions) {
+						for (const key of message.codexAudioOmissions) omitted.add(key);
+					}
+					if (message.role === "custom") {
+						if (!message.excludeFromContext && Array.isArray(message.content)) active.add(message.content);
+					} else if (
+						message.role === "compactionSummary" &&
+						message.providerPayload?.type === "openaiResponsesHistory"
+					) {
+						active.add(message.providerPayload.items);
+					} else active.add(message);
+				}
+			}
 			for (const [index, original] of branchEntries.entries()) {
-				const { entry, removed: dropped } = applyShakeImages(original);
-				if (!dropped) continue;
-				if (!isTranscriptEntry(original) || !isTranscriptEntry(entry)) continue;
-				const message = original.type === "message" ? original.message : customMessageEntryMessage(original);
-				const reduced = entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
+				if (mode === "audio" && original.type === "compaction") {
+					const replay = getOpenAiRemoteCompactionPayload(original);
+					if (replay && active.has(replay.items) && applyShakeAudio(original, countAudio) !== original) {
+						delta.ops.push({ kind: mode, entryId: original.id });
+					}
+					continue;
+				}
+				if (!isTranscriptEntry(original)) continue;
+				let entry: SessionEntry;
+				if (mode === "audio") {
+					const source = original.type === "message" ? original.message : original;
+					const key = "role" in source && source.role !== "custom" ? source : source.content;
+					if (typeof key === "string" || !active.has(key)) continue;
+					let ordinal = 0;
+					entry = applyShakeAudio(original, audio => {
+						// Already evicted clips are removed from the branch too, but free no more wire budget.
+						if (
+							omitted.size &&
+							"role" in source &&
+							(source.role === "user" || source.role === "developer" || source.role === "toolResult") &&
+							omitted.has(codexAudioKey(source, ordinal++))
+						) {
+							removed++;
+						} else countAudio(audio);
+					});
+					if (entry === original) continue;
+				} else {
+					const images = applyShakeImages(original);
+					if (!images.removed) continue;
+					removed += images.removed;
+					entry = images.entry;
+				}
+				if (!isTranscriptEntry(entry)) continue;
+				const message = transcriptEntryMessage(original);
+				const reduced = transcriptEntryMessage(entry);
 				if (!message || !reduced) continue;
 				const before = this.#tokenizer.countMessage(message, countOptions);
 				const saved = Math.max(0, before - this.#tokenizer.countMessage(reduced, countOptions));
-				delta.ops.push({ kind: "images", entryId: original.id });
-				removed += dropped;
+				delta.ops.push({ kind: mode, entryId: original.id });
 				tokensFreed += saved;
 				savings.push([index, saved]);
 			}
-			const result = { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
+			const result = {
+				mode,
+				toolResultsDropped: 0,
+				blocksDropped: 0,
+				tokensFreed,
+				...(mode === "audio"
+					? { audioDropped: removed, audioBytesFreed, audioUnknownDuration }
+					: { imagesDropped: removed }),
+			};
 			if (removed === 0) return result;
 			return this.#commitShake(delta, savings, result, opts, assertCurrent);
 		}
