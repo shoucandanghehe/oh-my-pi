@@ -2328,7 +2328,7 @@ export class CommandController {
 
 	/**
 	 * TUI handler for `/shake`. `elide` drops heavy structural content,
-	 * `images` strips image blocks, and `thinking` drops the thinking blocks the
+	 * `images` and `audio` strip media, and `thinking` drops the thinking blocks the
 	 * request rebuilds and clears interrupted-thinking notes, keeping the turns
 	 * it replays natively. Reports counts without changing visible history.
 	 */
@@ -2348,8 +2348,8 @@ export class CommandController {
 		}
 		this.ctx.statusLine.refresh();
 		const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done", currentTheme().symbols);
-		// The shake's token divider confirms it; the counts are text-terminal detail.
-		this.ctx.showStatus(formatShakeSummary(result, label), feedback.state);
+		// The token divider doesn't report the separate decoded audio budget.
+		this.ctx.showStatus(formatShakeSummary(result, label), mode === "audio" ? undefined : feedback.state);
 	}
 
 	async executeCompaction(

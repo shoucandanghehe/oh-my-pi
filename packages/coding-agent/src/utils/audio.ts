@@ -10,9 +10,9 @@ import * as path from "node:path";
 import type { AudioContent } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { audioMimeForPath, isNativeResponsesAudioMime } from "./audio-preview";
+import { formatByteSize } from "./byte-size";
 import {
 	findMediaBinary,
-	formatByteSize,
 	formatDurationLong,
 	type MediaRange,
 	parseMediaRange,

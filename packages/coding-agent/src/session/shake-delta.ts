@@ -7,9 +7,9 @@ import {
 	stampShakeRewrite,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { INTERRUPTED_THINKING_MESSAGE_TYPE, stripImagesFromMessage } from "./messages";
-import type { SessionEntry } from "./session-entries";
+import { type ContextRevisionValue, isContextRevisionValue, type SessionEntry } from "./session-entries";
 import type { IdleCompactionMarkerInfo } from "./compaction/labels";
 
 import {
@@ -27,7 +27,7 @@ type PersistedSpan = { end: number; digest: string };
 type Replacement = { replacement: string; replacementTokens: number; level: ShakeActionLevel };
 /** Sparse edits address an ancestor entry, never the transient message index. */
 export type ShakeEdit = { entryId: string } & (
-	| { kind: "images" | "thinking" | "suppressNote" }
+	| { kind: "images" | "audio" | "thinking" | "suppressNote" }
 	| { kind: "prune"; toolCallId: string; notice: string }
 	| (Replacement &
 			(
@@ -181,6 +181,106 @@ export function applyShakeImages(entry: SessionEntry): { entry: SessionEntry; re
 }
 
 type Editable = Extract<SessionEntry, { type: "message" | "custom_message" }>;
+
+/** Replace only the actual recordings, never their source notices, time ranges or adjacent frames. */
+export function applyShakeAudio(
+	entry: ContextRevisionValue,
+	onDrop?: (audio?: AudioContent) => void,
+): ContextRevisionValue {
+	// Responses may replay retained user input directly, bypassing the ordinary content blocks.
+	function stripReplay(items: Record<string, unknown>[]) {
+		let rewritten: Record<string, unknown>[] | undefined;
+		for (const [index, item] of items.entries()) {
+			if (!Array.isArray(item.content) || !item.content.some(part => part?.type === "input_audio")) continue;
+			const content = item.content.map(part => {
+				if (part?.type !== "input_audio") return part;
+				// The wire URL doesn't carry the probed duration.
+				onDrop?.();
+				return { type: "input_text", text: "[audio removed]" };
+			});
+			rewritten ??= items.slice();
+			rewritten[index] = { ...item, content };
+		}
+		return rewritten;
+	}
+
+	if (entry.type === "compaction") {
+		const remote = entry.preserveData?.openaiRemoteCompaction;
+		if (!isRecord(remote) || !Array.isArray(remote.replacementHistory) || !remote.replacementHistory.every(isRecord))
+			return entry;
+		const replacementHistory = stripReplay(remote.replacementHistory);
+		if (!replacementHistory) return entry;
+		return {
+			...entry,
+			preserveData: { ...entry.preserveData, openaiRemoteCompaction: { ...remote, replacementHistory } },
+		};
+	}
+
+	function strip(content: string | UserContentBlock[]) {
+		if (typeof content === "string" || !content.some(block => block.type === "audio")) return;
+		return content.map((block): UserContentBlock => {
+			if (block.type !== "audio") return block;
+			onDrop?.(block);
+			return { type: "text", text: block.sourcePath ? `[audio removed: ${block.sourcePath}]` : "[audio removed]" };
+		});
+	}
+
+	if (entry.type === "custom_message") {
+		const content = strip(entry.content);
+		return content ? { ...entry, content } : entry;
+	}
+	const message = entry.message;
+	switch (message.role) {
+		case "fileMention": {
+			if (!message.files.some(file => file.audio || file.image?.type === "audio")) return entry;
+			const files = message.files.map(file => {
+				const legacy = file.image?.type === "audio" ? file.image : undefined;
+				if (!file.audio && !legacy) return file;
+				if (file.audio) onDrop?.(file.audio);
+				if (legacy) onDrop?.(legacy);
+				return { ...file, audio: undefined, image: legacy ? undefined : file.image };
+			});
+			return { ...entry, message: { ...message, files } };
+		}
+		case "toolResult": {
+			const content = strip(message.content);
+			const metadata = message.providerMetadata;
+			if (metadata?.type === "video_read" && typeof metadata.output !== "string" && metadata.output.audio) {
+				// Native video_read replays its wire output instead of the human-readable content.
+				onDrop?.();
+				const { frames } = metadata.output;
+				const output = frames?.length ? { frames } : "[audio removed]";
+				return {
+					...entry,
+					message: { ...message, content: content ?? message.content, providerMetadata: { ...metadata, output } },
+				};
+			}
+			return content ? { ...entry, message: { ...message, content } } : entry;
+		}
+		case "user":
+		case "developer":
+		case "custom":
+		case "hookMessage": {
+			const content = strip(message.content);
+			if ("providerPayload" in message && message.providerPayload?.type === "openaiResponsesHistory") {
+				const items = stripReplay(message.providerPayload.items);
+				if (items)
+					return {
+						...entry,
+						message: {
+							...message,
+							content: content ?? message.content,
+							providerPayload: { ...message.providerPayload, items },
+						},
+					};
+			}
+			return content ? { ...entry, message: { ...message, content } } : entry;
+		}
+		default:
+			return entry;
+	}
+}
+
 function writable<T extends Editable>(entry: T): T {
 	if (entry.type === "custom_message")
 		return { ...entry, content: Array.isArray(entry.content) ? entry.content.slice() : entry.content };
@@ -197,6 +297,7 @@ function isEdit(value: unknown): value is ShakeEdit {
 	if (!isRecord(value) || typeof value.entryId !== "string") return false;
 	switch (value.kind) {
 		case "images":
+		case "audio":
 		case "thinking":
 		case "suppressNote":
 			return true;
@@ -317,6 +418,15 @@ class ShakePass {
 		const pos = this.indices.get(op.entryId);
 		if (pos === undefined) return;
 		const entry = this.path[pos];
+		if (op.kind === "audio") {
+			if (!isContextRevisionValue(entry)) return;
+			const rewritten = applyShakeAudio(entry);
+			if (rewritten !== entry && (rewritten.type === "message" || rewritten.type === "custom_message")) {
+				stampShakeRewrite(rewritten.type === "message" ? rewritten.message : rewritten, this.at);
+			}
+			this.path[pos] = rewritten;
+			return;
+		}
 		if (entry.type !== "message" && entry.type !== "custom_message") return;
 		switch (op.kind) {
 			case "images":

@@ -23,7 +23,7 @@ import type {
 	SchemeSpec,
 	UrlCompletion,
 } from "./types";
-import { formatByteSize } from "../utils/video";
+import { formatByteSize } from "../utils/byte-size";
 import { type LocalProtocolOptions, resolveLocalRoot } from "./local-root";
 
 export * from "./local-root";
