@@ -1,4 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import * as path from "node:path";
 import { WebRtcAudioReceiver } from "@oh-my-pi/pi-natives";
 import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { errorMessage, logger, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -7,7 +8,14 @@ import { encodePcm16Wav, floatToPcm16, rmsLevel } from "../../stt/wav";
 import { vocalizer } from "../../tts/vocalizer";
 import { meterValue, voiceEnergy } from "../../ui/apps/live-visualizer";
 import type { Composer } from "../../ui/composer";
-import { AUDIO_WAVEFORM_BINS, computeWaveformPeaksFromPcm16, MAX_AUDIO_DURATION_SEC } from "../../utils/audio";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import {
+	AUDIO_WAVEFORM_BINS,
+	computeWaveformPeaksFromPcm16,
+	MAX_AUDIO_DURATION_SEC,
+	prepareAudioContent,
+} from "../../utils/audio";
+import { type MediaFileSession, persistSessionMediaFile } from "../../utils/media-file";
 import { type MicrophoneAudio, openMicrophone } from "../../utils/microphone";
 
 const SAMPLE_RATE = 16_000;
@@ -23,6 +31,7 @@ export class VoiceMessage {
 
 	constructor(
 		readonly composer: Composer,
+		readonly session: () => MediaFileSession,
 		readonly available: () => boolean,
 		readonly warn: (message: string) => void,
 	) {}
@@ -97,7 +106,7 @@ export class VoiceMessage {
 
 	handleAction(action: string): boolean {
 		if (action === "voice.cancel") this.cancel();
-		else if (action === "voice.send" || action === "voice.attach") this.#finish(action === "voice.send");
+		else if (action === "voice.send" || action === "voice.attach") void this.#finish(action === "voice.send");
 		else if (action === "voice.record" || action.startsWith(REMOTE)) {
 			if (!this.active && this.available())
 				void this.#start(action === "voice.record" ? undefined : action.slice(REMOTE.length));
@@ -112,7 +121,7 @@ export class VoiceMessage {
 		this.#state.set("starting");
 		const fail = (error: unknown) => {
 			if (signal.aborted) return;
-			if (this.#samples) this.#finish(false);
+			if (this.#samples) void this.#finish(false);
 			else this.cancel();
 			this.warn(sanitizeText(errorMessage(error)));
 		};
@@ -127,7 +136,7 @@ export class VoiceMessage {
 			this.#level.set(meterValue(voiceEnergy(rmsLevel(chunk))));
 			this.#state.set("recording");
 			if (chunk.length === remaining) {
-				this.#finish(false);
+				void this.#finish(false);
 				this.warn("Voice message reached the duration limit and was attached to the draft.");
 			}
 		};
@@ -169,7 +178,7 @@ export class VoiceMessage {
 		}
 	}
 
-	#finish(send: boolean): void {
+	async #finish(send: boolean): Promise<void> {
 		if (this.#state.peek() !== "recording") return;
 		const samples = this.#samples;
 		const duration = samples / SAMPLE_RATE;
@@ -178,8 +187,41 @@ export class VoiceMessage {
 		const wav = encodePcm16Wav(chunks, SAMPLE_RATE);
 		const pcm = new Int16Array(wav.buffer, wav.byteLength - samples * Int16Array.BYTES_PER_ELEMENT);
 		const waveform = computeWaveformPeaksFromPcm16(pcm, 1, AUDIO_WAVEFORM_BINS);
-		this.composer.attachAudio({ type: "audio", mimeType: "audio/wav", data: wav.toBase64() }, { duration, waveform });
+		const load = this.composer.beginAudioAttachment();
 		if (send && this.available()) this.composer.submit();
+		const session = this.session();
+		let sourcePath: string | undefined;
+		try {
+			using tmp = TempDir.createSync("@pi-voice-");
+			const file = path.join(tmp.path(), "voice.wav");
+			await Bun.write(file, wav);
+			sourcePath = (await persistSessionMediaFile(file, "audio", session))?.url;
+			const { audio } = await prepareAudioContent(file, {
+				sourcePath,
+				skipWaveform: true,
+				meta: {
+					durationSec: duration,
+					sampleRate: SAMPLE_RATE,
+					channels: 1,
+					bitrate: SAMPLE_RATE * 16,
+					audioCodec: "pcm_s16le",
+					formatName: "wav",
+				},
+			});
+			// For very short messages the M4A container may outweigh the recording.
+			if (audio.mimeType === "audio/wav" || audio.data.length < 4 * Math.ceil(wav.byteLength / 3)) {
+				load.land(audio, duration, sourcePath, waveform);
+				return;
+			}
+		} catch (error) {
+			this.warn(sanitizeText(errorMessage(error)));
+		}
+		load.land(
+			{ type: "audio", mimeType: "audio/wav", data: wav.toBase64(), durationSeconds: duration, sourcePath },
+			duration,
+			sourcePath,
+			waveform,
+		);
 	}
 
 	cancel(): void {

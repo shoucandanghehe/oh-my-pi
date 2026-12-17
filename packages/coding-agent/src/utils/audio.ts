@@ -3,9 +3,8 @@
  *
  * OpenAI Responses API (`gpt-6.3-astra`) accepts inline `input_audio` data URLs up to
  * 20 minutes and 50 MiB (including the data URL prefix and base64 payload) in WAV, MP3,
- * M4A, WebM, Ogg, or raw PCM. Native formats within those limits ship verbatim without
- * requiring ffmpeg; other formats (FLAC, AAC, AIFF, Opus, WMA) or oversized uncompressed
- * WAV files transcode to MP3 via system ffmpeg.
+ * M4A, WebM, Ogg, or raw PCM. Keep compatible recordings verbatim; normalize larger
+ * native streams to mono AAC. Clips and unsupported formats use mono MP3.
  */
 import * as path from "node:path";
 import type { AudioContent } from "@oh-my-pi/pi-ai";
@@ -26,6 +25,27 @@ const MP3_MIME = "audio/mpeg";
 
 /** Maximum single-recording duration accepted by the OpenAI Responses API (20 minutes). */
 export const MAX_AUDIO_DURATION_SEC = 20 * 60;
+const MAX_AUDIO_SAMPLE_RATE = 24_000;
+const MAX_AUDIO_BITRATE = 128_000;
+
+/** Shared AAC-LC target for recordings and video audio. Keep lower source rates. */
+export function audioEncodingArgs(sampleRate?: number, bitrate?: number): string[] {
+	return [
+		"-vn",
+		"-ac",
+		"1",
+		"-ar",
+		String(Math.min(sampleRate ?? MAX_AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLE_RATE)),
+		"-c:a",
+		"aac",
+		"-profile:a",
+		"aac_low",
+		"-b:a",
+		String(Math.min(bitrate ?? MAX_AUDIO_BITRATE, MAX_AUDIO_BITRATE)),
+		"-movflags",
+		"+faststart",
+	];
+}
 /** Maximum inline `audio_url` data URL length accepted by the OpenAI Responses API (50 MiB). */
 export const MAX_INLINE_AUDIO_DATA_URL_BYTES = 50 * 1024 * 1024;
 /** Number of normalized amplitude bins extracted for audio attachment waveforms. */
@@ -348,8 +368,7 @@ export async function extractAudioWaveform(
 
 /**
  * Prepare a local audio file as an inline `AudioContent` block ready for Responses API input.
- * Validates the 20-minute duration cap and 50 MiB inline data URL cap, transcoding non-native
- * formats, oversized uncompressed files and clips to MP3 via ffmpeg.
+ * Validates the 20-minute duration cap and 50 MiB inline data URL cap before attaching audio.
  */
 export async function prepareAudioContent(
 	absolutePath: string,
@@ -363,6 +382,8 @@ export async function prepareAudioContent(
 		mimeType?: string;
 		/** Attach only this part of the recording. */
 		range?: MediaRange;
+		/** Skip waveform decoding when the caller has samples or does not display a chip. */
+		skipWaveform?: boolean;
 	},
 ): Promise<PreparedAudioResult> {
 	const signal = options?.signal;
@@ -394,9 +415,15 @@ export async function prepareAudioContent(
 		isNativeResponsesAudioMime(detectedMime) &&
 		inlineDataUrlLength(detectedMime, byteSize) <= MAX_INLINE_AUDIO_DATA_URL_BYTES;
 
-	if (nativeOk) {
+	const normalize =
+		(meta.sampleRate ?? 0) > MAX_AUDIO_SAMPLE_RATE ||
+		(meta.channels ?? 0) > 1 ||
+		(meta.bitrate ?? 0) > MAX_AUDIO_BITRATE;
+	if (nativeOk && (!normalize || !findMediaBinary("ffmpeg"))) {
 		const bytes = Buffer.from(await file.arrayBuffer());
-		const waveform = await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal, bytes);
+		const waveform = options?.skipWaveform
+			? undefined
+			: await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal, bytes);
 		return {
 			audio: {
 				type: "audio",
@@ -412,6 +439,7 @@ export async function prepareAudioContent(
 	}
 
 	if (!findMediaBinary("ffmpeg")) {
+		if (range) throw new AudioError("Reading an audio interval requires ffmpeg.");
 		if (!isNativeResponsesAudioMime(detectedMime)) {
 			throw new AudioError(
 				`Audio format '${path.extname(absolutePath) || detectedMime || "unknown"}' requires ffmpeg to transcode (install ffmpeg, or convert to .mp3, .wav, .m4a, or .ogg).`,
@@ -422,18 +450,31 @@ export async function prepareAudioContent(
 		);
 	}
 
-	const transcodedBytes = await transcodeToMp3(absolutePath, range, signal);
-	if (inlineDataUrlLength(MP3_MIME, transcodedBytes.byteLength) > MAX_INLINE_AUDIO_DATA_URL_BYTES) {
+	const normalizeNative = !range && isNativeResponsesAudioMime(detectedMime) && normalize;
+	const targetMime = normalizeNative ? "audio/mp4" : MP3_MIME;
+	const transcodedBytes = normalizeNative
+		? await transcodeAudio(
+				absolutePath,
+				undefined,
+				signal,
+				"audio.m4a",
+				audioEncodingArgs(meta.sampleRate, meta.bitrate),
+			)
+		: await transcodeToMp3(absolutePath, range, signal);
+	if (inlineDataUrlLength(targetMime, transcodedBytes.byteLength) > MAX_INLINE_AUDIO_DATA_URL_BYTES) {
 		throw new AudioError(
 			`Audio '${path.basename(absolutePath)}' exceeds the 50 MiB inline limit even after transcoding.`,
 		);
 	}
-	const waveform = range ? undefined : await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal);
+	const waveform =
+		range || options?.skipWaveform
+			? undefined
+			: await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal);
 	return {
 		audio: {
 			type: "audio",
 			data: transcodedBytes.toBase64(),
-			mimeType: MP3_MIME,
+			mimeType: targetMime,
 			...(durationSec !== undefined ? { durationSeconds: durationSec } : {}),
 			...(options?.sourcePath ? { sourcePath: options.sourcePath } : {}),
 		},
@@ -449,11 +490,21 @@ export async function transcodeToMp3(
 	range: MediaRange | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<Buffer> {
+	const encoding = ["-vn", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "96k"];
+	return transcodeAudio(absolutePath, range, signal, "audio.mp3", encoding);
+}
+
+async function transcodeAudio(
+	absolutePath: string,
+	range: MediaRange | undefined,
+	signal: AbortSignal | undefined,
+	outputName: string,
+	encoding: string[],
+): Promise<Buffer> {
 	using tmp = TempDir.createSync("@pi-audio-transcode-");
-	const outPath = tmp.join("audio.mp3");
-	const encoding = ["-vn", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "96k", outPath];
+	const outPath = tmp.join(outputName);
 	try {
-		await runFfmpeg([...rangeInputArgs(range), "-i", absolutePath, ...encoding], signal);
+		await runFfmpeg([...rangeInputArgs(range), "-i", absolutePath, ...encoding, outPath], signal);
 	} catch (error) {
 		if (error instanceof VideoError) throw new AudioError(error.message);
 		throw error;
