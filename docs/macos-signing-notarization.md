@@ -7,8 +7,10 @@ them eligible for Gatekeeper acceptance when the notarization ticket is
 available. The repository also maintains a Homebrew tap; formula installs
 have different quarantine behavior from browser downloads (see below).
 
-This fork's Snapshot workflow builds only Linux x64 and Windows x64. The macOS
-release pipeline described below belongs to upstream. Upstream builds and signs
+This fork's Snapshot workflow builds the Apple Silicon Bun package on a
+GitHub-hosted Mac. It signs the stamped native addon and compiled CLI ad hoc
+and smoke-tests the installed package. Developer ID signing and notarization
+below belong to the upstream release pipeline. Upstream builds and signs
 macOS binaries on Linux using the Darwin legs of its `release_binary` matrix and
 `scripts/ci-macos-sign.sh`, which drives
 [rcodesign](https://github.com/indygreg/apple-platform-rs) (the open-source
