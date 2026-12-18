@@ -8,6 +8,7 @@
 
 ### Added
 
+- Apple Silicon users can install the precompiled [Snapshot Bun package](https://github.com/shoucandanghehe/oh-my-pi/releases/download/app-viewport-backend/omp-app-viewport-darwin-arm64.tgz) without building OMP locally.
 - Use `/shake audio` to free audio input budget while keeping source files, time ranges and analysis, even after resuming the session.
 - In Tern, hover over **Send** or **Stop** to reveal **T** for dictation and the microphone for sending or attaching recordings from the host or a remote viewer.
 - GPT-6.3 Astra on Codex can inspect video attachments and local recordings with `video_view`, decoding timestamped frames and audio locally with FFmpeg.

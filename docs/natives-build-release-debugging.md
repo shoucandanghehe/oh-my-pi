@@ -164,7 +164,17 @@ build on the dedicated `omp-ci-preview` self-hosted runner, while metadata and
 publishing run on GitHub-hosted runners. Both binaries embed one x86-64-v2 native
 addon. Windows stays a Linux cross-build; the Linux job runs `--version` and
 `--smoke-test` before packaging. The rolling `app-viewport-backend` release
-publishes both binaries, the Bun package, and the Scoop manifest.
+publishes both binaries, the Linux Bun package, and the Scoop manifest.
+
+Apple Silicon builds in parallel on GitHub's `macos-15` runner using Cargo's
+`ci` profile. The job stamps and signs the addon, embeds it in the CLI, and
+runs `--version` and `--smoke-test` on the Bun installation. After the base
+release publishes, a separate job checks its commit and attaches the macOS
+package and its SHA256. Install or update on Apple Silicon with:
+
+```sh
+bun install -g --no-cache https://github.com/shoucandanghehe/oh-my-pi/releases/download/app-viewport-backend/omp-app-viewport-darwin-arm64.tgz
+```
 
 `.github/actions/bazel-cache` keeps disk actions, repository downloads, and xwin
 payloads under `$RUNNER_TOOL_CACHE/omp-bazel-cache`. The `native-build` action
