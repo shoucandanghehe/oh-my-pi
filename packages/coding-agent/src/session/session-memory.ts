@@ -308,7 +308,10 @@ export class SessionMemory {
 		const mnemopi = this.#host.takeMnemopiSessionState();
 		if (mnemopi) {
 			try {
-				await mnemopi.dispose({ consolidate: consolidateMnemopi, retain: retainMnemopi });
+				await mnemopi.dispose({
+					consolidate: consolidateMnemopi && !this.#host.modelRegistry.sessionModelLock?.(),
+					retain: retainMnemopi,
+				});
 			} catch (error) {
 				logger.warn("Memory lifecycle: Mnemopi dispose failed", { error: String(error) });
 			}

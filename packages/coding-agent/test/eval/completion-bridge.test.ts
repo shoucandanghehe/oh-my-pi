@@ -9,6 +9,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { cfgOffline } from "../../src/config/auxiliary-model-policy";
 import type { ModelRegistry } from "../../src/config/model-registry";
+import { withSessionModelLock } from "../../src/config/session-model-lock";
 import { Settings } from "../../src/config/settings";
 import { RawSseDebugBuffer } from "../../src/debug/raw-sse-buffer";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../../src/eval/bridge-timeout";
@@ -117,6 +118,7 @@ function makeSession(opts: SessionOptions = {}): ToolSession {
 			available.filter(model => providers.has(model.provider)),
 		find: (provider: string, id: string) => available.find(model => model.provider === provider && model.id === id),
 		getApiKey: apiKey,
+		hasConfiguredAuth: () => true,
 		resolver: () => apiKey,
 	} as unknown as ModelRegistry;
 	return {
@@ -620,6 +622,16 @@ describe("runEvalCompletion", () => {
 		]);
 	});
 
+	it("locked completion tiers use only the session route, even after a failure, and reject conflicting tagged agents", async () => {
+		const session = makeSession({ chains: { smol: ["p/slow"] } });
+		session.modelRegistry = withSessionModelLock(session.modelRegistry!, () => "p/default");
+		session.getSessionAgents = () => [taggedAgent("m1", "p/slow")];
+		const spy = mockCompletions(1);
+		await expect(complete(session)).rejects.toThrow("failure 0");
+		await expect(complete(session, { model: "m1" })).rejects.toThrow(ToolError);
+		await complete(session, { model: "@slow" });
+		expect(calledIds(spy)).toEqual(["default", "default"]);
+	});
 	describe("offline mode", () => {
 		it("refuses a tier or tagged agent that resolves only on another provider", async () => {
 			const spy = mockCompletions(0);

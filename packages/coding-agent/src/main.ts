@@ -2567,7 +2567,7 @@ export async function runRootCommand(
 		const reviveContext = {
 			session,
 			authStorage,
-			modelRegistry,
+			modelRegistry: session.modelRegistry,
 			settings: settingsInstance,
 			enableLsp: sessionOptions.enableLsp ?? true,
 			eventBus,

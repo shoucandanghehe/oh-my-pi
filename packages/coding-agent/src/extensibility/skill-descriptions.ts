@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { lockedSessionModel } from "../config/session-model-lock";
 import {
 	resolveConfiguredModelPatterns,
 	resolveProviderModelReference,
@@ -76,6 +77,8 @@ export function createSkillDescriptionCompressor(
 	} = {},
 ): SkillDescriptionCompressor {
 	const select = (): Model<Api> | undefined => {
+		const locked = lockedSessionModel(registry);
+		if (locked) return locked;
 		let available: Model<Api>[];
 		if (cfgOffline.get(settings)) {
 			// Offline mode reads only the session provider's catalog.

@@ -63,6 +63,7 @@ import { normalizeModelContextImages } from "../utils/image-loading";
 import { type FittedImage, fitImage } from "../utils/image-resize";
 import { cfgNoJudge, cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { assertSessionModel, lockedSessionModel, sessionModelFetch } from "../config/session-model-lock";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import {
 	formatModelStringWithRouting,
@@ -488,6 +489,8 @@ function primaryJudgeCandidate(
 	registry: ModelRegistry,
 	sessionModel: Model | undefined,
 ): RoleChainCandidate | undefined {
+	// A session lock always names a conversation model, never a native judge.
+	if (registry.sessionModelLock?.()) return undefined;
 	return allowedJudgeCandidates(judgeRoleChain(settings, registry), settings, sessionModel).find(
 		candidate => activeRejection(registry, candidate) === undefined,
 	);
@@ -517,6 +520,7 @@ export function nativeJudgeRejection(
 	registry: ModelRegistry,
 	sessionModel?: Model,
 ): string | undefined {
+	if (registry.sessionModelLock?.()) return undefined;
 	// Skip resolving the role chain until some candidate was rejected.
 	if (!(registry as RegistryWithRejections)[kRejections]?.size) return undefined;
 	let first: string | undefined;
@@ -862,6 +866,13 @@ export class ChainJudge implements Judge {
 
 	#resolveCandidates(request?: JudgmentRequest): RoleChainCandidate[] {
 		const { sessionModel } = this.#deps;
+		// Do not reuse a pre-lock chain (including a cached on-device or native judge).
+		const locked = lockedSessionModel(this.#deps.registry);
+		if (locked) {
+			if (request && asksForBoxes(request.questions) && !nativeJudgmentSupportsBoxes(locked)) return [];
+			const only = [{ model: locked, explicit: true }];
+			return request?.images?.length ? imageJudgeRoleChain(only, request.images) : only;
+		}
 		const resolved = this.#roleChains();
 		const restricted = cfgNoJudge.get(this.#deps.settings) || cfgOffline.get(this.#deps.settings);
 		if (restricted && !sessionModel?.provider) return [];
@@ -891,7 +902,7 @@ export class ChainJudge implements Judge {
 	): Promise<Judge | undefined> {
 		const model = candidate.model;
 		if (model.api === "local-inference") {
-			return new TextJudge(new LocalTextBackend(model.id, attempt => this.#report(attempt)));
+			return new TextJudge(new LocalTextBackend(model, this.#deps.registry, attempt => this.#report(attempt)));
 		}
 		if (!(await this.#deps.registry.getApiKey(model, this.#deps.sessionId, { signal }))) return undefined;
 		const resolver = this.#deps.registry.resolver(model, this.#deps.sessionId);
@@ -902,10 +913,11 @@ export class ChainJudge implements Judge {
 			}
 			return resolver(context);
 		};
+		if (resolver.modelLocked) apiKey.modelLocked = resolver.modelLocked;
 		if (isJudgmentApi(model.api)) {
 			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
-			const judge = createNativeJudge(model, { apiKey, headers });
 			const registry = this.#deps.registry;
+			const judge = createNativeJudge(model, { apiKey, headers, fetch: sessionModelFetch(registry, model, fetch) });
 			return withCandidateSignal(
 				nativeJudge(
 					judge,
@@ -951,16 +963,21 @@ class LocalTextBackend implements TextBackend {
 	readonly #reasoning: boolean;
 	readonly #report: (attempt: JudgmentAttempt) => void;
 
-	constructor(modelId: string, report: (attempt: JudgmentAttempt) => void) {
-		this.model = modelId;
+	constructor(
+		private readonly target: Model,
+		private readonly registry: ModelRegistry,
+		report: (attempt: JudgmentAttempt) => void,
+	) {
+		this.model = target.id;
 		this.#report = report;
-		this.#reasoning = getTinyLocalModelSpec(modelId)?.reasoning === true;
+		this.#reasoning = getTinyLocalModelSpec(target.id)?.reasoning === true;
 	}
 
 	async complete(judgment: TextPrompt, options: JudgeOptions): Promise<TextCompletion> {
 		// Sub-2B models answer a bare user message as a question (or echo the
 		// system prompt); one merged turn ending in `Answer:` keeps them classifying.
 		const startedAt = Date.now();
+		assertSessionModel(this.registry, this.target);
 		const text = await tinyModelClient.complete(
 			this.model,
 			prompt.render(localPromptTemplate, { system: judgment.system, state: judgment.user }),

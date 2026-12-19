@@ -17,6 +17,8 @@ export interface ResolvedRoleModel {
 }
 
 export interface ModelPickerCallbacks {
+	/** Lock or unlock Main’s active model without changing role assignments. */
+	onToggleModelLock?: () => void;
 	/**
 	 * A model was chosen for a session-only switch. `selector` is `provider/id`.
 	 * Meta carries the typed modifiers or, without a typed effort, the slider's pending level.

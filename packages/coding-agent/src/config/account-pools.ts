@@ -51,6 +51,26 @@ export function validateAgentAccountPools(value: unknown): Record<string, OAuthA
 	return pools;
 }
 
+/** Share the catalog via a bound prototype; own methods, RPC identity and judge caches belong to each view. */
+export function scopeModelRegistry(target: ModelRegistry, scoped: Partial<ModelRegistry>): ModelRegistry {
+	const bound = new WeakMap<object, unknown>();
+	const prototype = new Proxy(target, {
+		get(object, property) {
+			if (typeof property === "symbol") return undefined;
+			const value: unknown = Reflect.get(object, property, object);
+			if (typeof value !== "function") return value;
+			// ModelRegistry uses #private state, so inherited methods run on the underlying registry.
+			let method = bound.get(value);
+			if (method === undefined) {
+				method = value.bind(object);
+				bound.set(value, method);
+			}
+			return method;
+		},
+	});
+	return Object.setPrototypeOf(scoped, prototype);
+}
+
 /** Unscoped registry behind each registry {@link SessionAccountPoolScope.registry} returned. */
 const scopedRegistryTargets = new WeakMap<ModelRegistry, ModelRegistry>();
 
@@ -167,22 +187,7 @@ export class SessionAccountPoolScope {
 				);
 			}) as ModelRegistry["resolver"],
 		};
-		// ModelRegistry keeps its state in #private fields, so every other member
-		// runs against the target itself; bound methods are cached per name.
-		const bound = new Map<PropertyKey, unknown>();
-		const proxy = new Proxy(target, {
-			get(object, property) {
-				if (Object.hasOwn(scoped, property)) return scoped[property as keyof ModelRegistry];
-				const value: unknown = Reflect.get(object, property, object);
-				if (typeof value !== "function") return value;
-				let method = bound.get(property);
-				if (method === undefined) {
-					method = value.bind(object);
-					bound.set(property, method);
-				}
-				return method;
-			},
-		});
+		const proxy = scopeModelRegistry(target, scoped);
 		scopedRegistryTargets.set(proxy, target);
 		return proxy;
 	}

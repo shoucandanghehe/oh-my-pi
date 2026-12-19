@@ -186,6 +186,16 @@ export async function searchOpenRouterGrounded(params: SearchParams): Promise<Se
 		keyOrResolver,
 		async apiKey => {
 			const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+			if (
+				params.modelRegistry.sessionModelLock?.() &&
+				extraBody?.provider &&
+				!Bun.deepEquals(extraBody.provider, routing)
+			) {
+				throw new SearchProviderError(
+					"openrouter",
+					"Session model locked. Search cannot override the upstream route.",
+				);
+			}
 			const httpResponse = await (params.fetch ?? fetch)(
 				`${params.model.baseUrl.replace(/\/+$/, "")}/chat/completions`,
 				{

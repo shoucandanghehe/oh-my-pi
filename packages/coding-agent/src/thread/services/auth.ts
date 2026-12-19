@@ -39,6 +39,7 @@ import {
 } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../config/model-registry";
+import { withSessionModelLock } from "../../config/session-model-lock";
 import {
 	AnthropicSlowModeController,
 	type AnthropicSlowModeHookOptions,
@@ -378,6 +379,7 @@ function serveSlowModeLane(state: PeerAuthState): RpcServe<AnthropicSlowModeCont
 /** Main-side implementation of {@link ModelRegistryProtocol} for one worker. */
 function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, ModelRegistryProtocol> {
 	return {
+		sessionModelLock: registry => registry.sessionModelLock?.(),
 		mirror: (registry, listener) => {
 			const { snapshot, unsubscribe } = registry.subscribeMirror(batch =>
 				settleQuietly(listener(toWireMirrorBatch(batch, registry))),
@@ -422,7 +424,7 @@ function mirrorModelRegistry(remote: RemoteObject<ModelRegistryProtocol>): Model
 		owner: new RemoteModelRegistryOwner(remote),
 	});
 	registry.applyMirrorBatch(fromWireMirrorBatch(wire.snapshot));
-	return registry;
+	return withSessionModelLock(registry, () => remote.callSync("sessionModelLock"));
 }
 
 /** Worker side: mirrors built by {@link prewarmModelRegistryMirror}, kept for the worker's life. */

@@ -2,7 +2,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi 
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type Api, Effort, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+import { type Api, completeSimple, Effort, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -1212,6 +1213,214 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(env.modelRegistry.find("llama.cpp", "vision-model")?.input).toEqual(["text", "image"]);
 	});
 
+	test("a locked parent wins over child and nested model overrides, without constraining a sibling SDK root", async () => {
+		const env = authed(["anthropic"]);
+		const settings = withRoles({ default: SONNET, smol: "anthropic/claude-sonnet-4-6" });
+		const other = env.modelRegistry.find("anthropic", "claude-sonnet-4-6")!;
+		const { session: parent } = await start({ ...env, settings, model: sonnet() });
+		const { session: independent } = await start({ ...env, settings, model: other });
+		await parent.setModelLocked(true);
+		const { session: child } = await start({
+			settings,
+			modelRegistry: parent.modelRegistry,
+			taskDepth: 1,
+			parentTaskPrefix: "LockedChild",
+			modelPattern: "@smol",
+		});
+		const { session: nested } = await start({
+			settings,
+			modelRegistry: child.modelRegistry,
+			taskDepth: 2,
+			parentTaskPrefix: "LockedNested",
+			model: other,
+		});
+		expect(modelKey(child.model)).toBe(SONNET);
+		expect(modelKey(nested.model)).toBe(SONNET);
+		await expect(child.setModelLocked(false)).rejects.toThrow("Main");
+		await expect(nested.setModel(other)).rejects.toThrow("locked");
+		await independent.setModel(other);
+		expect(modelKey(independent.model)).toBe("anthropic/claude-sonnet-4-6");
+		await parent.setModelLocked(false);
+		await nested.setModel(other);
+		expect(modelKey(nested.model)).toBe("anthropic/claude-sonnet-4-6");
+		await parent.setModelLocked(true);
+		await parent.newSession();
+		await parent.setModel(other);
+		await parent.setModelLocked(true);
+		expect(parent.modelLock).toBe("anthropic/claude-sonnet-4-6");
+		await expect(nested.setModel(other)).rejects.toThrow(SONNET);
+	});
+
+	test("locked side turns, live subagents and titles follow the lock and restore their previous model on unlock", async () => {
+		const provider = "lock-test";
+		const calls: string[] = [];
+		const mock = createMockModel({ id: "primary", provider, handler: () => ({ content: ["Session model lock"] }) });
+		const env = authed([provider]);
+		const { session } = await start({
+			...env,
+			settings: withRoles({ tiny: "lock-test/other" }),
+			modelPattern: "lock-test/primary",
+			extensions: [
+				pi => {
+					pi.registerProvider(provider, {
+						api: "lock-test-api",
+						apiKey: "test",
+						baseUrl: "https://lock-test.invalid/v1",
+						models: [inlineModel("primary"), inlineModel("other")],
+						streamSimple: (model, context, options) => {
+							calls.push(model.id);
+							return mock.stream(model, context, options);
+						},
+					});
+				},
+			],
+		});
+		const request = { messages: [{ role: "user" as const, content: "Question", timestamp: 0 }] };
+		const model = session.model!;
+		const resolver = session.modelRegistry.resolver(model);
+		const options = { apiKey: resolver, fallbacks: [{ model: "other" }] };
+		try {
+			await session.setModelLocked(true);
+			await session.runEphemeralTurn({ promptText: "Question", purpose: "btw" });
+			await session.generateTitle("Investigate model selection for helper requests");
+			await completeSimple(model, request, options);
+			await expect(completeSimple(session.modelRegistry.find(provider, "other")!, request, options)).rejects.toThrow(
+				"locked",
+			);
+			expect(calls).toEqual(["primary", "primary", "primary"]);
+			for (const call of mock.calls) expect(call.options?.fallbacks).toBeUndefined();
+			await session.setModelLocked(false);
+			await session.generateTitle("Investigate model selection for helper requests");
+			expect(calls.at(-1)).toBe("other");
+
+			// Both a draft and a running thread predate the model switch. The temporary lock must not
+			// overwrite the thread's own model, nor issue its next provider request on that old model.
+			const { session: liveChild } = await start({
+				modelRegistry: session.modelRegistry,
+				settings: session.settings,
+				model,
+				taskDepth: 1,
+				parentTaskPrefix: "AlreadyRunning",
+				restrictToolNames: true,
+			});
+			const draft = session.createEphemeralConversation("Side conversation");
+			const thread = session.createEphemeralConversation("Side conversation");
+			try {
+				await liveChild.prompt("First delegated request");
+				await thread.prompt("Initial question");
+				expect(calls.at(-1)).toBe("primary");
+				await session.setModelTemporary(session.modelRegistry.find(provider, "other")!);
+				await session.setModelLocked(true);
+				const firstLockedCall = calls.length;
+				await draft.prompt("Draft question");
+				await thread.prompt("Follow-up question");
+				await liveChild.prompt("Follow-up delegated request");
+				await session.setModelLocked(false);
+				await draft.prompt("Unlocked draft question");
+				await thread.prompt("Unlocked follow-up question");
+				await liveChild.prompt("Unlocked delegated request");
+				expect(calls.slice(firstLockedCall)).toEqual(["other", "other", "other", "primary", "primary", "primary"]);
+			} finally {
+				await draft.disposeExtensionRuntime();
+				await thread.disposeExtensionRuntime();
+			}
+		} finally {
+			env.modelRegistry.unregisterProvider(provider);
+		}
+	});
+	test("a session lock preserves the provider route across payload hooks, overrides and provider retries", async () => {
+		const wireId = "proxy/primary";
+		await Bun.write(
+			modelsPath(),
+			JSON.stringify({
+				providers: {
+					"runtime-provider": {
+						baseUrl: "https://route-test.invalid/v1",
+						apiKey: "test-key",
+						api: "openai-completions",
+						models: [inlineModel("runtime-model"), inlineModel("runtime-fallback-model")],
+						modelOverrides: { "runtime-model": { requestModelId: wireId } },
+					},
+				},
+			}),
+		);
+		const { session } = await start({ ...authed(["runtime-provider"]), modelPattern: RUNTIME });
+		const model = session.model!;
+		const other = session.modelRegistry.find(model.provider, "runtime-fallback-model")!;
+		const request = { messages: [{ role: "user" as const, content: "Question", timestamp: 0 }] };
+		const sent: string[] = [];
+		const fetch: FetchImpl = async (_, init) => {
+			const body = JSON.parse(String(init?.body)) as { model: string };
+			sent.push(body.model);
+			if (!session.modelLock) {
+				await session.setModelLocked(true);
+				return new Response("busy", { status: 503, headers: { "Retry-After": "0" } });
+			}
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		};
+		const registry = session.modelRegistry;
+		const options = { apiKey: registry.resolver(model), fetch };
+		await session.setModelLocked(true);
+		await completeSimple(model, request, {
+			...options,
+			onPayload: payload => ({ ...(payload as object), temperature: 0 }),
+		});
+		expect(sent).toEqual([wireId]);
+		const extra = buildModel({
+			...inlineModel(model.id),
+			api: "openai-completions",
+			provider: model.provider,
+			baseUrl: model.baseUrl,
+			requestModelId: wireId,
+			compat: { extraBody: { models: [model.id, other.id] } },
+		});
+		for (const attempt of [
+			() =>
+				completeSimple(model, request, {
+					...options,
+					onPayload: payload => {
+						Object.assign(payload as object, { model: other.id });
+					},
+				}),
+			() =>
+				completeSimple(model, request, {
+					...options,
+					onPayload: () => ({ model: wireId, provider: { only: ["other"] } }),
+				}),
+			() => completeSimple(extra, request, options),
+			() => completeSimple({ ...model, requestModelId: other.id }, request, options),
+		]) {
+			const result = await attempt().then(
+				message => message.errorMessage,
+				error => String(error),
+			);
+			expect(result).toMatch(/lock/i);
+			expect(sent).toEqual([wireId]);
+		}
+		await session.setModelLocked(false);
+		const retry = await completeSimple(other, request, {
+			fetch,
+			apiKey: registry.resolver(other),
+			maxHttpAttempts: 2,
+		}).then(
+			message => message.errorMessage,
+			error => String(error),
+		);
+		expect(retry).toMatch(/lock/i);
+		expect(session.modelLock).toBe(RUNTIME);
+		expect(sent).toEqual([wireId, other.id]);
+	});
+
+	test("an unavailable lock blocks startup even with CLI selection and UI fallback enabled", async () => {
+		const sessionManager = await openSaved([SONNET]);
+		await sessionManager.setModelLock(MISSING);
+		await expect(start({ ...authed(["anthropic"]), sessionManager, model: sonnet(), hasUI: true })).rejects.toThrow(
+			MISSING,
+		);
+	});
 	test("restores the saved session model without resolving auth over the network", async () => {
 		// Regression: restore probed saved-model candidates with async `getApiKey`, which refreshes
 		// OAuth tokens via the broker and hung resume ~10s when it was unreachable. Selection must use

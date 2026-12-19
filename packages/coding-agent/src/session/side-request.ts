@@ -18,6 +18,7 @@ import {
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { lockedSessionModel } from "../config/session-model-lock";
 import { resolveRoleChain } from "../config/model-resolver";
 import { providerRoleCandidatePool, roleCandidatePool } from "../config/model-roles";
 import type { Settings } from "../config/settings";
@@ -114,7 +115,8 @@ export async function completeSideRequest(
 		const provider = options.getSessionProvider?.();
 		if (provider) pool = providerRoleCandidatePool(request.role, settings, modelRegistry, provider);
 	}
-	const chain = resolveRoleChain(request.role, settings, pool);
+	const locked = lockedSessionModel(modelRegistry);
+	const chain = locked ? [{ model: locked }] : resolveRoleChain(request.role, settings, pool);
 	const candidates = request.localBoundary && chain[0]?.model.api === "local-inference" ? chain.slice(0, 1) : chain;
 	const capped = request.avoidCappedProviders ? cfgProvidersMaxInFlightRequests.get(settings) : undefined;
 	for (const { model } of candidates) {

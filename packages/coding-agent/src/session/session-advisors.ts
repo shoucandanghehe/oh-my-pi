@@ -86,6 +86,7 @@ import type * as Recorder from "../advisor/transcript-recorder";
 import { evictStaleToolResults } from "../advisor/tool-result-eviction";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { lockedSessionModel } from "../config/session-model-lock";
 import {
 	formatModelString,
 	formatModelStringWithRouting,
@@ -1279,7 +1280,10 @@ export class SessionAdvisors {
 			// `concreteThinkingLevel` erases it. Remember the choice: the advisor
 			// then tracks whatever the primary turn's classifier resolved to.
 			let autoThinking = false;
-			if (config.model) {
+			const locked = lockedSessionModel(this.#host.modelRegistry);
+			if (locked) {
+				model = locked;
+			} else if (config.model) {
 				const resolved = resolveModelOverride([config.model], this.#host.modelRegistry, this.#host.settings);
 				model = resolved.model;
 				autoThinking = resolved.thinkingLevel === AUTO_THINKING;
@@ -2266,6 +2270,7 @@ export class SessionAdvisors {
 
 	/** Restore an advisor's configured primary once its fallback cooldown expires. */
 	async #maybeRestoreAdvisorRetryFallbackPrimary(advisor: ActiveAdvisor, signal: AbortSignal): Promise<void> {
+		if (this.#host.modelRegistry.sessionModelLock?.()) return;
 		const fallback = advisor.retryFallback;
 		if (!fallback || fallback.pinned || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
 			return;
@@ -2435,7 +2440,8 @@ export class SessionAdvisors {
 						signal,
 					)
 				: Promise.resolve(false);
-		if (!retrySettings.enabled || !retrySettings.modelFallback) return waitOrDecline();
+		if (this.#host.modelRegistry.sessionModelLock?.() || !retrySettings.enabled || !retrySettings.modelFallback)
+			return waitOrDecline();
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, usageLimit)) return waitOrDecline();
 		// Same two-key walk the main loop uses: the chain that owns this advisor's
 		// active fallback, then the chain the current model owns. Without the

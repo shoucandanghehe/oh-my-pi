@@ -1896,7 +1896,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Active subagent descriptions the todo HUD last rendered with (joined). */
 	#todoHudSubagentKey: string | undefined;
 	#runningSubagentCount = 0;
-	readonly #wordCompletion = new WordCompletionProvider(textPredictionBackend);
+	readonly #wordCompletion = new WordCompletionProvider(engine =>
+		this.session.modelLock ? undefined : textPredictionBackend(engine),
+	);
 	/** Bumped when state the composer hint reads may have changed. */
 	readonly #composerHintRevision = signal(0);
 	/** The Spotlight access probe whose answer re-syncs the composer's pending-compaction chip. */
@@ -3062,7 +3064,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 			this.session.subscribe(event => {
 				this.#followTrayMain(event);
-				if (event.type === "model_changed") this.session.prewarmModelConnection();
+				if (event.type === "model_changed") {
+					if (this.session.modelLock && this.#sttController?.busy) {
+						this.#sttController.dispose();
+						this.#sttController = undefined;
+						this.#dictationCallbacks(this.composer).onStateChange?.("idle");
+					}
+					this.session.prewarmModelConnection();
+				}
 				if (event.type === "config_warnings_changed") this.#syncHeaderExtras();
 				if (event.type === "turn_end" && event.message.role === "assistant") {
 					const hasToolCalls =

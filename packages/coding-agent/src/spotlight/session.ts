@@ -204,10 +204,12 @@ export function startSpotlightExperiment(
 	settings: Settings,
 	sessionManager: SessionManager,
 	getSessionProvider?: () => string | undefined,
+	sessionModelLock?: () => string | undefined,
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
 	const client = createSpotlightClient(settings, {
 		sessionProvider: getSessionProvider,
+		sessionModelLock,
 		sessionId: () => sessionManager.getSessionId(),
 	});
 	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {

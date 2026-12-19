@@ -2652,6 +2652,7 @@ function buildParams(
 	applyOpenAIGatewayRouting(params, compat, cacheRetention !== "none");
 
 	applyOpenAIExtraBody(params, compat.extraBody, {
+		modelLocked: options?.modelLocked,
 		dropThinkingWhenReasoningEffort: compat.dropThinkingWhenReasoningEffort,
 	});
 	applyOpenAIChatCompletionsPromptCachePolicy(params, model, options);

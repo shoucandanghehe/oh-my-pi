@@ -6,6 +6,7 @@ import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { lockedSessionModel } from "../config/session-model-lock";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import extractInputTemplate from "../prompts/memories/sharpshooter-extract-input.md" with { type: "text" };
@@ -167,6 +168,8 @@ export async function resolveSharpshooterModel(
 	modelRegistry: ModelRegistry,
 	provider?: string,
 ): Promise<Model | undefined> {
+	const locked = lockedSessionModel(modelRegistry);
+	if (locked) return locked;
 	const offline = cfgOffline.get(settings);
 	if (offline && !provider) return undefined;
 	const selector = cfgSharpshooterModel.get(settings);

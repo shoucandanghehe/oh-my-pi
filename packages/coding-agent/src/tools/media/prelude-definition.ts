@@ -307,7 +307,14 @@ export function createMediaPrelude(host: MediaPreludeHost): HostEvalPreludeDefin
 			const params = bindArguments(op, method, args, kwargs);
 			const silent = params.silent === true;
 			delete params.silent;
-			const result = await method.invoke(params, available, toolCallId, host.context(), signal);
+			const ctx = host.context();
+			if (
+				(method.group !== "job" || op === "job.run" || op === "job.submit") &&
+				ctx.modelRegistry.sessionModelLock?.()
+			) {
+				throw new ToolError("Media generation requires a separate model. Use /model unlock first.");
+			}
+			const result = await method.invoke(params, available, toolCallId, ctx, signal);
 			// Only actual saved outputs, never caller input paths, schema examples or URLs from the provider.
 			const files = isRecord(result.details) ? result.details.files : undefined;
 			if (onMedia && Array.isArray(files)) {

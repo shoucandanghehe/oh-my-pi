@@ -31,7 +31,7 @@ import {
 	systemPromptCacheAnchor,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
-import { carriesToolChanges, sendsAdditionalTools } from "../utils/tool-carry";
+import { carriesToolChanges, sendsAdditionalTools, toolRedefinition } from "../utils/tool-carry";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -2194,7 +2194,7 @@ export function buildParams(
 		applyOpenAIGatewayRouting(params, model.compat);
 	}
 
-	applyOpenAIExtraBody(params, options?.extraBody);
+	applyOpenAIExtraBody(params, options?.extraBody, { modelLocked: options?.modelLocked });
 	applyOpenAIResponsesPromptCachePolicy(params, model, options, cacheHeadItem);
 
 	let trailingScaffoldingItems = 0;
@@ -2263,6 +2263,7 @@ function applyResponsesRequestControls(
 	);
 	const tools = planTools
 		? planStableOpenAITools((state.tools ??= { additions: [] }), input, params.tools, {
+				redefineAdded: toolRedefinition({ ...model, baseUrl: effectiveBaseUrl ?? model.baseUrl }) === "added",
 				sideRequest: parentSessionId !== undefined && parentSessionId !== sessionId,
 				toolsDisabled: options?.toolChoice === "none",
 			})

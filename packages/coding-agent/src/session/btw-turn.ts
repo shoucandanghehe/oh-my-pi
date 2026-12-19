@@ -209,7 +209,9 @@ export interface BtwTurnOptions {
 
 /** Run a history-panel turn on the owning session, never on the UI's Main session. */
 export async function runCheckpointedBtwTurn(
-	session: Pick<AgentSession, "model" | "findModel" | "createEphemeralConversation" | "publishBtwSummary">,
+	session: Pick<AgentSession, "model" | "findModel" | "createEphemeralConversation" | "publishBtwSummary"> & {
+		readonly modelLock?: string;
+	},
 	args: BtwTurnOptions,
 ): Promise<EphemeralTurnResult> {
 	args.signal.throwIfAborted();
@@ -218,7 +220,7 @@ export async function runCheckpointedBtwTurn(
 	const model =
 		!frozen || (active?.provider === frozen.provider && active.id === frozen.id)
 			? active
-			: session.findModel(frozen.provider, frozen.id);
+			: (session.findModel(frozen.provider, frozen.id) ?? (session.modelLock ? active : undefined));
 	if (!model) throw new Error("No active model available for /btw.");
 	const textMessage = (text: string, stopReason: "stop" | "aborted", timestamp: number): AssistantMessage => ({
 		role: "assistant",
@@ -300,7 +302,7 @@ export async function runCheckpointedBtwTurn(
 	let turn: Promise<EphemeralTurnResult> | undefined;
 	try {
 		await args.onCheckpoint?.(
-			{ ...conversation.freeze(), model: { provider: model.provider, id: model.id } },
+			{ ...conversation.freeze(), model: frozen ?? { provider: model.provider, id: model.id } },
 			"frozen",
 		);
 		args.signal.throwIfAborted();
@@ -333,7 +335,10 @@ export async function runCheckpointedBtwTurn(
 				// its visible text, not unfinished tool calls or provider signatures.
 				checkpoint = { ...checkpoint, trailingMessages: [...tail, textMessage(fragment, "aborted", Date.now())] };
 			}
-			await args.onCheckpoint?.({ ...checkpoint, model: { provider: model.provider, id: model.id } }, "terminal");
+			await args.onCheckpoint?.(
+				{ ...checkpoint, model: frozen ?? { provider: model.provider, id: model.id } },
+				"terminal",
+			);
 		}
 	} finally {
 		// The checkpoint is already available to the next turn. Dispose the old

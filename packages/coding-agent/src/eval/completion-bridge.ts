@@ -24,6 +24,7 @@ import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { lockedSessionModel } from "../config/session-model-lock";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
 	extractExplicitThinkingSelector,
@@ -437,7 +438,7 @@ function resolveTaggedAgentCandidates(agentName: string, session: ToolSession): 
 	// Offline mode matches the pin exactly: a fuzzy match on the active provider's models could
 	// swap in an aggregator's copy of a model the user tagged on another provider.
 	const resolved = resolveModelOverride([selector], lookup, session.settings, {
-		exactOnly: cfgOffline.get(session.settings),
+		exactOnly: !!modelRegistry.sessionModelLock?.() || cfgOffline.get(session.settings),
 	});
 	if (!resolved.model) return [];
 	const reasoning = reasoningForCandidate("default", resolved.model, resolved.thinkingLevel ?? agent?.thinkingLevel);
@@ -612,13 +613,23 @@ export async function runEvalCompletion(
 		: requested.includes(",")
 			? undefined
 			: resolveExplicitModelRole(requested, options.session.settings);
-	const candidates = tier
-		? resolveTierCandidates(tier, options.session)
-		: roleRequested
-			? role === undefined
-				? []
-				: resolveRoleCandidates(requested, role, options.session)
-			: resolveTaggedAgentCandidates(requested, options.session);
+	const locked = options.session.modelRegistry && lockedSessionModel(options.session.modelRegistry);
+	const candidates =
+		locked && role !== undefined
+			? [
+					{
+						model: locked,
+						selector: formatModelStringWithRouting(locked),
+						...reasoningForCandidate(tier ?? "default", locked),
+					},
+				]
+			: tier
+				? resolveTierCandidates(tier, options.session)
+				: roleRequested
+					? role === undefined
+						? []
+						: resolveRoleCandidates(requested, role, options.session)
+					: resolveTaggedAgentCandidates(requested, options.session);
 	if (candidates.length === 0) {
 		if (roleRequested && requested.includes(",")) {
 			throw new ToolError(`completion() takes one model role, not a list: "${requested}".`);

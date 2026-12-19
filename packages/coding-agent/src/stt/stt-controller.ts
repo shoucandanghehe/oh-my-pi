@@ -271,6 +271,10 @@ export class STTController {
 	}
 
 	async #startWith(editor: SttTarget, options: SttCallbacks, signal: AbortSignal): Promise<void> {
+		if (this.#registry?.sessionModelLock?.()) {
+			options.showWarning("Dictation requires a separate model. Use /model unlock first.");
+			return;
+		}
 		const first = this.#resolveCandidate();
 		if (cfgOffline.get(this.#settings) && !first) {
 			options.showWarning("No dictation model matches the active session provider in offline mode.");
@@ -317,6 +321,10 @@ export class STTController {
 		if (startModelKey !== modelKey) {
 			modelKey = await this.#ensureDeps(options, startModelKey, signal);
 			if (!modelKey || signal.aborted) return;
+		}
+		if (this.#registry?.sessionModelLock?.()) {
+			options.showWarning("Dictation requires a separate model. Use /model unlock first.");
+			return;
 		}
 		if (cfgOffline.get(this.#settings) && model?.provider !== this.#getSessionProvider?.()) {
 			options.showWarning("Dictation is unavailable: the active session provider changed in offline mode.");
@@ -418,6 +426,8 @@ export class STTController {
 			options,
 			"cloud",
 			() => {
+				if (registry.sessionModelLock?.())
+					throw new Error("Dictation requires a separate model. Use /model unlock first.");
 				if (cfgOffline.get(this.#settings) && model.provider !== this.#getSessionProvider?.()) {
 					throw new Error("Dictation is unavailable: the active session provider changed in offline mode.");
 				}

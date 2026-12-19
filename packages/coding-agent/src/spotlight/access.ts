@@ -30,6 +30,8 @@ export function spotlightAllowed(
 
 /** Options for {@link createSpotlightClient}. */
 export interface CreateSpotlightClientOptions {
+	/** Spotlight uses a separate ranker, even for a session served by Stencil. */
+	sessionModelLock?: () => string | undefined;
 	/** Provider of the session's model, read per request; omitted outside a session. */
 	sessionProvider?: () => string | undefined;
 	/** The agent session id, read per request; omitted outside a session. */
@@ -52,7 +54,7 @@ export function createSpotlightClient(settings: Settings, options: CreateSpotlig
 		model: cfgSpotlightModel.get(settings),
 		timeoutMs: options.timeoutMs ?? cfgSpotlightTimeoutMs.get(settings),
 		credential: options.credential,
-		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.(), url),
+		allowRequest: () => !options.sessionModelLock?.() && spotlightAllowed(settings, options.sessionProvider?.(), url),
 		sessionId: options.sessionId,
 		storage,
 		...(storage && { probeLockPath: `${getAgentDbPath(settings.getAgentDir())}.spotlight-access` }),

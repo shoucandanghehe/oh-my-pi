@@ -646,7 +646,13 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			current={() => rows().current}
 			total={() => rows().total}
 			level={level}
-			title={() => (pickError() || configError() || standIn() ? "Switch model" : undefined)}
+			title={() =>
+				registry.sessionModelLock?.()
+					? `Locked · ${registry.sessionModelLock()}`
+					: pickError() || configError() || standIn()
+						? "Switch model"
+						: undefined
+			}
 			subtitle={() => {
 				const error = pickError() ?? configError();
 				if (error) return [{ s: "error", t: error }];
@@ -654,8 +660,18 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				return note ? [{ s: "warning", t: note }] : undefined;
 			}}
 			empty={() => (mode() === "role" ? `No quick roles in the ${cycleKey} cycle` : "No models available")}
-			actions={() =>
-				taskKey !== undefined && mode() !== "role"
+			actions={() => [
+				...(callbacks.onToggleModelLock && mode() === "session"
+					? [
+							pickerAction(
+								"modelLock",
+								registry.sessionModelLock?.() ? "Unlock model" : "Lock current model",
+								undefined,
+								{ head: true, on: !!registry.sessionModelLock?.() },
+							),
+						]
+					: []),
+				...(taskKey !== undefined && mode() !== "role"
 					? [
 							pickerAction("task", "Task / Main", taskKey.split("+"), {
 								on: mode() === "task",
@@ -663,14 +679,17 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 								icon: "users",
 							}),
 						]
-					: []
-			}
+					: []),
+			]}
 			term={term}
 			onKey={onKey}
 			onSelect={id => void browser.routePickerItem(id, false)}
 			onActivate={id => void browser.routePickerItem(id, true)}
 			onAction={(act, event) => {
 				switch (act) {
+					case "modelLock":
+						callbacks.onToggleModelLock?.();
+						return;
 					case "close":
 						if (options.agentTargets) callbacks.onCancel();
 						else browser.handleCancel();

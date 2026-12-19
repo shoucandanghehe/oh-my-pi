@@ -346,6 +346,8 @@ export function createImageGenTool(session?: ToolSession): CustomTool<typeof ima
 				const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 				const effectiveSettings = ctx.settings ?? session?.settings ?? settings;
 				const registry = ctx.modelRegistry;
+				if (registry.sessionModelLock?.())
+					throw new ToolError("Image generation requires a separate model. Use /model unlock first.");
 				const pool = roleCandidatePool("image", effectiveSettings, registry);
 				const offline = cfgOffline.get(effectiveSettings);
 				const activeProvider = ctx.model?.provider;

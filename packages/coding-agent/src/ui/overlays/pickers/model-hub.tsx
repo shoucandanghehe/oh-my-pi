@@ -553,7 +553,7 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 		return roleHint;
 	};
 	const base: TspPickerProps = {
-		title: "Models",
+		title: hub.registry.sessionModelLock?.() ? `Models · Locked to ${hub.registry.sessionModelLock()}` : "Models",
 		subtitle: subtitle(),
 		icon: "cpu",
 		noun: rolesView ? "roles" : "models",
@@ -566,7 +566,18 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 		placeholder: "Search models…",
 		scopes: pickerScopes(hub),
 		scope: entry.id,
-		actions: pickerActions(hub),
+		actions:
+			hub.callbacks.onToggleModelLock && !strip && !hub.assignmentPending && !hub.assigning
+				? [
+						pickerAction(
+							"modelLock",
+							hub.registry.sessionModelLock?.() ? "Unlock model" : "Lock current model",
+							undefined,
+							{ head: true, on: !!hub.registry.sessionModelLock?.() },
+						),
+						...pickerActions(hub),
+					]
+				: pickerActions(hub),
 		strip: strip ? pickerStrip(hub, strip) : null,
 		focus: strip ? "strip" : hub.focus === "scope" ? "scopes" : "list",
 	};
@@ -728,7 +739,11 @@ export function ModelHub(props: ModelHubProps): JSXNode {
 			onKey={key => hub.handleKey(key)}
 			onSelect={item => hub.handleEvent({ type: "select", item })}
 			onActivate={item => hub.handleEvent({ type: "activate", item })}
-			onAction={(act, event) => hub.handleEvent({ type: "action", act, value: event.value })}
+			onAction={(act, event) =>
+				act === "modelLock"
+					? hub.callbacks.onToggleModelLock?.()
+					: hub.handleEvent({ type: "action", act, value: event.value })
+			}
 		>
 			{() => hubPreview(hub, props.terminalColumns?.() ?? 0)}
 		</picker>

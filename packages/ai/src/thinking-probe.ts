@@ -147,6 +147,7 @@ async function probeRequest<TApi extends Api>(
 			maxRetryDelayMs: 0,
 			maxInFlightRequests: options.maxInFlightRequests,
 			beforeDispatch: options.beforeDispatch,
+			modelLocked: options.modelLocked,
 			streamFirstEventTimeoutMs: PROBE_TIMEOUT_MS,
 			streamIdleTimeoutMs: PROBE_TIMEOUT_MS,
 			cacheRetention: "none",

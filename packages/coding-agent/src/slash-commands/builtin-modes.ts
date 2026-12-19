@@ -124,6 +124,9 @@ function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): Res
 async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
 	const model = runtime.session.model;
 	if (!model) return runtime.output("No model is currently selected.");
+	if (runtime.session.modelLock) {
+		return runtime.output(`Session locked to ${runtime.session.modelLock}. Use /model unlock to change models.`);
+	}
 	const preferred = runtime.session.preferredModel;
 	const standIn = preferred ? `\n${describePreferredModel(preferred, Date.now())}.` : "";
 	await runtime.output(`Current model: ${model.provider}/${model.id}${standIn}`);
@@ -145,6 +148,7 @@ async function changeModel(
 }
 
 function modelAutocompleteDescription(runtime: TuiSlashCommandRuntime): string {
+	if (runtime.ctx.session.modelLock) return `Locked: ${runtime.ctx.session.modelLock} · /model unlock`;
 	const model = runtime.ctx.viewSession.model;
 	return model ? `Model: ${model.provider}/${model.id}` : "Model: none selected";
 }
@@ -586,9 +590,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		inline: true,
 		aliases: ["models"],
 		icon: "model",
-		description: "Switch model for this session",
-		acpDescription: "Show current model selection",
-		inlineHint: "[model]",
+		description: "Switch model for this session, or lock / unlock all its model calls",
+		acpDescription: "Show or lock the current model, or unlock model selection",
+		inlineHint: "[model | lock | unlock]",
 		allowArgs: true,
 		modelArgument: true,
 		getTuiAutocompleteDescription: modelAutocompleteDescription,
@@ -598,6 +602,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			const selector = command.args.trim();
+			if (selector === "lock" || selector === "unlock") {
+				return changeModel(runtime, "Failed to change model lock", () =>
+					runtime.session.setModelLocked(selector === "lock"),
+				);
+			}
 			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!match) {
 				return usage(
@@ -617,7 +626,13 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: async (command, runtime) => {
 			clearSubmittedText(runtime);
 			const selector = command.args.trim();
-			if (selector) await switchModelTui(selector, runtime.ctx);
+			if (selector === "lock" || selector === "unlock") {
+				try {
+					runtime.ctx.showStatus(await runtime.ctx.session.setModelLocked(selector === "lock"), feedback.state);
+				} catch (error) {
+					runtime.ctx.showError(errorMessage(error));
+				}
+			} else if (selector) await switchModelTui(selector, runtime.ctx);
 			else runtime.ctx.showModelSelector();
 		},
 	},
