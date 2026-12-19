@@ -1,8 +1,9 @@
-import type { ExtensionWidgetContent, WidgetPlacement } from "./types";
+import type { ExtensionWidgetContent, ExtensionWidgetOptions, WidgetPlacement } from "./types";
 
 export interface ExtensionWidget {
 	readonly key: string;
 	readonly placement: WidgetPlacement;
+	readonly paneView?: ExtensionWidgetOptions["paneView"];
 	readonly content: Exclude<ExtensionWidgetContent, undefined>;
 }
 

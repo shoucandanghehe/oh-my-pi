@@ -710,8 +710,8 @@ export class SessionPublisher {
 			tools,
 			extensionPresentation: {
 				widgets:
-					presentation?.widgets.flatMap(({ key, placement, content }) =>
-						Array.isArray(content) ? [{ key, placement, content }] : [],
+					presentation?.widgets.flatMap(({ key, placement, content, paneView }) =>
+						Array.isArray(content) ? [{ key, placement, content, paneView }] : [],
 					) ?? [],
 				statuses: [...(presentation?.statuses ?? [])],
 			},
