@@ -8,7 +8,7 @@ import { resolveTernPane } from "../../tools/browser/tern/kind";
 import { reportTernWorkspaceBalance } from "../../utils/title-generator";
 import type { NativePaneToHost } from "./protocol";
 import { RemoteTerminal } from "./remote-terminal";
-import { type CellSize, SplitLayout } from "./split-layout";
+import { type CellSize, type Extent, SplitLayout } from "./split-layout";
 import { TernPaneClient, type TernPaneControls, type TernPanePlacement, type TernSplitPane } from "./tern-panes";
 
 export type NativeWorkspaceSurface = WorkspaceSurface;
@@ -44,13 +44,39 @@ export class NativeWorkspace {
 	#placementTail = Promise.resolve();
 	#layout: SplitLayout | undefined;
 	#balanceScheduled = false;
+	#resizePending?: Promise<void>;
+	onResized?: () => Promise<void>;
 
 	constructor(
 		readonly client: TernPaneControls,
 		readonly main: number,
 		readonly mainCell: () => CellSize = () => DEFAULT_CELL,
 		readonly reportBalance?: () => void,
+		readonly mainExtent?: Extent,
 	) {}
+
+	get agentCapacity(): number {
+		const layout =
+			this.#panes.size && this.#layout
+				? this.#layout
+				: this.mainExtent && new SplitLayout(this.main, this.mainExtent, this.mainCell());
+		return Math.max(0, (layout?.capacity ?? 1) - Number(this.has("btw")));
+	}
+
+	/** Measure after Tern finishes changing the tree, when all lanes refer to the same layout. */
+	resize(): Promise<void> {
+		if (!this.#layout || !this.#panes.size) return this.onResized?.() ?? Promise.resolve();
+		// Coalesce queued measurements, but let a resize during `splitPanes` queue a fresh one.
+		this.#resizePending ??= this.#mutate(async () => {
+			this.#resizePending = undefined;
+			const listed = await this.client.splitPanes();
+			const layout = this.#layout;
+			if (!layout?.measure(listed)) return;
+			if (layout.agents.length <= layout.capacity) await this.#rebalance(false);
+			await this.onResized?.();
+		});
+		return this.#resizePending;
+	}
 
 	static fromEnvironment(cwd: string, mainHost?: Pick<Host, "driver">): NativeWorkspace | undefined {
 		const pane = resolveTernPane();
@@ -60,6 +86,7 @@ export class NativeWorkspace {
 					pane.pane,
 					() => mainHost?.driver.capabilities.cell ?? DEFAULT_CELL,
 					reportTernWorkspaceBalance,
+					mainHost?.driver,
 				)
 			: undefined;
 	}
@@ -94,6 +121,12 @@ export class NativeWorkspace {
 			onClose,
 		};
 		this.#panes.set(key, entry);
+		// On tab activation Tern may resize only the relay, after Main is already visible.
+		entry.driver.onResize(() => {
+			void this.resize().catch(error =>
+				logger.warn("Could not resize native workspace panes", { error: String(error) }),
+			);
+		});
 		return entry.opening;
 	}
 
@@ -117,7 +150,6 @@ export class NativeWorkspace {
 			const server = this.#listen();
 			await this.#mutate(async () => {
 				this.#requireOpen(entry);
-				const previousFocus = preserveFocus ? await this.client.focused() : undefined;
 				const listed = await this.client.splitPanes();
 				const layout = this.#layoutFor(listed);
 				const aboveMain = entry.key === "btw" && listed.filter(pane => pane.block !== this.main).length >= 2;
@@ -134,13 +166,12 @@ export class NativeWorkspace {
 					this.#requireOpen(entry);
 				}
 				entry.block = block;
-				const moves = aboveMain
-					? [{ block, target: this.main, dir: "above" as const }]
-					: layout.add(placement, block);
+				const moves = layout.add(placement, block, aboveMain);
 				for (const move of moves) await this.client.move(move);
 				this.#requireOpen(entry);
-				if (previousFocus !== undefined) await this.client.focus(previousFocus);
-				else if (!preserveFocus) await this.client.focus(block);
+				// Tern's split and move preserve focus. A daemon's last focused tab can be
+				// different from the one the window is showing, especially across hosts.
+				if (!preserveFocus) await this.client.focus(block);
 				this.#scheduleBalance();
 			});
 
@@ -280,18 +311,15 @@ export class NativeWorkspace {
 		setImmediate(() => {
 			void this.#mutate(async () => {
 				this.#balanceScheduled = false;
-				const moves = this.#layout?.reflow() ?? [];
-				if (moves.length > 0) {
-					const focused = await this.client.focused();
-					try {
-						for (const move of moves) await this.client.move(move);
-					} finally {
-						if (focused !== undefined) await this.client.focus(focused);
-					}
-				}
-				this.reportBalance?.();
+				await this.#rebalance(true);
 			}).catch(error => logger.warn("Could not balance native workspace panes", { error: String(error) }));
 		});
+	}
+
+	async #rebalance(treeChanged: boolean): Promise<void> {
+		const moves = this.#layout?.reflow() ?? [];
+		for (const move of moves) await this.client.move(move);
+		if (treeChanged || moves.length > 0) this.reportBalance?.();
 	}
 
 	/** Serialize changes to Tern's block tree, but not handshakes and surface mounts. */

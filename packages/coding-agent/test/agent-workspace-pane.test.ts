@@ -1020,15 +1020,19 @@ test("a queued chip selects the second of identical texts and rejects a stale id
 	}
 });
 
-test("idle automatic agent panes close unless pinned, being used or still focused", async () => {
+test("native agent overflow swaps and refills without displacing pinned, edited or focused panes", async () => {
 	const clock = new ManualClock();
 	const panes = new Map<string, { view: NativeWorkspaceView; close: () => void }>();
 	const running = new Set<string>();
 	const drafts = new Set<string>();
 	let focused = "main";
+	let capacity = 4;
 	const policy = new NativeAgentPanes({
 		clock,
 		workspace: {
+			get agentCapacity() {
+				return capacity;
+			},
 			async open(key, _title, create, close, preserveFocus) {
 				let pane = panes.get(key);
 				if (!pane) {
@@ -1075,7 +1079,7 @@ test("idle automatic agent panes close unless pinned, being used or still focuse
 		policy.handle({ type: "status_changed", ref });
 	};
 	try {
-		for (const id of ["quiet", "pinned", "draft", "focused"]) status(id, true);
+		for (const id of ["quiet", "pinned", "draft", "focused", "waiting", "next"]) status(id, true);
 		await admit();
 		expect(focused).toBe("main");
 		expect([...panes.keys()]).toEqual(["agent:quiet", "agent:pinned", "agent:draft", "agent:focused"]);
@@ -1083,6 +1087,24 @@ test("idle automatic agent panes close unless pinned, being used or still focuse
 		expect(focused).toBe("agent:pinned");
 		drafts.add("draft");
 		focused = "agent:focused";
+		expect(await policy.open("waiting", false)).toBe(true);
+		expect(focused).toBe("agent:waiting");
+		expect([...panes.keys()]).toEqual(["agent:pinned", "agent:draft", "agent:focused", "agent:waiting"]);
+
+		focused = "agent:focused";
+		capacity = 3;
+		await policy.resize();
+		expect(await policy.open("next", false)).toBe(false);
+		expect([...panes.keys()]).toEqual(["agent:pinned", "agent:draft", "agent:focused"]);
+		capacity = 4;
+		await policy.resize();
+		expect(panes.has("agent:quiet")).toBe(true);
+		status("quiet", false);
+		await admit();
+		clock.advance(3000);
+		await admit();
+		expect(panes.has("agent:waiting")).toBe(true);
+		expect(focused).toBe("agent:focused");
 		for (const id of running) status(id, false);
 		await admit();
 		clock.advance(3000);
