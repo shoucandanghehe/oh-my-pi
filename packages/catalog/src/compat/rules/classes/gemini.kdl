@@ -290,6 +290,14 @@ class "gemini" {
 			}
 		}
 	}
+	// Nano Banana 3 native image tasks are not part of the Antigravity subscription protocol.
+	on-api "google-generative-ai" {
+		revision "=3" {
+			models token="banana" {
+				image-generation-features "native-tasks" "svg"
+			}
+		}
+	}
 	// The Interactions API buffers each function call the same way; on v1beta,
 	// Gemini 3+ streams it as `arguments_delta` chunks when asked (not on v1),
 	// again only on the caller's opt-in.

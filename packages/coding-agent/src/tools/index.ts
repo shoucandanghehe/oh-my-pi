@@ -27,6 +27,7 @@ export * from "./gh";
 export * from "./gl";
 export * from "./glob";
 export * from "./grep";
+export * from "./image-gen";
 export * from "./jfind";
 export type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "./details/wait";
 export * from "./learn";

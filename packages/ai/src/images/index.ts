@@ -14,6 +14,7 @@ export * from "./google-generative-ai";
 export * from "./openai-hosted";
 export * from "./openai-images";
 export * from "./openrouter-images";
+export { OPENAI_IMAGE_SIZES, resolveOpenAIImageSize } from "./shared";
 export * from "./types";
 
 export type { ImageGenerationApi } from "@oh-my-pi/pi-catalog/types";

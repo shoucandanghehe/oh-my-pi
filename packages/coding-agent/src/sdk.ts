@@ -434,6 +434,7 @@ import { createRatchetPrelude } from "./ratchet/prelude-definition";
 import { createArchivePrelude } from "./archive/prelude-definition";
 import { ToolContextStore, type ToolSecretBoundary } from "./tools/context";
 import { isIrcEnabled } from "./irc/messaging";
+import { createImageGenTool } from "./tools/image-gen";
 import { mediaAvailability } from "./tools/media/availability";
 import type { MediaAvailability } from "./tools/media/types";
 import { createMediaPrelude } from "./tools/media/prelude-definition";
@@ -464,6 +465,7 @@ import {
 	cfgAsyncWidgets,
 	cfgComputerEnabled,
 	cfgRatchetEnabled,
+	cfgGenerateImageEnabled,
 	cfgMediaEnabled,
 	cfgSecurityEnabled,
 	cfgToolsAbortOnFabricatedResult,
@@ -4708,6 +4710,31 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		for (const tool of toolRegistry.values()) {
 			toolRegistry.set(tool.name, new ExtensionToolWrapper(tool, extensionRunner));
 		}
+		// Only remove our own entry: a same-named extension takes precedence.
+		let imageEntry: Tool | undefined;
+		const reconcileImageTool = (): void => {
+			const name = "generate_image";
+			const wanted =
+				!restrictToolNames &&
+				(!options.toolNames || options.toolNames.includes(name)) &&
+				cfgGenerateImageEnabled.get(settings);
+			if (imageEntry && toolRegistry.get(name) !== imageEntry) imageEntry = undefined;
+			if (!wanted) {
+				if (imageEntry) toolRegistry.delete(name);
+				imageEntry = undefined;
+				return;
+			}
+			if (toolRegistry.has(name)) return;
+			const definition = customToolToDefinition(createImageGenTool(toolSession) as unknown as CustomTool);
+			const [adapted] = wrapRegisteredTools(
+				[{ definition, extensionPath: "<sdk>", sourceInfo: extensionToolSourceInfo(definition, "<sdk>") }],
+				extensionRunner,
+			);
+			if (!adapted) return;
+			imageEntry = new ExtensionToolWrapper(wrapToolWithMetaNotice(adapted), extensionRunner) as Tool;
+			toolRegistry.set(name, imageEntry);
+		};
+		reconcileImageTool();
 		// Hashline `edit` stays in the registry so Cursor can call it as MCP.
 		// Native StrReplace arrives as `editToolCall` and materializes through
 		// exec `readArgs`/`writeArgs`; `pi_edit` still needs a `replace`-mode
@@ -4805,6 +4832,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						name === "rewind"
 					: native.hidden !== true;
 				added.push({ name, builtIn: true, activate });
+			}
+			const previousImage = toolRegistry.get("generate_image");
+			reconcileImageTool();
+			if (!previousImage && imageEntry) {
+				added.push({ name: imageEntry.name, builtIn: false, activate: imageEntry.hidden !== true });
+			} else if (previousImage && !toolRegistry.has("generate_image")) {
+				removed.push("generate_image");
 			}
 			syncToolCommandState();
 			return { added, removed, toolCommands: toolSession.toolCommands };
@@ -5410,9 +5444,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.
 		const alwaysInclude: string[] = restrictToolNames
 			? []
-			: [...sdkCustomTools.map(t => t.name), ...registeredTools.map(t => t.definition.name)].filter(
-					name => !defaultInactiveToolNames.has(name),
-				);
+			: [
+					...sdkCustomTools.map(t => t.name),
+					...(imageEntry ? [imageEntry.name] : []),
+					...registeredTools.map(t => t.definition.name),
+				].filter(name => !defaultInactiveToolNames.has(name));
 		for (const name of alwaysInclude) {
 			if (toolRegistry.has(name) && !initialToolNames.includes(name)) {
 				initialToolNames.push(name);

@@ -432,9 +432,11 @@ function overrideKind(model: Model<Api>, override: ModelOverride): ModelKind | u
 }
 
 export function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<Api> {
-	return applyModelPatch(
+	const result = applyModelPatch(
 		model,
 		{ ...(override as ModelPatch), kind: overrideKind(model, override), compat: authoredPatchCompat(override) },
 		"merge",
 	);
+	if (override.requestModelId !== undefined) result.requestModelId = override.requestModelId;
+	return result;
 }

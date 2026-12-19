@@ -951,6 +951,19 @@ export const cfgLaunchOwnerNotifications = register({
 	default: true,
 });
 
+export const cfgGenerateImageEnabled = register({
+	id: "generate_image.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Generate Image",
+		description:
+			"Enable the generate_image tool (text-to-image generation and editing). Mounted as a tool command when tools.commands is on.",
+	},
+});
+
 export const cfgMediaEnabled = register({
 	id: "media.enabled",
 	type: "boolean",
@@ -1591,5 +1604,6 @@ export const cfgBuiltinToolGates = combine({
 /** Settings that add or remove the built-in tools they gate (`AgentSession.reconcileBuiltinTools`). */
 export const cfgSessionToolGates = combine({
 	builtins: cfgBuiltinToolGates,
+	generateImage: cfgGenerateImageEnabled,
 	toolCommands: cfgToolsCommands,
 });
