@@ -8,7 +8,7 @@ import { TSP_VERSION } from "@oh-my-pi/pi-wire";
 import { $ } from "bun";
 import { NATIVE_PANE_WORKER_ARG } from "../src/cli/worker-selectors";
 import { SplitLayout } from "../src/modes/native-workspace/split-layout";
-import type { TernPaneControls } from "../src/modes/native-workspace/tern-panes";
+import type { TernPaneControls, TernPaneMove } from "../src/modes/native-workspace/tern-panes";
 import { NativeWorkspace } from "../src/modes/native-workspace/workspace";
 import { quotePosixArgv } from "../src/utils/shell-quote";
 
@@ -66,7 +66,7 @@ test("closing during a split closes the late native block before reporting balan
 	expect(await balanced.promise).toBe(17);
 });
 
-test("Tern lays out lanes by the main pane's physical aspect and combines the last two panes", () => {
+test("Tern shares Main's lane when another column would make the agents too narrow", () => {
 	const portrait = new SplitLayout(1, { columns: 100, rows: 60 }, { w: 9, h: 18 });
 	expect(portrait.next()).toEqual({ block: 1, dir: "down" });
 	const landscape = new SplitLayout(1, { columns: 120, rows: 40 }, { w: 9, h: 18 });
@@ -80,15 +80,98 @@ test("Tern lays out lanes by the main pane's physical aspect and combines the la
 	expect(placements).toEqual([
 		{ block: 1, dir: "right" },
 		{ block: 2, dir: "down" },
-		{ block: 2, dir: "right" },
+		{ block: 1, dir: "down" },
 	]);
-	expect(moves).toEqual([{ block: 3, target: 2, dir: "below" }]);
+	expect(moves).toEqual([]);
 	landscape.remove(3);
 	expect(landscape.reflow()).toEqual([{ block: 4, target: 2, dir: "below" }]);
 });
 
+test("a visible Tern workspace rotates the whole split, leaving a correctly oriented tree alone", () => {
+	const layout = new SplitLayout(1, { columns: 100, rows: 60 }, { w: 9, h: 18 });
+	for (const block of [2, 3]) layout.add(layout.next(), block);
+	const wide = [
+		{ block: 1, columns: 272, rows: 35, shown: true },
+		{ block: 2, columns: 135, rows: 35, shown: true },
+		{ block: 3, columns: 135, rows: 35, shown: true },
+	];
+	layout.measure(wide.map(pane => ({ ...pane, shown: false })));
+	expect(layout.reflow()).toEqual([]);
+	layout.measure(wide);
+	expect(layout.reflow()).toEqual([
+		{ block: 2, target: 1, dir: "right-of" },
+		{ block: 3, target: 2, dir: "below" },
+	]);
+
+	// The split tree changes before the PTYs report their new sizes. Intermediate
+	// listings from the real daemon must not trigger another move.
+	for (const panes of [
+		[
+			[186, 22],
+			[91, 22],
+			[186, 22],
+		],
+		[
+			[91, 47],
+			[44, 47],
+			[44, 47],
+		],
+	] as const) {
+		layout.measure(panes.map(([columns, rows], i) => ({ block: i + 1, columns, rows, shown: true })));
+		expect(layout.reflow()).toEqual([]);
+	}
+
+	// Main alone now looks portrait. The two columns together still form a wide workspace.
+	layout.measure([
+		{ block: 1, columns: 135, rows: 72, shown: true },
+		{ block: 2, columns: 135, rows: 35, shown: true },
+		{ block: 3, columns: 135, rows: 35, shown: true },
+	]);
+	expect(layout.reflow()).toEqual([]);
+	layout.measure([
+		{ block: 1, columns: 50, rows: 60, shown: true },
+		{ block: 2, columns: 50, rows: 29, shown: true },
+		{ block: 3, columns: 50, rows: 29, shown: true },
+	]);
+	expect(layout.reflow()).toEqual([
+		{ block: 2, target: 1, dir: "below" },
+		{ block: 3, target: 2, dir: "right-of" },
+	]);
+});
+
+test("a nearly square Tern window does not alternate split directions as its dividers move", () => {
+	const layout = new SplitLayout(1, { columns: 115, rows: 56 }, { w: 8, h: 16 });
+	for (const block of [2, 3]) layout.add(layout.next(), block);
+	layout.measure([
+		{ block: 1, columns: 55, rows: 56, shown: true },
+		{ block: 2, columns: 55, rows: 27, shown: true },
+		{ block: 3, columns: 55, rows: 27, shown: true },
+	]);
+	expect(layout.reflow()).toEqual([]);
+});
+
+test("a large swarm uses the available width and leaves overflow in the tray", () => {
+	const layout = new SplitLayout(1, { columns: 200, rows: 50 }, { w: 9, h: 18 });
+	const visible = Math.min(layout.capacity, 18);
+	const placements = [];
+	for (let i = 0; i < visible; i++) {
+		const placement = layout.next();
+		placements.push(placement);
+		layout.add(placement, i + 2);
+	}
+	expect(visible).toBeLessThan(18);
+	expect(placements.filter(p => p.dir === "right").length).toBeGreaterThan(2);
+	expect(placements.filter(p => p.block === 1 && p.dir === "down")).toHaveLength(1);
+	const removed = layout.agents[1]!;
+	layout.remove(removed);
+	layout.reflow();
+	expect(layout.agents).not.toContain(removed);
+	expect(new Set(layout.agents).size).toBe(visible - 1);
+	expect(layout.reflow()).toEqual([]);
+});
+
 function realRelayWorkspace(features: readonly string[] = []) {
-	const relays = new Map<number, { terminal: Bun.Terminal; exited: Promise<number> }>();
+	const relays = new Map<number, { terminal: Bun.Terminal; process: Bun.Subprocess }>();
 	let nextBlock = 1;
 	let focused = 1;
 	const hello = encodeTspJson("r", { r: "hello", v: TSP_VERSION, term: "tern", kinds: ["text"], features, cols: 80 });
@@ -106,7 +189,7 @@ function realRelayWorkspace(features: readonly string[] = []) {
 			});
 			const process = Bun.spawn(relayArgv(endpoint), { terminal, timeout: 10_000 });
 			const block = ++nextBlock;
-			relays.set(block, { terminal, exited: process.exited });
+			relays.set(block, { terminal, process });
 			return { block };
 		},
 		async splitPanes() {
@@ -124,18 +207,88 @@ function realRelayWorkspace(features: readonly string[] = []) {
 	const workspace = new NativeWorkspace(client, 1);
 	return {
 		workspace,
+		client,
+		resize(block: number, columns: number, rows: number) {
+			const relay = relays.get(block)!;
+			relay.terminal.resize(columns, rows);
+			// Bun.Terminal changes the PTY size without notifying the relay's process group.
+			relay.process.kill("SIGWINCH");
+		},
 		write(block: number, bytes: string) {
 			relays.get(block)!.terminal.write(bytes);
 		},
 		async [Symbol.asyncDispose]() {
 			workspace.dispose();
-			for (const { terminal, exited } of relays.values()) {
-				await exited;
+			for (const { terminal, process } of relays.values()) {
+				await process.exited;
 				terminal.close();
 			}
 		},
 	};
 }
+
+test.skipIf(process.platform === "win32")(
+	"automatic Tern splits and moves respect a tab switch during the operation",
+	async () => {
+		await using relay = realRelayWorkspace();
+		const { workspace, client } = relay;
+		const split = client.open;
+		client.open = async (endpoint, placement) => {
+			const result = await split(endpoint, placement);
+			await client.focus(10);
+			return result;
+		};
+		const mount = () => ({ surface: createSurface(() => ({})) });
+		await workspace.open("agent", "Agent", mount, () => {}, true);
+		expect(await client.focused()).toBe(10);
+		client.splitPanes = async () => [1, 2].map(block => ({ block, columns: 50, rows: 80, shown: true }));
+		const moves: TernPaneMove[] = [];
+		client.move = async move => {
+			moves.push(move);
+			await client.focus(11);
+		};
+		await workspace.resize();
+		expect(moves).toEqual([{ block: 2, target: 1, dir: "below" }]);
+		expect(await client.focused()).toBe(11);
+		await workspace.open("agent", "Agent", mount, () => {});
+		expect(await client.focused()).toBe(2);
+	},
+	20_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a late relay resize corrects the background split even when Main never resizes",
+	async () => {
+		await using relay = realRelayWorkspace();
+		const { workspace, client } = relay;
+		let panes = [{ block: 1, columns: 100, rows: 60, shown: false }];
+		client.splitPanes = async () => panes;
+		const moves: TernPaneMove[] = [];
+		const moved = Promise.withResolvers<void>();
+		client.move = async move => {
+			moves.push(move);
+			moved.resolve();
+		};
+		await workspace.open(
+			"agent",
+			"Agent",
+			() => ({ surface: createSurface(() => ({})) }),
+			() => {},
+			true,
+		);
+		panes = [
+			{ block: 1, columns: 272, rows: 35, shown: true },
+			{ block: 2, columns: 80, rows: 24, shown: true },
+		];
+		await workspace.resize();
+		expect(moves).toEqual([]);
+		panes[1] = { block: 2, columns: 272, rows: 35, shown: true };
+		relay.resize(2, 272, 35);
+		await moved.promise;
+		expect(moves).toEqual([{ block: 2, target: 1, dir: "right-of" }]);
+	},
+	20_000,
+);
 
 test.skipIf(process.platform === "win32")(
 	"native workspace panes follow the tray feature negotiated by the real relay",
@@ -314,11 +467,12 @@ async function observeHeadlessWorkspace(tern: string): Promise<void> {
 				return { surface };
 			},
 			closed.resolve,
-			true,
 		);
-		expect(await workspace.isFocused("agent")).toBe(false);
-		expect(await focusId()).toBe(main);
+		// The interactive `ctl split` selects its new pane, unlike the daemon's `tern split`.
+		expect(await workspace.isFocused("agent")).toBe(true);
 		await visible(".sf-text", "Private workspace transcript");
+		await client.focus(main);
+		expect(await focusId()).toBe(main);
 		await workspace.open(
 			"agent",
 			"Side agent",

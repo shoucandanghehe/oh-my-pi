@@ -12,7 +12,7 @@ interface AgentPane {
 }
 
 interface NativeAgentPaneOptions {
-	workspace: Pick<NativeWorkspace, "open" | "get" | "isFocused" | "close"> | AnsiWorkspace;
+	workspace: Pick<NativeWorkspace, "open" | "get" | "isFocused" | "close" | "agentCapacity"> | AnsiWorkspace;
 	create(
 		id: string,
 		close: () => void,
@@ -72,9 +72,7 @@ export class NativeAgentPanes {
 				pane.cancelClose?.();
 				pane.cancelClose = undefined;
 			}
-			if ("get" in this.options.workspace) {
-				if (!pane && !this.#dismissed.has(ref.id)) void this.#open(ref.id, false).catch(this.options.error);
-			} else this.refill();
+			if (!pane) this.refill();
 			return;
 		}
 		this.#running.delete(ref.id);
@@ -82,24 +80,56 @@ export class NativeAgentPanes {
 		if (pane) this.#scheduleClose(ref.id, pane);
 	}
 
-	open(id: string): Promise<void> {
-		return this.#open(id, true);
+	async open(id: string, pin = true): Promise<boolean> {
+		const generation = this.#generation;
+		const { workspace } = this.options;
+		if ("get" in workspace && !this.#panes.has(id)) {
+			await this.#makeRoom(1);
+			if (generation !== this.#generation) return false;
+			if (!pin && !this.#panes.has(id) && this.#panes.size >= workspace.agentCapacity) return false;
+		}
+		this.#dismissed.delete(id);
+		await this.#open(id, pin, true);
+		return true;
+	}
+
+	async resize(): Promise<void> {
+		await this.#makeRoom(0);
+		this.refill();
+	}
+
+	/** Return automatic views to the tray. Their sessions keep running and can refill a later vacancy. */
+	async #makeRoom(reserve: number): Promise<void> {
+		const { workspace } = this.options;
+		if (!("get" in workspace)) return;
+		for (const [id, pane] of [...this.#panes].reverse()) {
+			if (this.#panes.size + reserve <= workspace.agentCapacity) break;
+			if (pane.manual || !pane.protect || pane.protect()) continue;
+			const key = `agent:${id}`;
+			if (await workspace.isFocused(key)) continue;
+			if (this.#panes.size + reserve <= workspace.agentCapacity) break;
+			if (this.#panes.get(id) !== pane || pane.manual || pane.protect()) continue;
+			pane.cancelClose?.();
+			this.#panes.delete(id);
+			workspace.close(key);
+		}
 	}
 
 	/** Try running agents that did not fit before the workspace freed or gained room. */
 	refill(): void {
-		if ("get" in this.options.workspace) return;
+		const { workspace } = this.options;
 		for (const id of this.#running) {
+			if ("get" in workspace && this.#panes.size >= workspace.agentCapacity) break;
 			if (this.#panes.has(id) || this.#dismissed.has(id) || !this.options.isRunning(id)) continue;
 			void this.#open(id, false).catch(this.options.error);
 		}
 	}
 
-	async #open(id: string, manual: boolean): Promise<void> {
+	async #open(id: string, manual: boolean, focus = false): Promise<void> {
 		let pane = this.#panes.get(id);
 		if (pane) {
-			if (!manual) return;
-			pane.manual = true;
+			if (!focus) return;
+			pane.manual ||= manual;
 			pane.cancelClose?.();
 			pane.cancelClose = undefined;
 		} else {
@@ -116,12 +146,10 @@ export class NativeAgentPanes {
 				entry.cancelClose?.();
 				this.#panes.delete(id);
 				if (this.options.isRunning(id)) this.#dismissed.add(id);
-				if (!("get" in workspace)) {
-					// Let the pane finish disposing before mounting its replacement.
-					queueMicrotask(() => {
-						if (generation === this.#generation) this.refill();
-					});
-				}
+				// Let the pane finish disposing before mounting its replacement.
+				queueMicrotask(() => {
+					if (generation === this.#generation) this.refill();
+				});
 			};
 			if ("get" in workspace) {
 				await workspace.open(
@@ -140,7 +168,7 @@ export class NativeAgentPanes {
 						return mounted;
 					},
 					onClose,
-					!manual,
+					!focus,
 				);
 			} else {
 				const opened = workspace.open(

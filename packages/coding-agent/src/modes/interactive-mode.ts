@@ -489,6 +489,7 @@ import {
 	jsx,
 	type KeyEvent,
 	nativeRendering,
+	nativeTspConnection,
 	type PresentedFrame,
 	type Signal,
 	signal,
@@ -2083,7 +2084,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				},
 				main: () => this.#trayMain.state(id => runsInlineAgent(this.#observerRegistry.getSessions(), id)),
 				focusAgent: id => {
-					this.focusAgentSession(id).catch((error: unknown) => this.showError(errorMessage(error)));
+					const panes = this.nativeWorkspace && this.#nativeAgentPanes;
+					const ref = this.#agentPaneRef(id);
+					const open =
+						panes && ref?.status === "running" && !ref.runsElsewhere
+							? panes.open(id, false).then(opened => (opened ? undefined : this.focusAgentSession(id)))
+							: this.focusAgentSession(id);
+					open.catch((error: unknown) => this.showError(errorMessage(error)));
 				},
 				showAgentHub: () => this.showAgentHub(),
 				showJobsSheet: selected => this.showJobsSheet(selected),
@@ -2199,8 +2206,9 @@ export class InteractiveMode implements InteractiveModeContext {
 								title => driver.setTitle(title),
 								() => workspace.isFocused("btw"),
 							),
-						() => {},
+						() => this.#nativeAgentPanes?.refill(),
 					);
+					await this.#nativeAgentPanes?.resize();
 					return true;
 				}
 				return this.shell.host?.ansiWorkspace?.open("btw", create, { label: "BTW", target: "main" }) ?? false;
@@ -2465,15 +2473,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!host) return;
 		host.driver.images.setBudget(cfgTuiMaxInlineImages.get(this.settings));
 		const workspace = NativeWorkspace.fromEnvironment(this.sessionManager.getCwd(), host);
+		const resizeNative = () => {
+			void workspace?.resize().catch((error: unknown) => this.showError(errorMessage(error)));
+		};
 		if (workspace) {
 			this.#nativeWorkspace = workspace;
-			this.#nativeAgentPanes = new NativeAgentPanes({
+			const panes = new NativeAgentPanes({
 				workspace,
 				create: (id, close, rows, columns, writeRaw, supports) =>
 					this.createAgentWorkspaceSurface(id, close, rows, columns, writeRaw, supports),
 				isRunning: id => this.#agentPaneRef(id)?.status === "running",
 				error: error =>
 					this.showError(`Native agent pane failed: ${error instanceof Error ? error.message : String(error)}`),
+			});
+			this.#nativeAgentPanes = panes;
+			workspace.onResized = () => panes.resize();
+			this.#effect(() => {
+				if (nativeTspConnection()?.visible()) untrack(resizeNative);
 			});
 		}
 		const updateFigureCell = (): void => {
@@ -2502,7 +2518,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			host.onFrame(frame => (this.#lastFrame = frame)),
 			host.driver.onResize(() => {
 				// The terminal renderer must update its geometry before we test a new split.
-				queueMicrotask(() => this.#ansiAgentPanes?.refill());
+				if (this.nativeWorkspace) resizeNative();
+				else queueMicrotask(() => this.#ansiAgentPanes?.refill());
 			}),
 		);
 		// A palette change Ctrl+L's appearance query reveals recolors the replayed history too.
