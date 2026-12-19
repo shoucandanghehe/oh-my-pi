@@ -129,6 +129,8 @@ export interface SessionHeader {
 	providerPromptCacheKey?: string;
 	/** Local-only Task candidate, gated by the actual request model's cache policy; omitted from shares and HTML. */
 	taskPromptCacheKey?: string;
+	/** Exact routed provider/model for all requests in this conversation, independent of branch and roles. */
+	modelLock?: string;
 	/** This conversation paused its built-in memory backend. */
 	memoryDisabled?: true;
 	/**
@@ -195,6 +197,8 @@ export interface SessionMemoryPolicy {
 }
 
 export interface NewSessionOptions {
+	/** Inherit the lock when branching at the start of the conversation. */
+	modelLock?: string;
 	parentSession?: string;
 	/** What created the session from `parentSession`; defaults to `linked`. Ignored without `parentSession`. */
 	forkTrigger?: SessionForkTrigger;

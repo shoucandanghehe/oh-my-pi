@@ -129,6 +129,8 @@ export class ShellSpeechHost {
 				if (typeof request.id === "number") this.#speaking.get(request.id)?.abort();
 				return { configured: true };
 			}
+			if (this.#session.modelRegistry?.sessionModelLock?.())
+				return { configured: true, error: "Speech synthesis requires a separate model. Use /model unlock first." };
 			const backends = this.#backends();
 			const usable = request.required === true ? backends.length > 0 : await this.#configured(backends);
 			if (!usable) return { configured: false };

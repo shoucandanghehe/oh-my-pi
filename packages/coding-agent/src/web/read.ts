@@ -18,6 +18,7 @@ interface ReadOptions extends ReaderOptions {
 	signal?: AbortSignal;
 	timeoutMs?: number;
 	fetch?: FetchImpl;
+	beforeRequest?: () => void;
 	headers?: ReaderHeader[];
 	method?: string;
 	body?: RequestInit["body"];
@@ -40,6 +41,7 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 		signal,
 		timeoutMs,
 		fetch: fetchOverride,
+		beforeRequest,
 		headers,
 		method,
 		body,
@@ -76,6 +78,7 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 				requestHeaders = Array.from(merged, ([name, value]) => ({ name, value }));
 			}
 			const cap = maxBytes === undefined ? step.maxBytes : Math.min(step.maxBytes ?? maxBytes, maxBytes);
+			beforeRequest?.();
 			response = await http.request({
 				url: target,
 				method: initial ? (method ?? step.method) : step.method,

@@ -1830,7 +1830,7 @@ export class BtwController {
 						const model =
 							active?.provider === ref.provider && active.id === ref.id
 								? active
-								: owner.findModel(ref.provider, ref.id);
+								: (owner.findModel(ref.provider, ref.id) ?? (owner.modelLock ? active : undefined));
 						if (model)
 							return owner.createEphemeralConversation(btwConversationPrompt, checkpoint, model, sideOptions);
 						// A restored journal is still readable and editable without a runnable model.

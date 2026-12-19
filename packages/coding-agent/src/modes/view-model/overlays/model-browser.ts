@@ -154,6 +154,7 @@ export interface ModelCompactionPoint {
 
 /** Read-only catalog surface consumed by model browsers. */
 export interface ModelBrowserRegistry {
+	readonly sessionModelLock?: () => string | undefined;
 	/** Identity of the full catalog snapshot; without one, compare its rows. Availability can change independently. */
 	readonly catalogRevision?: object;
 	getError(): unknown;

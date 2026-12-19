@@ -524,11 +524,14 @@ async function resolveMnemopiProviderOptions(
 			onRequestFailed: embeddingFailureNotifier(session),
 			// Mnemopi asks these policy checks synchronously on the store worker; `rpcSync`
 			// lets it block on this thread's answer.
-			allowLocal: rpcSync(() => !cfgOffline.get(settings) || session.model?.api === "local-inference"),
+			allowLocal: rpcSync(
+				() => !session.modelLock && (!cfgOffline.get(settings) || session.model?.api === "local-inference"),
+			),
 			// Initializing fastembed can download missing or corrupt files, even when
 			// the cache initially appears complete. Reuse only an already loaded model.
-			allowLocalLoad: rpcSync(() => !cfgOffline.get(settings)),
+			allowLocalLoad: rpcSync(() => !session.modelLock && !cfgOffline.get(settings)),
 			allowRemote: rpcSync((baseUrl: string) => {
+				if (session.modelLock) return false;
 				if (!cfgOffline.get(settings)) return true;
 				const model = session.model;
 				if (!model?.provider || !model.baseUrl) return false;
@@ -561,7 +564,7 @@ async function resolveMnemopiProviderOptions(
 			...base,
 			llm: {
 				// A custom endpoint has no trusted provider identity.
-				allowRemote: rpcSync(() => !cfgOffline.get(settings)),
+				allowRemote: rpcSync(() => !session.modelLock && !cfgOffline.get(settings)),
 				baseUrl: config.llmBaseUrl,
 				apiKey:
 					config.llmApiKey ??
@@ -575,6 +578,7 @@ async function resolveMnemopiProviderOptions(
 
 	try {
 		const resolveCandidates = () => {
+			if (session.modelLock) return [];
 			const pool = roleCandidatePool("memory", settings, modelRegistry);
 			if (!cfgOffline.get(settings)) return resolveRoleChain("memory", settings, pool);
 			const provider = session.model?.provider;
@@ -606,7 +610,7 @@ async function resolveMnemopiProviderOptions(
 			};
 
 			for (const { model, thinkingLevel } of resolveCandidates()) {
-				if (signal?.aborted) return null;
+				if (signal?.aborted || session.modelLock) return null;
 				if (cfgOffline.get(settings) && session.model?.provider !== model.provider) continue;
 				try {
 					if (model.api === "local-inference") {

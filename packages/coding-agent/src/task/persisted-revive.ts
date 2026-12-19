@@ -247,7 +247,7 @@ export function createPersistedSubagentReviverFactory(
 				preparedExtensions: ctx.session.preparedExtensions,
 				allowRestrictedExtensionTools: ctx.session.allowRestrictedExtensionTools,
 				authStorage: ctx.authStorage,
-				modelRegistry: ctx.modelRegistry,
+				modelRegistry: ctx.modelRegistry.forSessionAgent?.() ?? ctx.modelRegistry,
 				settings: ctx.settings,
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,

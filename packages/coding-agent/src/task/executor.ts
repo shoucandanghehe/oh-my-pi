@@ -5482,6 +5482,8 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  * read from `options.settings`; a call without settings runs here.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
+	if (options.modelRegistry?.forSessionAgent)
+		options = { ...options, modelRegistry: options.modelRegistry.forSessionAgent() };
 	// A server-scoped manager view never leaves its thread: the run carries the process manager plus the scope as data.
 	if (options.mcpManager) {
 		const { manager, servers } = unscopeMCPManager(options.mcpManager);
@@ -5827,6 +5829,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						: undefined) ??
 					null)
 				: undefined;
+			// Ordinary agents inherit the exact session route. User pins and explicit per-call grants
+			// must still match it themselves; never silently substitute a different authorized model.
+			const locked = modelRegistry.sessionModelLock?.();
+			const effectivePatterns =
+				locked && !options.pinnedModel && !options.perCallModelGrants ? [locked] : modelPatterns;
 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
 			const inheritedRetryFallbackChain =
 				configuredModelPatterns.length === 1
@@ -5844,14 +5851,17 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				warning: modelResolutionWarning,
 			} = await awaitAbortable(
 				resolveModelOverrideWithAuthFallback(
-					modelPatterns,
-					options.pinnedModel ? undefined : options.parentActiveModelPattern,
+					effectivePatterns,
+					locked || options.pinnedModel ? undefined : options.parentActiveModelPattern,
 					modelRegistry,
 					settings,
 					id,
-					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
+					{ exactOnly: !!locked || !!options.perCallModelGrants, allowedProvider },
 				),
 			);
+			if (locked && (!model || formatModelStringWithRouting(model) !== locked)) {
+				throw new Error(`This agent cannot run on the locked session model ${locked}.`);
+			}
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -6061,7 +6071,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+			const canPrewalk =
+				!locked && !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
 			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({

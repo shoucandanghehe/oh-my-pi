@@ -317,6 +317,8 @@ export class HindsightRetainQueue {
 	}
 
 	async flush(): Promise<void> {
+		// The outbox is already durable. Leave delivery for a session allowed to call Hindsight.
+		if (this.#state.session.modelLock) return;
 		if (this.#timer) {
 			clearTimeout(this.#timer);
 			this.#timer = undefined;

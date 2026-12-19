@@ -23,6 +23,7 @@ import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { acpSlash, tuiSlash } from "./helpers/codingagen-29";
 
 function anthropic(id: string): Model<Api> {
 	const model = getBundledModel("anthropic", id);
@@ -391,6 +392,44 @@ describe("AgentSession model persistence", () => {
 		});
 	});
 
+	it("a session model lock survives resume and switches but never leaks into a new session or shared catalog", async () => {
+		const pinned = routedModel("cerebras");
+		const { session: live, settings } = createSession({
+			initialModel: pinned,
+			persist: true,
+			modelRoles: { default: S45, judge: S46 },
+		});
+		const judge = live.tableChartJudge();
+		expect(modelValue(judge.primaryModel()!)).toBe(S46);
+		const oldResolver = live.modelRegistry.resolver(sonnet46);
+		const slash = tuiSlash({ session: live, settings });
+		expect(await slash.run("/model lock")).toBe(true);
+		expect(slash.showError).not.toHaveBeenCalled();
+		expect(routing(judge.primaryModel()!)).toBe(`${GLM}@cerebras`);
+		await expect(live.setModelTemporary(routedModel("sambanova"))).rejects.toThrow("locked");
+		await expect(live.setModel(sonnet46, "default", { persist: true })).rejects.toThrow("locked");
+		expect(settings.getModelRole("default")).toBe(S45);
+		expect(await sharedModelRegistry.getApiKey(sonnet46)).toBe("test-key");
+		await expect(Promise.resolve().then(() => oldResolver({ lastChance: false, error: undefined }))).rejects.toThrow(
+			"locked",
+		);
+		const file = live.sessionManager.getSessionFile()!;
+		await live.dispose();
+		const resumed = await resumeFile(file, settingsWith({ default: S46 }));
+		expect(routing(resumed.model!)).toBe(`${GLM}@cerebras`);
+		await expect(resumed.setModel(sonnet45)).rejects.toThrow("locked");
+		await resumed.newSession();
+		await resumed.setModel(sonnet45);
+		expect(resumed.modelLock).toBeUndefined();
+		await resumed.switchSession(file, { model: sonnet46 });
+		expect(routing(resumed.model!)).toBe(`${GLM}@cerebras`);
+		await acpSlash(resumed, { settings: resumed.settings }).run("/model unlock");
+		await resumed.setModel(sonnet46);
+		await resumed.dispose();
+		const unlocked = await resumeFile(file);
+		expect(modelValue(unlocked.model!)).toBe(S46);
+		await unlocked.setModel(sonnet45);
+	});
 	it("journals an explicit route-only switch override and restores it on the next switch", async () => {
 		const routeA = routedModel("cerebras");
 		const routeB = routedModel("sambanova");

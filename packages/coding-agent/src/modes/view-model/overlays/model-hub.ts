@@ -48,6 +48,8 @@ export interface ScopedModelItem {
 export type ModelRoleSelectionScope = "global" | "project";
 
 export interface ModelHubCallbacks {
+	/** Lock or unlock Main’s active model without changing role assignments. */
+	onToggleModelLock?: () => void;
 	/** Assign a role in the active storage mode. Only project mode offers a choice of scopes. */
 	onAssign: (
 		model: Model,

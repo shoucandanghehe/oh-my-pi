@@ -81,7 +81,7 @@ export interface RunSmolscanOptions {
 	entries: SessionEntry[];
 	tokenizer: Tokenizer;
 	smolModel: Model;
-	apiKey?: string;
+	apiKey?: SimpleStreamOptions["apiKey"];
 	/** Reasoning effort for the `@smol` call (the role's configured thinking level). */
 	reasoning?: Effort;
 	/** Entry ID of the latest compaction boundary (`firstKeptEntryId`). */

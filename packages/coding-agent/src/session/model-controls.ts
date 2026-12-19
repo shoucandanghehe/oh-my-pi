@@ -21,6 +21,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { classifyDifficulty } from "../auto-thinking/classifier";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { assertSessionModel, lockedSessionModel } from "../config/session-model-lock";
 import {
 	disabledProviderIds,
 	filterAvailableModelsByEnabledPatterns,
@@ -165,6 +166,8 @@ export interface ModelControlsHost {
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
 export class ModelControls {
 	readonly #host: ModelControlsHost;
+	/** A live child borrows Main's model without replacing its own saved selection. */
+	#beforeLock?: { model: Model; level?: ConfiguredThinkingLevel; applied: Model };
 	#scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	#thinkingLevel: ThinkingLevel | undefined;
 	/** Hard per-session effort ceiling (e.g. a task spawn's `task.maxEffort` cap); recovery paths re-clamp to it. */
@@ -281,12 +284,34 @@ export class ModelControls {
 		this.#serviceTierByFamily = tiers;
 	}
 	resolveRoleModel(role: string): Model | undefined {
-		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model)
-			.model;
+		return this.resolveRoleModelWithThinking(role).model;
 	}
 
 	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
+		const model = lockedSessionModel(this.#host.modelRegistry);
+		if (model) return { model, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
 		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model);
+	}
+
+	/** Rebind before prompt preparation and each tool-loop request, never by rewriting a prepared provider call. */
+	async syncInheritedModelLock(): Promise<void> {
+		const current = this.#model;
+		if (!current) return;
+		// A new selection after unlock supersedes the earlier snapshot, even if Main locks again.
+		if (this.#beforeLock && !routedModelsAreEqual(current, this.#beforeLock.applied)) this.#beforeLock = undefined;
+		const previous = this.#beforeLock;
+		const selector = this.#host.modelRegistry.sessionModelLock?.();
+		if (selector === undefined ? !previous : formatModelStringWithRouting(current) === selector) return;
+		const locked = lockedSessionModel(this.#host.modelRegistry);
+		const target = locked ?? previous?.model;
+		if (!target) return;
+		this.#host.assertDispatchModel?.(target);
+		const level = previous ? previous.level : this.configuredThinkingLevel();
+		this.#beforeLock = locked ? { model: previous?.model ?? current, level, applied: locked } : undefined;
+		this.#host.clearActiveRetryFallback();
+		await this.#host.setModelWithProviderSessionReset(target, "automatic");
+		this.restoreThinkingLevel(level);
+		await this.#host.reconcileHead();
 	}
 
 	async setModel(
@@ -298,6 +323,7 @@ export class ModelControls {
 			persist?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
+		assertSessionModel(this.#host.modelRegistry, model);
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
@@ -342,6 +368,7 @@ export class ModelControls {
 		selection: "explicit" | "automatic" = "explicit",
 		isCurrent?: () => boolean,
 	): Promise<boolean> {
+		assertSessionModel(this.#host.modelRegistry, model);
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
@@ -428,6 +455,7 @@ export class ModelControls {
 	 * @returns The new model info, or undefined if only one model available
 	 */
 	async cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
+		if (this.#host.modelRegistry.sessionModelLock?.()) return undefined;
 		if (this.scopedModels.length > 0) {
 			return this.#cycleScopedModel(direction);
 		}
@@ -445,6 +473,7 @@ export class ModelControls {
 	 * still guard on `models.length`).
 	 */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined {
+		if (this.#host.modelRegistry.sessionModelLock?.()) return undefined;
 		const availableModels = this.#host.modelRegistry.getAvailable();
 		if (availableModels.length === 0 || !this.#model) return undefined;
 		return resolveRoleModelCycle(

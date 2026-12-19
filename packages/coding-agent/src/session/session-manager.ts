@@ -2958,6 +2958,7 @@ export class SessionManager {
 			...origin,
 			providerPromptCacheKey: options?.providerPromptCacheKey,
 			taskPromptCacheKey: options?.taskPromptCacheKey,
+			modelLock: options?.modelLock,
 		};
 		const workspace = normalizeSessionWorkspace({
 			cwd: this.#cwd,
@@ -3681,6 +3682,7 @@ export class SessionManager {
 			forkTrigger: "fork",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			taskPromptCacheKey: this.#header.taskPromptCacheKey,
+			modelLock: this.#header.modelLock,
 			inheritedThroughEntryId: inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
 			forkBaseline: subagentTree && this.#forkBaseline(subagentTree),
 		};
@@ -4003,6 +4005,7 @@ export class SessionManager {
 		manager.#rememberSessionStorageDir(manager.#sessionDir);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession({ taskPromptCacheKey: this.#header.taskPromptCacheKey });
+		manager.#header.modelLock = this.#header.modelLock;
 		manager.#sessionName = this.#sessionName;
 		manager.#titleSource = this.#titleSource;
 		manager.#titleUpdatedAt = this.#titleUpdatedAt;
@@ -5588,6 +5591,22 @@ export class SessionManager {
 		this.#isMemoryDisabledForModel = isDisabled;
 	}
 
+	/** Header state follows the whole conversation, not the active branch or the model-role settings. */
+	async setModelLock(selector: string | undefined): Promise<void> {
+		const previous = this.#header.modelLock;
+		if (selector === previous) return;
+		this.#header.modelLock = selector;
+		if (!this.#persist || !this.#sessionFile) return;
+		this.#rewriteRequired = true;
+		try {
+			await this.ensureOnDisk();
+		} catch (error) {
+			this.#header.modelLock = previous;
+			this.#rewriteRequired = true;
+			throw error;
+		}
+	}
+
 	async setMemoryDisabled(disabled: boolean): Promise<void> {
 		const previous = this.#header.memoryDisabled;
 		if ((previous === true) === disabled) return;
@@ -5782,6 +5801,7 @@ export class SessionManager {
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
 			parentSession: this.#persist ? sourceSessionFile : undefined,
+			modelLock: this.#header.modelLock,
 			...(this.#persist && trigger ? { forkTrigger: trigger } : {}),
 			// Without a resolved origin, branch off this session or the one it copied `leafId` from, reading no files.
 			...(this.#persist && isAutomaticForkTrigger(trigger)
@@ -5993,6 +6013,7 @@ export class SessionManager {
 			},
 			options?.sessionFile,
 		);
+		manager.#header.modelLock = sourceHeader?.modelLock;
 		manager.#header.title = sourceHeader?.title;
 		manager.#header.titleSource = sourceHeader?.titleSource;
 		// A reset makes everything copied the parent's; a plain copy keeps the source's own inherited prefix.

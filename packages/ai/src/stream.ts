@@ -102,7 +102,8 @@ import { withResolvedHeaders } from "./utils/model-headers";
 import { withResponseCredential } from "./utils/provider-response";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
-import { withTransportFetch } from "./utils/transport-fetch";
+import { guardLockedRoute } from "./utils/locked-route";
+import { transportFetch, withTransportFetch } from "./utils/transport-fetch";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -1030,14 +1031,39 @@ function streamSimpleRequest<TApi extends Api>(
 			};
 
 			try {
+				const checkModel = apiKeyResolver.modelLocked;
+				const locked = checkModel?.(model);
 				const attemptOptions = {
 					...requestOptions,
 					apiKey: resolvedApiKeyBearer(resolved),
+					...(locked ? { fallbacks: undefined } : {}),
 					credentialId,
 					onResponse: withResponseCredential(requestOptions.onResponse, credentialId),
 					oauthIdentity: credential?.oauthIdentity,
 					...(withheldTier ? { serviceTier: undefined } : {}),
 				};
+				if (checkModel) {
+					// A queued dispatch or a provider-internal retry can outlive the original lock state.
+					const checkRoute = () => {
+						if (checkModel(model) && !locked)
+							throw new Error("Session model lock changed before dispatch. Retry the request.");
+					};
+					attemptOptions.beforeDispatch = () => {
+						checkRoute();
+						requestOptions.beforeDispatch?.();
+					};
+					attemptOptions.fetch = transportFetch(model, requestOptions.fetch, checkRoute);
+					attemptOptions.modelLocked = locked;
+					const hook = requestOptions.onPayload;
+					// WebSocket turns can reuse an open connection without another fetch.
+					attemptOptions.onPayload = async (payload, requestModel, signal) => {
+						const verify = locked && hook ? guardLockedRoute(payload) : undefined;
+						const replacement = await hook?.(payload, requestModel, signal);
+						checkRoute();
+						verify?.(replacement === undefined ? payload : replacement);
+						return replacement;
+					};
+				}
 				const inner = streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
@@ -1736,6 +1762,7 @@ function mapOptionsForApi<TApi extends Api>(
 		liveSteering: options?.liveSteering,
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
+		modelLocked: options?.modelLocked,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,

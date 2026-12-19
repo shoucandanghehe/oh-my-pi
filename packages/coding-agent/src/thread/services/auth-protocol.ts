@@ -421,6 +421,8 @@ export interface ModelRegistryMirrorWire extends ModelRegistryMirrorInputs {
 
 /** Calls a worker's mirror registry makes on the main thread's `ModelRegistry`. */
 export type ModelRegistryProtocol = {
+	/** Sync: current restriction, including changes after spawn. */
+	sessionModelLock: RpcMethod<[], string | undefined>;
 	/** Sync: subscribe `listener` to main's change batches (until the worker exits) and return the mirror's inputs. */
 	mirror: RpcMethod<[listener: (batch: WireMirrorBatch) => void], ModelRegistryMirrorWire>;
 	invalidateCommandConfigs: RpcMethod<[provider?: string], void>;

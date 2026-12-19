@@ -12,6 +12,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { sessionModelRegistry } from "@oh-my-pi/pi-coding-agent/config/session-model-lock";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -375,6 +376,28 @@ describe("persisted subagent revival", () => {
 		expect(extensionRunner.emit).toHaveBeenCalledWith({ type: "session_start" });
 	});
 
+	it("cold revival honors the active root lock instead of the subagent's saved model", async () => {
+		const cwd = makeTempDir();
+		const authStorage = await AuthStorage.create(":memory:");
+		cleanups.push(() => authStorage.close());
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const parent = SessionManager.inMemory(cwd);
+		const modelRegistry = sessionModelRegistry(new ModelRegistry(authStorage, path.join(cwd, "models.yml")), parent);
+		const ref = registerAgent(
+			"persisted-locked",
+			createRef(await createPersistedSession(cwd, { modelRole: "default" })),
+		);
+		const revive = await reviverFor(cwd, ref, { authStorage, modelRegistry });
+		await parent.setModelLock("anthropic/claude-sonnet-4-6");
+		const child = localSession(await revive(ref));
+		cleanups.unshift(() => child.dispose());
+		expect(child.model?.id).toBe("claude-sonnet-4-6");
+		const previous = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
+		await expect(child.setModelTemporary(previous)).rejects.toThrow("locked");
+		await parent.setModelLock(undefined);
+		await child.setModelTemporary(previous);
+		expect(child.model?.id).toBe("claude-sonnet-4-5");
+	});
 	it("loads only extensions allowed by the live owner's root policy", async () => {
 		const cwd = makeTempDir();
 		const ownerExtension = path.join(cwd, "owner-extension.ts");

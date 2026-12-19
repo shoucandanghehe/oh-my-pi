@@ -193,6 +193,8 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 			);
 		};
 
+		if (ctx.modelRegistry.sessionModelLock?.())
+			return textResult("Speech synthesis requires a separate model. Use /model unlock first.");
 		const candidates = resolveSpeechCandidates(settingsInstance, ctx.modelRegistry, codec === "mp3");
 		if (candidates.length === 0) return textResult("No available speech model matches the speech role.");
 

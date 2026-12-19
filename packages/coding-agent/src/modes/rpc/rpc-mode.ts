@@ -3502,7 +3502,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "predict_word", INVALID_TEXT_CURSOR_ERROR);
 				}
 				try {
-					const method = cfgSpellingAutocomplete.get(session.settings);
+					const method = session.modelLock ? "off" : cfgSpellingAutocomplete.get(session.settings);
 					const suffix = await wordPredictor.predict(method, command.text, command.cursor);
 					return success(id, "predict_word", { suffix });
 				} catch (err: unknown) {
@@ -3517,7 +3517,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.suggestion !== "string" || typeof command.accepted !== "boolean") {
 					return error(id, "predict_word_feedback", "suggestion must be a string and accepted a boolean");
 				}
-				const method = cfgSpellingAutocomplete.get(session.settings);
+				const method = session.modelLock ? "off" : cfgSpellingAutocomplete.get(session.settings);
 				if (method !== "off") {
 					const query = wordQueryAt(command.text, command.cursor);
 					if (query) {

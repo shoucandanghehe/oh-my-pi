@@ -22,6 +22,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import * as modelHubModule from "../../../src/ui/overlays/pickers/model-hub";
 import type { ModelHubState } from "../../../src/ui/overlays/pickers/model-hub-state";
@@ -79,7 +80,8 @@ describe("SelectorController model selector writes", () => {
 		settings: Settings,
 		initial: Model,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
-	): { controller: SelectorController; showError: () => unknown } {
+		native = false,
+	) {
 		const live = createSession(settings, initial, scope);
 		session = live;
 		const showError = vi.fn();
@@ -90,7 +92,7 @@ describe("SelectorController model selector writes", () => {
 			focusedAgentId: undefined,
 			settings,
 			shell: {
-				native: () => false,
+				native: () => native,
 				focus: (node: UiNode | null) => focused.set(node),
 				size: () => ({ columns: 120, rows: 40 }),
 				overlays: new Overlays({ focused, focus: node => focused.set(node), fallback: () => null }),
@@ -104,7 +106,7 @@ describe("SelectorController model selector writes", () => {
 			showError,
 		} as unknown as InteractiveModeContext;
 		const controller = new SelectorController(ctx);
-		return { controller, showError };
+		return { controller, showError, focused };
 	}
 
 	function openModelHub(controller: SelectorController): modelHubModule.ModelHubProps["callbacks"] {
@@ -185,6 +187,36 @@ describe("SelectorController model selector writes", () => {
 		expect(settings.getModelRole("default")).toEqual(role);
 	});
 
+	it("Tern's session picker locks the active model and the full hub shows and releases that lock", async () => {
+		const initial = model("claude-sonnet-4-5");
+		const other = model("claude-sonnet-4-6");
+		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-6" } });
+		const { controller, focused, showError } = start(
+			settings,
+			initial,
+			{ scopedModels: [{ model: initial }, { model: other }] },
+			true,
+		);
+		const toggle = async (temporaryOnly: boolean, locked: boolean) => {
+			controller.showModelSelector({ temporaryOnly });
+			const node = focused()!;
+			expect(node.kind).toBe("picker");
+			const props = (node as UiNode<"picker">).props();
+			const action = props.actions?.find(item => item.id === "modelLock");
+			expect(action?.on).toBe(locked);
+			if (locked) expect(props.title).toContain("anthropic/claude-sonnet-4-5");
+			bubbleEvent([node], { type: "action", key: "", act: action!.id, mods: [] });
+			await Promise.resolve(); // the temporary picker serializes selections
+			await session!.waitForSessionTransition();
+		};
+		await toggle(true, false);
+		await expect(session!.setModelTemporary(other)).rejects.toThrow("locked");
+		await toggle(false, true);
+		await session!.setModelTemporary(other);
+		expect(session!.model?.id).toBe(other.id);
+		expect(settings.getModelRole("default")).toBe("anthropic/claude-sonnet-4-6");
+		expect(showError).not.toHaveBeenCalled();
+	});
 	it("shows and keeps the session's own level on its current model, not its role's", async () => {
 		const sonnet = model("claude-sonnet-4-5");
 		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5:high" } });

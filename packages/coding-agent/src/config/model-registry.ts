@@ -615,6 +615,11 @@ interface FullCatalog extends Array<Model<Api>> {
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
+	/** Present only on a session's registry view. Workers read the same live policy from the owner. */
+	declare readonly sessionModelLock?: () => string | undefined;
+	declare readonly modelLockSource?: ModelRegistry;
+	/** A view bound to this conversation, not whichever session its pane opens next. */
+	declare readonly forSessionAgent?: () => ModelRegistry;
 	#models: FullCatalog = [];
 	#unprojectedModels: Model<Api>[] = [];
 	/**

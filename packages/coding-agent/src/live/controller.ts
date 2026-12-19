@@ -1053,11 +1053,13 @@ export class LiveSessionController {
 
 	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
 	#providerAllowed(model = this.#voiceModel): boolean {
+		if (this.#session.modelLock) return false;
 		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return true;
 		return model !== undefined && liveProviderOf(this.#session.model?.provider) === LIVE_VOICE_MODELS[model].provider;
 	}
 
 	#assertProviderAllowed(model = this.#voiceModel): void {
+		if (this.#session.modelLock) throw new Error("Live audio requires a separate model. Use /model unlock first.");
 		if (!this.#providerAllowed(model)) {
 			throw new Error(
 				"Live audio in offline mode requires live.endpoint, or the session provider of the live service: openai-codex for Codex, stencil for Stencil Cloud.",

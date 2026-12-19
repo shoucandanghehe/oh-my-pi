@@ -97,6 +97,7 @@ import { writeArtifact } from "./artifacts";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { ModelRegistry } from "../config/model-registry";
+import { lockedSessionModel } from "../config/session-model-lock";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { ExtensionRunner, SessionBeforeCompactResult } from "../extensibility/extensions";
@@ -1566,6 +1567,7 @@ export class SessionMaintenance {
 	 */
 	#spotlightClient(): SpotlightClient {
 		return createSpotlightClient(this.#host.settings, {
+			sessionModelLock: this.#host.modelRegistry.sessionModelLock,
 			sessionProvider: () => this.#model?.provider,
 			sessionId: () => this.#host.sessionManager.getSessionId(),
 			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
@@ -1653,6 +1655,8 @@ export class SessionMaintenance {
 			requireSpotlight?: boolean;
 		} = {},
 	): Promise<ShakeResult> {
+		if (this.#host.modelRegistry.sessionModelLock?.())
+			throw new Error("Spotlight ranking requires a separate model. Use /model unlock first.");
 		const targetTokens =
 			opts.targetTokens ?? this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 		return await this.shake("elide", {
@@ -5084,6 +5088,11 @@ export class SessionMaintenance {
 		// and compact with the window this session's settings select.
 		const registry = this.#host.modelRegistry;
 		const settings = this.#host.settings;
+		const locked = lockedSessionModel(registry);
+		if (locked) {
+			const model = registry.fitContextWindow(locked, settings);
+			return filter && !filter(model) ? [] : [model];
+		}
 		availableModels = availableModels.map(model => registry.fitContextWindow(model, settings));
 		const candidates: Model[] = [];
 		const seen = new Set<string>();
@@ -8533,7 +8542,7 @@ export class SessionMaintenance {
 	): Promise<CompactionResult | undefined> {
 		const available = this.#host.modelRegistry.getAvailable();
 		const resolved = resolveRoleModelFull(this.#host.settings, "smol", available, activeModel);
-		const smolModel = resolved.model;
+		const smolModel = lockedSessionModel(this.#host.modelRegistry) ?? resolved.model;
 		if (!smolModel) {
 			throw new Error("smolscan requires a configured @smol model");
 		}
@@ -8551,7 +8560,7 @@ export class SessionMaintenance {
 			entries: branchEntries,
 			tokenizer: this.#tokenizer,
 			smolModel,
-			apiKey,
+			apiKey: this.#host.modelRegistry.resolver(smolModel, sessionId),
 			reasoning: toReasoningEffort(concreteThinkingLevel(resolved.thinkingLevel)),
 			keepBoundaryId: this.#readBoundaryId(branchEntries),
 			query,

@@ -929,6 +929,8 @@ export interface StreamOptions {
 	maxInFlightRequests?: Record<string, number>;
 	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
 	beforeDispatch?: () => void;
+	/** @internal Preserve the encoded route when merging provider-specific request overrides. */
+	modelLocked?: boolean;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**

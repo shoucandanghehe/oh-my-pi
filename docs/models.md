@@ -1211,6 +1211,10 @@ String entries apply everywhere. Scoped entries apply when the current working d
 Both surfaces keep provider-prefixed concrete models visible and selectable.
 
 - `/model` / `/models` opens the model hub with role assignments and provider catalogs; the session-only picker changes the active model without saving a role assignment.
+- `/model lock` pins the active provider/model and any upstream route for this conversation. In Tern, choose **Lock current model** in either picker. The picker shows the locked model, and **Unlock model** or `/model unlock` restores normal selection without changing role settings.
+- The lock survives resume and applies to BTW, nested and revived agents, judges (including semantic search and smart continuation), summaries, titles and memory. It takes precedence over launch selectors and fallback chains. Retries can reuse the locked model, never another model. If it is unavailable, restore its credentials or provider before resuming.
+- Catalog wire aliases and effort-specific names remain valid. Under a lock, `compat.extraBody` and `before_provider_request` hooks must preserve the provider's encoded model and routing fields. A conflicting override stops the request before dispatch.
+- Features requiring separate models, including Spotlight ranking, image generation, speech, dictation, live audio, Hindsight and Mnemopi, are unavailable while locked. Hosted web search requires support from the locked model. A new session starts unlocked.
 - `omp models` (default `ls` action) prints provider-grouped tables of available **chat** models; `--kind <kind>` selects another catalog kind and `--kind all` includes every kind.
 - `omp models find <substring>` filters by provider, id, or name; `omp models refresh` forces an online catalog re-fetch ignoring the model cache TTL; a provider name doubles as an `ls` filter (e.g. `omp models openai-codex`).
 - `ls` and `find` read metadata only: they never run `!command` API keys or headers, so a provider whose key comes from a command is still listed but its catalog is not re-fetched. Only `omp models refresh` runs those commands.

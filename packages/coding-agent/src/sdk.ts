@@ -84,6 +84,7 @@ import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/accoun
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import { usableProviderRegistrations } from "./config/provider-trial";
+import { assertSessionModel, sessionModelRegistry, withSessionModelLock } from "./config/session-model-lock";
 import {
 	disabledProviderIds,
 	formatModelString,
@@ -2294,7 +2295,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		: options.modelPattern?.trim()
 			? [options.modelPattern.trim()]
 			: [];
-	const hasExplicitModel = options.model !== undefined || deferredModelPatterns.length > 0;
+	let hasExplicitModel = options.model !== undefined || deferredModelPatterns.length > 0;
 	const hydrateStartupModelCaches =
 		options.hydrateStartupModelCaches ?? modelRegistry.createStartupModelCacheHydrator();
 	const startStartupModelCacheHydration = (providers?: ReadonlySet<string>) => {
@@ -2557,12 +2558,29 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	}
 	// From here on the session resolves every key through its pools; see
 	// SessionAccountPoolScope. A startup failure leaves no session to lift them.
+	if (!bindsProcessState) modelRegistry = modelRegistry.forSessionAgent?.() ?? modelRegistry;
+	const inheritedLock = bindsProcessState ? undefined : modelRegistry.sessionModelLock;
+	const readModelLock = inheritedLock ?? (() => sessionManager.getHeader()?.modelLock);
+	if (!inheritedLock || options.oauthAccountPools) modelRegistry = modelRegistry.modelLockSource ?? modelRegistry;
 	const accountPoolScope = options.oauthAccountPools
 		? new SessionAccountPoolScope(modelRegistry.authStorage, options.oauthAccountPools, providerSessionId)
 		: undefined;
 	if (accountPoolScope) {
 		modelRegistry = accountPoolScope.registry(modelRegistry);
 		startupCleanup.defer(() => accountPoolScope.release());
+	}
+	if (!modelRegistry.sessionModelLock) {
+		modelRegistry = inheritedLock
+			? withSessionModelLock(modelRegistry, inheritedLock)
+			: sessionModelRegistry(modelRegistry, sessionManager);
+	}
+	const startupLock = readModelLock();
+	if (startupLock !== undefined) {
+		// Treat it as the sole exact saved selector. Keep extension/discovery retries, never role or CLI fallback.
+		hasExplicitModel = false;
+		deferredModelPatterns.length = 0;
+		prewalk = undefined;
+		deferredPrewalk = undefined;
 	}
 	const forkCacheShapeChanged =
 		options.model !== undefined ||
@@ -2634,15 +2652,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Saved model selectors use exact provider lookup, unlike configured model
 	// patterns, which can also be raw aggregator IDs or resolve through aliases.
 	const sessionModelStrings =
-		!hasExplicitModel && hasExistingSession
-			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
-			: [];
+		startupLock !== undefined
+			? [startupLock]
+			: !hasExplicitModel && hasExistingSession
+				? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
+				: [];
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
 	const hasModelScope = cfgEnabledModels.get(settings).length > 0;
 	const defaultSelector =
 		!hasExplicitModel && !hasModelScope ? getStartupModelRoleSelector(defaultRoleValue, settings) : undefined;
-	if (options.model) {
+	if (options.model && startupLock === undefined) {
 		if (startupProviderHydration) await startupProviderHydration;
 	} else if (hasModelScope || hasExplicitModel || fullStartupModelCaches) {
 		await hydrateFullStartupModelCaches();
@@ -2672,7 +2692,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		explicitThinkingLevel: false,
 		warning: undefined,
 	};
-	if (!hasExplicitModel && defaultRoleValue && defaultRoleValue.trim() !== "default") {
+	if (startupLock === undefined && !hasExplicitModel && defaultRoleValue && defaultRoleValue.trim() !== "default") {
 		const scoped = defaultSelector
 			? await tryResolveStartupModelRole(
 					defaultSelector,
@@ -2698,7 +2718,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			);
 		}
 	}
-	let model = options.model;
+	let model = startupLock === undefined ? options.model : undefined;
 	let modelFallbackMessage: string | undefined;
 	let initialRetryFallback: InitialRetryFallbackState | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
@@ -3035,6 +3055,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		};
 		const toolSession: ToolSession = {
+			get spotlight() {
+				return readModelLock() ? undefined : spotlightExperiment;
+			},
 			get cwd() {
 				return sessionManager.getCwd();
 			},
@@ -3284,8 +3307,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const spotlightExperiment =
 			options.bindProcessState === false
 				? undefined
-				: startSpotlightExperiment(settings, sessionManager, () => toolSession.getActiveModel?.()?.provider);
-		if (spotlightExperiment) toolSession.spotlight = spotlightExperiment;
+				: startSpotlightExperiment(
+						settings,
+						sessionManager,
+						() => toolSession.getActiveModel?.()?.provider,
+						readModelLock,
+					);
+
 		let browserPrelude: EvalPreludeDefinition | undefined;
 		let computerPrelude: EvalPreludeDefinition | undefined;
 		let ratchetPrelude: EvalPreludeDefinition | undefined;
@@ -3808,6 +3836,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					restoreSessionModel();
 				}
 			}
+		}
+		if (startupLock !== undefined && (!model || formatModelStringWithRouting(model) !== startupLock)) {
+			throw new Error(`Locked session model ${startupLock} is unavailable. Restore its provider or credentials.`);
 		}
 		// Exhaust persisted candidates (including configured and extension discovery)
 		// before permitting a settings-default or first-available substitution.
@@ -4375,6 +4406,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Startup and live model selection share the transcript policy used by recall and retention.
 		sessionManager.setModelMemoryPolicy(() => {
+			// Hindsight and Mnemopi can call their own extraction or embedding models.
+			const backend = cfgMemoryBackend.get(settings);
+			if ((backend === "hindsight" || backend === "mnemopi") && readModelLock()) return true;
 			const activeModel = agent ? agent.state.model : model;
 			return (
 				activeModel !== undefined && cfgMemoryDisabledModels.get(settings).includes(formatModelString(activeModel))
@@ -5739,7 +5773,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
 						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
 						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-						disableServerSideFallback: options.disableServerSideFallback,
+						get disableServerSideFallback() {
+							return options.disableServerSideFallback || readModelLock() !== undefined;
+						},
 					}),
 					currentCostGate,
 				),
@@ -5752,6 +5788,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// sessions in one process each keep their own policy.
 		const secretWireNumbers = new SecretWireNumbers();
 		const settingsAwareStreamFn: StreamFn = (streamModel, context, streamOptions) => {
+			assertSessionModel(modelRegistry, streamModel);
 			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
 				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
 			}

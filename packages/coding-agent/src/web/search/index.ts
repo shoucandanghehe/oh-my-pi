@@ -11,11 +11,12 @@ import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsa
 import type { FileTouchingTool } from "../../tools/earlier-calls";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { formatAge, formatCount, prompt, truncate } from "@oh-my-pi/pi-utils";
+import { formatAge, formatCount, prompt, truncate, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { ModelRegistry } from "../../config/model-registry";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
 import { roleCandidatePool } from "../../config/model-roles";
+import { assertSessionModel, sessionModelFetch } from "../../config/session-model-lock";
 import { settings, type Settings } from "../../config/settings";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
@@ -329,6 +330,11 @@ async function executeSearch(
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
 	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
+	const locked = modelRegistry.sessionModelLock?.();
+	if (locked && !pool.length)
+		return searchError(
+			`Session model ${locked} does not support hosted web search. Use /model unlock to enable other search models.`,
+		);
 	const selector = options.model || undefined;
 	// A CLI `model` selector wins over `provider`. The argument is honored only while the user opted
 	// in; otherwise (or for `auto`) the whole configured chain runs.
@@ -340,10 +346,12 @@ async function executeSearch(
 			? params.provider
 			: undefined;
 	// A pinned request names its backend; the X/HN chain reorders do not apply.
-	const pinned = selector !== undefined || family !== undefined;
+	const pinned = !!locked || selector !== undefined || family !== undefined;
 	const offline = cfgOffline.get(activeSettings);
 	let candidates: RoleChainCandidate[];
-	if (selector) {
+	if (locked) {
+		candidates = pool.map(model => ({ model, explicit: true }));
+	} else if (selector) {
 		const resolved = resolveModelRoleValue(selector, pool, { settings: activeSettings });
 		candidates = resolved.model
 			? [{ model: resolved.model, explicit: true, thinkingLevel: resolved.thinkingLevel }]
@@ -457,8 +465,10 @@ async function executeSearch(
 			availableProviderCount++;
 			lastProvider = provider;
 
+			assertSessionModel(modelRegistry, model);
 			const sentAt = Date.now();
 			const searchParams: SearchParams = {
+				fetch: sessionModelFetch(modelRegistry, model, wrapFetchForExtraCa(fetch)),
 				query: params.query,
 				parsedQuery,
 				limit: params.limit,

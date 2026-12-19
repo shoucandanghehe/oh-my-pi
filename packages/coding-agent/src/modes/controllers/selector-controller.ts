@@ -1023,6 +1023,17 @@ export class SelectorController {
 		);
 	}
 
+	async #toggleModelLock(done: () => void): Promise<void> {
+		const session = this.ctx.session;
+		try {
+			const message = await session.setModelLocked(!session.modelLock);
+			this.ctx.showStatus(message, feedback.state);
+			done();
+		} catch (error) {
+			this.ctx.showError(errorMessage(error));
+		}
+	}
+
 	/**
 	 * Compact session-only model picker (alt+p / `/switch`): a floating
 	 * bottom-anchored overlay over the transcript. The current model is
@@ -1092,6 +1103,8 @@ export class SelectorController {
 		);
 		const size = this.ctx.shell.size;
 		const callbacks: ModelPickerProps["callbacks"] = {
+			onToggleModelLock:
+				targets || this.ctx.focusedAgentId ? undefined : () => queuePick("lock", () => this.#toggleModelLock(done)),
 			onPick: (model, selector, { thinkingLevel, speed }) =>
 				queuePick(`model:${selector}:${thinkingLevel ?? ""}:${speed ?? ""}`, async isLatest => {
 					if (targets) {
@@ -1233,6 +1246,7 @@ export class SelectorController {
 			return info.tag ?? info.name;
 		};
 		const callbacks: ModelHubProps["callbacks"] = {
+			onToggleModelLock: () => void this.#toggleModelLock(done),
 			onAssign: async (model, role, thinkingLevel, selector, scope?: ModelRoleSelectionScope) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
 				const configuredStorage = source.modelRoleStorage;

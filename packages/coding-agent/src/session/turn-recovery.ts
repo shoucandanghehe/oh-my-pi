@@ -2442,6 +2442,7 @@ export class TurnRecovery {
 
 	#canRestorePrimary(active: ActiveRetryFallbackState): boolean {
 		return (
+			!this.#host.modelRegistry.sessionModelLock?.() &&
 			!active.pinned &&
 			getRetryFallbackRevertPolicy(this.#host.settings) === "cooldown-expiry" &&
 			(active.usageResetAt === undefined ||

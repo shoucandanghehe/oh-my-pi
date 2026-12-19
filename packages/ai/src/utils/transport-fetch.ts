@@ -75,7 +75,16 @@ export function transportFetch(
 	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
-	if (given?.[TRANSPORT_FETCH]) return given;
+	if (given?.[TRANSPORT_FETCH]) {
+		if (!beforeDispatch) return given;
+		const checked: TransportFetch = async (input, init) => {
+			beforeDispatch();
+			return given(input, init);
+		};
+		checked[TRANSPORT_FETCH] = true;
+		if (given.preconnect) checked.preconnect = given.preconnect;
+		return checked;
+	}
 	const direct =
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);

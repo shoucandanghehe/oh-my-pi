@@ -2194,7 +2194,7 @@ export function buildParams(
 		applyOpenAIGatewayRouting(params, model.compat);
 	}
 
-	applyOpenAIExtraBody(params, options?.extraBody);
+	applyOpenAIExtraBody(params, options?.extraBody, { modelLocked: options?.modelLocked });
 	applyOpenAIResponsesPromptCachePolicy(params, model, options, cacheHeadItem);
 
 	let trailingScaffoldingItems = 0;

@@ -7,7 +7,7 @@ import type {
 	OAuthRefreshReason,
 	OAuthRequestIdentity,
 } from "./auth/types";
-import type { ServiceTier } from "./types";
+import type { Model, ServiceTier } from "./types";
 import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError, isRevokedOAuthBearerError } from "./error/auth-classify";
 import { isAccountPolicyError, isUsageLimit } from "./error/flags";
@@ -81,7 +81,11 @@ export interface ResolvedApiKey {
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;
 
-export type ApiKeyResolver = (ctx: ApiKeyResolveContext) => Promise<ApiKeyResolution> | ApiKeyResolution;
+export interface ApiKeyResolver {
+	(ctx: ApiKeyResolveContext): Promise<ApiKeyResolution> | ApiKeyResolution;
+	/** Check a session-scoped request's model; true forbids provider-side fallback as well. */
+	modelLocked?(model: Model): boolean;
+}
 
 /**
  * Stamp `serviceTier` on every resolve of `key`, so the credential a request
@@ -94,7 +98,9 @@ export function withRequestServiceTier(
 	serviceTier: ServiceTier | undefined,
 ): ApiKey | undefined {
 	if (!isApiKeyResolver(key) || serviceTier === undefined) return key;
-	return ctx => key({ ...ctx, serviceTier });
+	const scoped: ApiKeyResolver = ctx => key({ ...ctx, serviceTier });
+	if (key.modelLocked) scoped.modelLocked = key.modelLocked;
+	return scoped;
 }
 
 /** Tag on an assistant message's `disabledFeatures` when the serving credential did not offer the requested service tier. */
@@ -225,13 +231,15 @@ export async function resolveApiKeyOnce(
  */
 export function seedApiKeyResolver(seed: ApiKeyResolution, resolver: ApiKeyResolver): ApiKeyResolver {
 	let seedPending = resolvedApiKeyBearer(seed) !== undefined;
-	return ctx => {
+	const seeded: ApiKeyResolver = ctx => {
 		if (seedPending && ctx.error === undefined) {
 			seedPending = false;
 			return seed;
 		}
 		return resolver(ctx);
 	};
+	if (resolver.modelLocked) seeded.modelLocked = resolver.modelLocked;
+	return seeded;
 }
 
 // Re-exported from the error module (its new home); see error/auth-classify.ts.

@@ -25,6 +25,7 @@ import {
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { lockedSessionModel } from "../config/session-model-lock";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
@@ -1544,6 +1545,8 @@ async function resolveMemoryModel(options: {
 	fallbackRole: string;
 }): Promise<Model | undefined> {
 	const { modelRegistry, session, fallbackRole } = options;
+	const locked = lockedSessionModel(modelRegistry);
+	if (locked) return locked;
 	const provider = session.model?.provider;
 	const offline = cfgOffline.get(session.settings);
 	if (offline && !provider) return undefined;

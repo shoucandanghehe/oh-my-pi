@@ -190,6 +190,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { assertSessionModel, lockedSessionModel, sessionModelRegistry } from "../config/session-model-lock";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
@@ -1827,6 +1828,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Creation-time permission for switchSession to keep the current model when a target's saved model is unrestorable. */
 	readonly #allowSessionModelFallback: boolean;
 	readonly #disableModelFallback: boolean;
+	/** Rebind an ordinary child as Main locks/unlocks. Exact per-call workers may never switch. */
+	readonly #followsModelLock: boolean;
 	/** Creation-time: false when the extension UI context cannot reach a human (ACP without form elicitation). */
 	readonly #interactivePrompts: boolean;
 	/** Asks whether tool calls the model writes as text may run. */
@@ -2846,6 +2849,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Arm prewalk outside the normal startup path so an explicit slash command starts immediately.
 	 */
 	armPrewalk(target: Model, thinkingLevel?: ConfiguredThinkingLevel): boolean {
+		assertSessionModel(this.#modelRegistry, target);
 		return this.#prewalk.arm(target, thinkingLevel);
 	}
 
@@ -2870,6 +2874,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		target: Model,
 		targetThinkingLevel: ConfiguredThinkingLevel | undefined,
 	): Promise<PrewalkRestartResult> {
+		assertSessionModel(this.#modelRegistry, source);
+		assertSessionModel(this.#modelRegistry, target);
 		return this.#prewalk.restart(source, sourceThinkingLevel, target, targetThinkingLevel);
 	}
 
@@ -2935,9 +2941,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.restrictToolNames = config.restrictToolNames === true;
 		this.allowRestrictedExtensionTools = this.restrictToolNames && config.allowRestrictedExtensionTools === true;
 		this.memoryEnabled = config.memoryEnabled ?? true;
-		this.#modelRegistry = config.modelRegistry;
+		this.#modelRegistry = config.modelRegistry.sessionModelLock
+			? config.modelRegistry
+			: sessionModelRegistry(config.modelRegistry, this.sessionManager);
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
+		this.#followsModelLock = config.agentKind === "sub" && !this.#disableModelFallback;
 		this.#interactivePrompts = config.interactivePrompts !== false;
 		this.textToolCallConsent = new TextToolCallConsent({
 			settings: this.settings,
@@ -3222,7 +3231,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
-			modelFallbackDisabled: () => this.#disableModelFallback,
+			modelFallbackDisabled: () => this.#disableModelFallback || this.modelLock !== undefined,
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
@@ -3280,6 +3289,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
+			if (this.#followsModelLock) await this.#models.syncInheritedModelLock();
+			if (this.model) assertSessionModel(this.#modelRegistry, this.model);
 			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 			if (this.#usagePreflightReadyForNextModelCall) {
 				const checkedModel = this.#usagePreflightReadyModel;
@@ -3341,7 +3352,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		this.#persistentThinking = config.persistentThinking;
 		this.#createIsolatedTransformProviderContext = config.createAdvisorTransformProviderContext;
-		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
+		const sideStream = config.sideStreamFn ?? streamSimple;
+		this.#sideStreamFn = (model, context, options) => {
+			const locked = assertSessionModel(this.#modelRegistry, model);
+			return sideStream(model, context, locked ? { ...options, fallbacks: undefined } : options);
+		};
 		this.#sideTools = config.sideTools;
 		this.#sideToolContext = config.sideGetToolContext;
 		this.#onPayload = config.onPayload;
@@ -3937,7 +3952,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
-			modelFallbackDisabled: () => this.#disableModelFallback,
+			modelFallbackDisabled: () => this.#disableModelFallback || this.modelLock !== undefined,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			isStreaming: () => this.isStreaming,
 			isSessionTransitioning: () => this.isSessionTransitioning,
@@ -4284,6 +4299,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Resolves a prewalk target selector like `--prewalk-into`: role aliases, scoped models, match preferences. */
 	#resolvePrewalkTarget(selector: string): Prewalk | string {
+		if (this.modelLock) return `the session model is locked to ${this.modelLock}`;
 		const scoped = this.scopedModels.map(entry => entry.model);
 		const resolved = resolveCliModel({
 			cliModel: selector,
@@ -6439,7 +6455,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Spawning tool calls are streaming: boot a subagent worker they will need while their arguments stream.
 		const expectedSpawns =
 			event.type === "message_update" ? this.#spawnSignal?.observe(event.assistantMessageEvent) : undefined;
-		if (expectedSpawns) prewarmSubagentWorker(this.settings, this.#modelRegistry, expectedSpawns);
+		if (expectedSpawns)
+			prewarmSubagentWorker(
+				this.settings,
+				this.#modelRegistry.forSessionAgent?.() ?? this.#modelRegistry,
+				expectedSpawns,
+			);
 		// Title the session once the reply to its latest eligible message starts
 		// a non-thinking block, synchronously: a title fork snapshots the streaming
 		// reply before its first await.
@@ -10310,6 +10331,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	get modelLock(): string | undefined {
+		return this.#modelRegistry.sessionModelLock?.();
+	}
+
+	/** A lock follows the conversation, including requests made by its live children. */
+	async setModelLocked(locked: boolean): Promise<string> {
+		const queued = this.#enterSessionTransition(() => this.setModelLocked(locked));
+		if (queued) return queued;
+		if (this.#agentKind !== "main") throw new Error("Only Main can change the session model lock.");
+		if (locked && !this.model) throw new Error("Select a model before locking this session.");
+		const selector = locked && this.model ? formatModelStringWithRouting(this.model) : undefined;
+		if (this.modelLock !== selector) {
+			this.#assertIdleForSnapshot("change the session model lock");
+			using _transition = this.#beginSessionTransition();
+			await this.sessionManager.setModelLock(selector);
+			await this.#memory.syncMemoryPolicy();
+			if (locked) {
+				this.#prewalk.disarm();
+				this.#prewalk.releaseHandoff();
+				this.#recovery.clearActiveRetryFallback();
+			}
+			this.#advisors.reconcileModelRoles();
+			this.#emit({ type: "model_changed" });
+			await this.reconcileBuiltinTools();
+		}
+		return selector === undefined
+			? "Session model unlocked."
+			: `Session locked to ${selector}. Features requiring other models are paused until /model unlock.`;
+	}
+
 	/** Applies the user-controlled memory policy at a boundary between turns. */
 	async setMemoryDisabled(disabled: boolean): Promise<void> {
 		const queued = this.#enterSessionTransition(() => this.setMemoryDisabled(disabled));
@@ -10536,6 +10587,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Spotlight, Stencil auth is configured, and the account is not denied).
 	 */
 	isSpotlightCompactionAvailable(): boolean {
+		if (this.modelLock) return false;
 		return (
 			spotlightSessionAccess(this.settings, this.#modelRegistry.authStorage, this.model?.provider) !== "unavailable"
 		);
@@ -10546,6 +10598,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * account. An account not known yet gets one background probe whose answer settles it for the next ask.
 	 */
 	offersSpotlightCompaction(): boolean {
+		if (this.modelLock) return false;
 		const access = spotlightSessionAccess(this.settings, this.#modelRegistry.authStorage, this.model?.provider);
 		if (access === "unknown") this.#maintenance.probeSpotlightAccess();
 		return access === "granted";
@@ -11749,6 +11802,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (options?.throwOnDrop) throw new PromptDroppedError();
 					return true;
 				}
+				if (this.#followsModelLock) await this.#models.syncInheritedModelLock();
 				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, pausedMarkerId);
 			} finally {
 				release?.(outcome.sessionClaimed);
@@ -12833,6 +12887,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resetPromptMaintenanceState();
 			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 
+			// A child can reach this path directly through recovery, or after Main locked during setup.
+			if (this.#followsModelLock) await this.#models.syncInheritedModelLock();
 			// Validate model
 			const model = this.model;
 			if (!model) {
@@ -17377,6 +17433,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		model: Model | undefined,
 		options?: { restoringSession: boolean; commit?: boolean },
 	): Promise<void> {
+		if (model) assertSessionModel(this.#modelRegistry, model);
 		const currentModel = this.model;
 		if (!currentModel && !model) return;
 		const isChanging = !routedModelsAreEqual(currentModel, model);
@@ -18307,6 +18364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		using _writer = this.#independentMoveWriter.enter();
+		if (this.#followsModelLock) await this.#models.syncInheritedModelLock();
 		const model = this.model;
 		if (!model) {
 			throw new Error("No active model on session");
@@ -18682,7 +18740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const sideModel =
 					savedModels[0] === `${model.provider}/${model.id}`
 						? model
-						: await this.#resolveSessionModel(savedModels);
+						: ((await this.#resolveSessionModel(savedModels)) ?? lockedSessionModel(this.#modelRegistry));
 				if (!sideModel) throw new Error(`Could not restore model ${savedModels[0]}`);
 				const hasSavedThinking = sessionManager.getBranch().some(entry => entry.type === "thinking_level_change");
 				const thinkingLevel = hasSavedThinking
@@ -19224,6 +19282,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.getLastModelChangeRole(),
 			);
 			let targetModel = explicitModel;
+			if (this.modelLock !== undefined) {
+				targetModel = await this.#resolveSessionModel([this.modelLock]);
+				if (!targetModel) throw new Error(`Could not restore locked session model ${this.modelLock}`);
+				assertSessionModel(this.#modelRegistry, targetModel);
+			}
 			let modelFallbackWarning: string | undefined;
 			const restoreSavedModel = !targetModel && !options?.keepModel && targetModelStrings.length > 0;
 			if (restoreSavedModel) {
@@ -19682,6 +19745,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					await this.sessionManager.newSession({
 						parentSession: previousSessionFile,
 						forkTrigger: options.trigger,
+						modelLock: this.modelLock,
 						providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(
 							this.sessionManager.getHeader() ?? undefined,
 						),

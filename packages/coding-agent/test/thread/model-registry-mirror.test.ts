@@ -9,6 +9,7 @@ import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "../../src/config/model-registry";
+import { withSessionModelLock } from "../../src/config/session-model-lock";
 import { authService, prewarmModelRegistryMirror } from "../../src/thread/services/auth";
 import { type FetchSeen, scriptedFetch } from "../fixtures/model-registry-mirror-fetch";
 import type { MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
@@ -184,6 +185,18 @@ describe("worker model registry mirror", () => {
 		removeSyncWithRetries(dir);
 	});
 
+	it("keeps the worker's live session lock isolated from another view of the same registry", async () => {
+		registry.registerProvider(PROVIDER, runtimeConfig({ apiKeys: [], aborted: false }), SOURCE);
+		let selector: string | undefined;
+		const session = withSessionModelLock(registry, () => selector);
+		expect(await probe.available(session, PROVIDER, "hold-model")).toBe(true);
+		selector = `${PROVIDER}/runtime-model`;
+		expect(await probe.available(session, PROVIDER, "hold-model")).toBe(false);
+		expect(await probe.available(session, PROVIDER, "runtime-model")).toBe(true);
+		expect(await probe.available(registry, PROVIDER, "hold-model")).toBe(true);
+		selector = undefined;
+		expect(await probe.available(session, PROVIDER, "hold-model")).toBe(true);
+	});
 	it("answers the model-switch auth pre-flight for a provider keyed on main", async () => {
 		authStorage.keys.setRuntime("openai", "sk-main-runtime");
 		expect(registry.hasConfiguredAuth(registry.find("openai", "gpt-4o-mini")!)).toBe(true);

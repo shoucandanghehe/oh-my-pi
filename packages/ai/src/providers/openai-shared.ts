@@ -18,6 +18,7 @@ import type {
 import { parseAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
 import { parseOtariCredential } from "@oh-my-pi/pi-catalog/wire/otari";
 import { resolveXiaomiRequestBaseUrl } from "../registry/oauth/xiaomi";
+import { guardLockedRoute } from "../utils/locked-route";
 import {
 	COREWEAVE_PROJECT_HEADER,
 	coreWeaveProjectHeaders,
@@ -962,6 +963,7 @@ export function applyVercelResponsesCacheControls(
 }
 
 export interface OpenAIExtraBodyOptions {
+	modelLocked?: boolean;
 	/**
 	 * Fireworks rejects DeepSeek-style `thinking` toggles alongside OpenAI-style
 	 * `reasoning_effort`; drop `thinking` when the effort field carries the level.
@@ -983,7 +985,9 @@ export function applyOpenAIExtraBody<P extends object>(
 ): void {
 	if (!extraBody) return;
 	const encodedVeniceParameters = params.venice_parameters;
+	const verify = options?.modelLocked ? guardLockedRoute(params) : undefined;
 	Object.assign(params, extraBody);
+	verify?.(params);
 	if (encodedVeniceParameters?.disable_thinking === true) {
 		const configuredVeniceParameters = extraBody.venice_parameters;
 		params.venice_parameters = {

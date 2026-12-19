@@ -19,6 +19,7 @@ import {
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import { assertSessionModel } from "../config/session-model-lock";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
 import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
@@ -327,7 +328,7 @@ async function siteReaderOptions(url: string, { session, signal, timeout }: Rend
 		);
 		for (const name in x.headers) siteSettings.push({ key: `x.header.${name}`, value: x.headers[name] });
 	}
-	return { siteCredentials, siteSettings };
+	return { siteCredentials, siteSettings, beforeRequest: x?.beforeRequest };
 }
 
 /**
@@ -361,7 +362,14 @@ async function resolveXReader(url: string, session: ToolSession, signal: AbortSi
 				? model.baseUrl
 				: (resolveXaiBaseUrl(model.provider, model.baseUrl, token) ?? model.baseUrl);
 			const headers = (await modelRegistry.resolveModelHeaders(model, signal)) ?? {};
-			return { token, model: model.id, provider: model.provider, baseUrl, headers };
+			return {
+				token,
+				model: model.id,
+				provider: model.provider,
+				baseUrl,
+				headers,
+				beforeRequest: () => assertSessionModel(modelRegistry, model),
+			};
 		} catch {
 			if (signal?.aborted) throw new ToolAbortError();
 		}
