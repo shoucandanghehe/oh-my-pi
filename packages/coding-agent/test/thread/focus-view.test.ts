@@ -42,6 +42,7 @@ import { Composer } from "../../src/ui/composer/composer";
 import { statusSegs } from "../../src/ui/status/status-line";
 import type { FocusProbe, FocusProbeGlobals } from "../fixtures/focus-view-worker";
 import { nodeText } from "../helpers/btw-ui";
+import { findKind } from "../helpers/overlay-terminal";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 import { mirrorOf as mirrorOfSession, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -307,11 +308,26 @@ describe("focused view of a worker-homed agent session", () => {
 		await waitFor(() => worker.getPresentation().statuses.size > 0, 2000);
 		expect(dock()).toContain("W1 extension widget");
 		expect(dock()).toContain("W1 extension status");
+		const shimmer = () =>
+			pane.surface
+				.dock()
+				.map(node => findKind(node, "shimmer"))
+				.find(Boolean);
+		expect(nodeText(shimmer())).toContain("W1 live my draft");
+		term.feed("owner:next");
+		term.feed("\r");
+		await waitFor(() => nodeText(shimmer()).includes("W1 live next"));
+		term.feed("owner:final");
+		term.feed("\r");
+		await waitFor(() => dock().includes("W1 final rate"));
+		expect(shimmer()).toBeUndefined();
+		expect(dock()).not.toContain("plain meter");
 		term.feed("owner:clear");
 		term.feed("\r");
 		await waitFor(async () => (await probe.report("W1")).userTexts.includes("W1 handled clear"));
 		await waitFor(() => worker.getPresentation().statuses.size === 0, 2000);
 		expect(dock()).not.toContain("W1 extension widget");
+		expect(dock()).not.toContain("W1 final rate");
 		expect(dock()).not.toContain("W1 extension status");
 	});
 

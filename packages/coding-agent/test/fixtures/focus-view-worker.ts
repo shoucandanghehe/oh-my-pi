@@ -220,6 +220,13 @@ const probe: FocusProbe = {
 					ctx.ui.setWidget("worker-widget", draft === "clear" ? undefined : [`${id} extension widget`], {
 						placement: "belowEditor",
 					});
+					ctx.ui.setWidget("worker-meter", draft === "clear" ? undefined : ["plain meter"], {
+						placement: "belowEditor",
+						paneView:
+							draft === "final"
+								? { kind: "text", spans: [{ t: `${id} final rate`, s: "success" }] }
+								: { kind: "shimmer", text: `${id} live ${draft}`, prefix: [{ t: "Rate" }] },
+					});
 					return { text: `${id} handled ${draft}` };
 				});
 			},

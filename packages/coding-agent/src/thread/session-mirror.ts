@@ -42,6 +42,7 @@ import type { OverlayLayers, Settings } from "../config/settings";
 import type {
 	CompactOptions,
 	ContextUsage,
+	ExtensionWidgetOptions,
 	InputEventResult,
 	WidgetPlacement,
 } from "../extensibility/extensions/types";
@@ -359,11 +360,12 @@ export interface SessionQueuedEntry {
 	readonly claimed: boolean;
 }
 
-/** Worker widgets can cross the link as text; factories stay on their executing thread. */
+/** Text widgets and their display data cross the link; factories stay on their executing thread. */
 export interface SessionExtensionPresentation {
 	readonly widgets: readonly {
 		readonly key: string;
 		readonly placement: WidgetPlacement;
+		readonly paneView?: ExtensionWidgetOptions["paneView"];
 		readonly content: readonly string[];
 	}[];
 	readonly statuses: readonly (readonly [string, string])[];

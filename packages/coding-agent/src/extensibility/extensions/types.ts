@@ -40,6 +40,7 @@ export {
 	type TranscriptPresentation,
 	type TranscriptPresenter,
 } from "./render-types";
+import type { TspShimmerProps, TspSpan } from "@oh-my-pi/pi-wire";
 import type { type as ArkType } from "@oh-my-pi/omptype";
 import type * as TypeBox from "@oh-my-pi/omptype/typebox";
 import type * as zod from "@oh-my-pi/omptype/zod";
@@ -319,6 +320,17 @@ export type WidgetPlacement = "aboveEditor" | "belowEditor";
 
 export interface ExtensionWidgetOptions {
 	placement?: WidgetPlacement;
+	/** Rich pane rendering for a text widget. Republish with setWidget when the data changes.
+	 * Plain lines remain available to hosts that do not render panes. */
+	paneView?:
+		| { kind: "text"; role?: string; spans: readonly TspSpan[] }
+		| {
+				kind: "shimmer";
+				role?: string;
+				text: string;
+				palette?: TspShimmerProps["palette"];
+				prefix?: readonly TspSpan[];
+		  };
 }
 
 /** An open `ExtensionUIContext.custom()` overlay. */

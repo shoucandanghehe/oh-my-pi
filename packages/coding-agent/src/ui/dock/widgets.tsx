@@ -202,7 +202,19 @@ export function PaneExtensionWidgets(props: {
 	return (
 		<col>
 			<For each={widgets}>
-				{({ key, content }) => {
+				{({ key, content, paneView }) => {
+					if (paneView?.kind === "text") return <text role={paneView.role} spans={paneView.spans} />;
+					if (paneView?.kind === "shimmer") {
+						const shimmer = <shimmer role={paneView.role} text={paneView.text} palette={paneView.palette} />;
+						return paneView.prefix ? (
+							<row gap="sm" align="baseline">
+								<text spans={paneView.prefix} />
+								{shimmer}
+							</row>
+						) : (
+							shimmer
+						);
+					}
 					if (typeof content !== "function") return <Widget content={content} />;
 					const revision = signal(0);
 					const host: ExtensionUiHost = {

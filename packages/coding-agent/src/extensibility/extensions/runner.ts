@@ -676,6 +676,7 @@ export class ExtensionRunner implements ExtensionPresentationSource {
 				const widget: ExtensionWidget = {
 					key,
 					placement,
+					paneView: options?.paneView,
 					content: typeof content === "function" ? content : [...content],
 				};
 				next =
