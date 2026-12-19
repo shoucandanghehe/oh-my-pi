@@ -8,7 +8,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { type ImageGenParams, imageGenTool } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
+import { createImageGenTool, type ImageGenParams, imageGenTool } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { hasFsCode, removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -99,7 +99,7 @@ function hostedResponse(): Response {
 }
 
 async function generate(ctx: CustomToolContext, params: Partial<ImageGenParams> = {}) {
-	const result = await imageGenTool.execute("image-gen", { subject: "a lighthouse", ...params }, undefined, ctx);
+	const result = await imageGenTool.execute("image-gen", { prompt: "a lighthouse", ...params }, undefined, ctx);
 	generatedImagePaths.push(...(result.details?.imagePaths ?? []));
 	return result;
 }
@@ -148,7 +148,7 @@ function codexClient(respond: () => Response) {
 	return imageClient({ models: [codexImage, codexCarrier], settings: imageRole(codexImage) }, respond);
 }
 
-const input = [{ data: PNG_DATA, mime_type: "image/png" }];
+const input = [`data:image/png;base64,${PNG_DATA}`];
 
 describe("imageGenTool catalog routing", () => {
 	afterEach(() => vi.restoreAllMocks());
@@ -207,24 +207,16 @@ describe("imageGenTool catalog routing", () => {
 		expect(requests.map(req => req.url)).toEqual(["https://openrouter.example/v1/images"]);
 	});
 
-	it("advances after provider HTTP failures and aggregates an exhausted chain", async () => {
-		const opts = { models: [first, second], settings: imageRole(first, second) };
-		const succeeded = imageClient(opts, index =>
-			index === 0 ? new Response("first failed", { status: 503 }) : imageResponse(),
-		);
-		expect((await succeeded.run()).details?.model).toBe("second-image");
-
+	it("surfaces a bounded provider error without sending references to a different model", async () => {
 		const gatewayPage = `<!DOCTYPE html><body>${"<p>Bad gateway</p>\n".repeat(500)}</body>`;
-		const failed = imageClient(opts, index =>
-			index === 0
-				? Response.json({ error: { message: "Duplicate parameter: 'image'." } }, { status: 400 })
-				: new Response(gatewayPage, { status: 502 }),
+		const { run, requests } = imageClient(
+			{ models: [first, second], settings: imageRole(first, second) },
+			() => new Response(gatewayPage, { status: 502 }),
 		);
-		const error = await failed.run().catch((cause: unknown) => cause);
-		if (!(error instanceof AggregateError)) throw new Error("Expected an exhausted image chain");
-		expect(error.errors).toHaveLength(2);
-		expect(error.message).toContain("deepinfra/first-image image request failed (400): Duplicate parameter: 'image'");
-		expect(error.message).toContain("openrouter/second-image image request failed (502)");
+		const error = await run({ input }).catch((cause: unknown) => cause);
+		if (!(error instanceof Error)) throw new Error("Expected an image error");
+		expect(requests).toHaveLength(1);
+		expect(error.message).toContain("deepinfra/first-image image request failed (502)");
 		expect(error.message).not.toContain("\n");
 		expect(error.message.length).toBeLessThan(gatewayPage.length / 4);
 	});
@@ -273,15 +265,238 @@ describe("imageGenTool catalog routing", () => {
 		expect(result.details?.imagePaths).toHaveLength(1);
 	});
 
-	it("uses the selected Gemini catalog id and base URL", async () => {
-		const model = catalogModel("google", "gemini-selected-image", "google-generative-ai");
-		const { run, requests } = imageClient({ models: [model], settings: imageRole(model) }, () =>
+	it("routes Gemini via the configured request id while keeping resolution and composition separate", async () => {
+		const temp = TempDir.createSync("image-vertex-");
+		const auth = createInMemoryAuthStorage();
+		try {
+			const model = "gemini-nano-banana-3";
+			const settings = Settings.isolated({ modelRoles: { image: `google/${model}` } });
+			const config = temp.join("models.yml");
+			await Bun.write(
+				config,
+				JSON.stringify({
+					providers: {
+						google: {
+							api: "google-generative-ai",
+							baseUrl: "https://proxy.example/v1beta",
+							apiKey: "proxy-key",
+							modelOverrides: { [model]: { requestModelId: `vertex/${model}` } },
+						},
+					},
+				}),
+			);
+			const jpeg = (await new Bun.Image(Buffer.from(REAL_PNG_DATA, "base64")).jpeg().bytes()).toBase64();
+			const { ctx, requests, run } = imageClient({ models: [], settings }, () =>
+				Response.json({
+					candidates: [{ content: { parts: [{ inlineData: { data: jpeg, mimeType: "image/jpeg" } }] } }],
+				}),
+			);
+			ctx.sessionManager = SessionManager.inMemory(temp.path());
+			ctx.modelRegistry = new ModelRegistry(auth, config, { settings });
+			const list = await imageGenTool.execute("models", { models: true }, undefined, ctx);
+			const info = await imageGenTool.execute("info", { info: model }, undefined, ctx);
+			expect(list.content[0]).toMatchObject({ text: expect.stringContaining(`google/${model} (default)`) });
+			expect(info.content[0]).toMatchObject({ text: expect.stringContaining(`vertex/${model}`) });
+			await expect(run({ size: "2048x1152" })).rejects.toThrow("resolution tier");
+			expect(requests).toHaveLength(0);
+			const result = await run({ size: "4k", aspect_ratio: "16:9", output: "poster.png" });
+			expect(result.details?.model).toBe(model);
+			expect(result.details?.imagePaths).toEqual([temp.join("poster.jpg")]);
+			expect((await Bun.file(temp.join("poster.jpg")).bytes()).toBase64()).toBe(jpeg);
+			expect(await Bun.file(temp.join("poster.png")).exists()).toBe(false);
+			expect(requests[0]?.url).toBe(
+				"https://proxy.example/v1beta/models/vertex%2Fgemini-nano-banana-3:generateContent",
+			);
+			expect(requests[0]?.body).toMatchObject({
+				generationConfig: { imageConfig: { imageSize: "4K", aspectRatio: "16:9" } },
+			});
+		} finally {
+			temp.removeSync();
+			auth.close();
+		}
+	});
+
+	it("keeps API-only options off a subscription even for the same image id", async () => {
+		const image = catalogModel("openai-codex", "gpt-image-2.6-flare", "openai-codex-responses");
+		const { ctx, run, requests } = imageClient({ models: [image, codexCarrier], settings: imageRole(image) });
+		const info = await imageGenTool.execute("info", { info: image.id }, undefined, ctx);
+		expect(info.content[0]).toMatchObject({ text: expect.not.stringContaining("complexity") });
+		await expect(run({ complexity: "high" })).rejects.toThrow("complexity");
+		const subscription = catalogModel("antigravity-cli", "gemini-nano-banana-3", "antigravity-acp");
+		const other = imageClient({ models: [subscription], settings: imageRole(subscription) });
+		await expect(other.run({ task: "depth", input })).rejects.toThrow("task");
+		expect(requests).toHaveLength(0);
+	});
+
+	it("sends a Gemini hard mask in its original role, separates thoughts and reports grounding", async () => {
+		using temp = TempDir.createSync("image-banana-");
+		const model = catalogModel("google", "gemini-nano-banana-3", "google-generative-ai");
+		const { ctx, requests, run } = imageClient({ models: [model], settings: imageRole(model) }, () =>
 			Response.json({
-				candidates: [{ content: { parts: [{ inlineData: { data: PNG_DATA, mimeType: "image/png" } }] } }],
+				candidates: [
+					{
+						content: {
+							parts: [
+								{ thought: true, text: "intermediate" },
+								{ thought: true, inlineData: { data: PNG_DATA, mimeType: "image/png" } },
+								{ inlineData: { data: REAL_PNG_DATA, mimeType: "image/png" } },
+							],
+						},
+						groundingMetadata: {
+							groundingChunks: [
+								{ web: { uri: "https://example.org/page" } },
+								{ image: { sourceUri: "https://example.org/photo", imageUri: "https://example.org/ref.jpg" } },
+							],
+						},
+					},
+				],
 			}),
 		);
-		expect((await run()).details?.model).toBe("gemini-selected-image");
-		expect(requests[0]?.url).toBe("https://google.example/v1/models/gemini-selected-image:generateContent");
+		ctx.sessionManager = SessionManager.inMemory(temp.path());
+		await Bun.write(temp.join("mask.png"), Buffer.from(REAL_PNG_DATA, "base64"));
+		const result = await run({
+			input,
+			mask: "mask.png",
+			background: "transparent",
+			format: "png",
+			search: "both",
+			thinking_level: "high",
+			output: "cutout",
+		});
+		expect(requests[0]?.body).toMatchObject({
+			contents: [
+				{
+					parts: [
+						{ imageMetadata: { referenceType: "BASE_IMAGE" }, inlineData: { data: PNG_DATA } },
+						{ imageMetadata: { referenceType: "MASK" }, inlineData: { data: REAL_PNG_DATA } },
+						{ text: "a lighthouse" },
+					],
+				},
+			],
+			tools: [{ googleSearch: { searchTypes: { webSearch: {}, imageSearch: {} } } }],
+			generationConfig: {
+				imageConfig: { background: "TRANSPARENT" },
+				responseFormat: { image: { mimeType: "IMAGE_PNG" } },
+				thinkingConfig: { thinkingLevel: "HIGH" },
+			},
+		});
+		expect(result.details?.imagePaths).toEqual([temp.join("cutout.png")]);
+		expect(result.details?.responseText).toContain("https://example.org/page");
+		expect(result.details?.responseText).toContain("https://example.org/photo");
+		expect(result.details?.responseText).not.toContain("intermediate");
+	});
+
+	it("upscales multiple image-only inputs at 8K and saves every result in input order", async () => {
+		using temp = TempDir.createSync("image-upscale-");
+		const model = catalogModel("google", "gemini-nano-banana-3", "google-generative-ai");
+		const outputs = [REAL_PNG_DATA, encodeRawPng(new Uint8Array(12), 2, 2, 3).toBase64()];
+		const { ctx, requests, run } = imageClient({ models: [model], settings: imageRole(model) }, () =>
+			Response.json({
+				candidates: [
+					{ content: { parts: outputs.map(data => ({ inlineData: { data, mimeType: "image/png" } })) } },
+				],
+			}),
+		);
+		ctx.sessionManager = SessionManager.inMemory(temp.path());
+		const result = await run({
+			prompt: undefined,
+			task: "upscale",
+			size: "8K",
+			input: outputs.map(data => `data:image/png;base64,${data}`),
+			output: "up.png",
+		});
+		expect(requests[0]?.body.contents).toEqual([
+			{ role: "user", parts: outputs.map(data => ({ inlineData: { data, mimeType: "image/png" } })) },
+		]);
+		expect(requests[0]?.body.generationConfig).toMatchObject({ imageConfig: { task: "UPSCALE", imageSize: "8K" } });
+		expect(result.details?.imagePaths).toEqual([temp.join("up-1.png"), temp.join("up-2.png")]);
+		for (const [i, data] of outputs.entries())
+			expect((await Bun.file(temp.join(`up-${i + 1}.png`)).bytes()).toBase64()).toBe(data);
+	});
+
+	it("keeps the layered Gemini SVG and flattened PNG together and previews only the raster", async () => {
+		using temp = TempDir.createSync("image-vector-");
+		const model = catalogModel("google", "gemini-nano-banana-3", "google-generative-ai");
+		const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><g id="layer"/></svg>').toBase64();
+		const { ctx, requests, run } = imageClient({ models: [model], settings: imageRole(model) }, () =>
+			Response.json({
+				candidates: [
+					{
+						content: {
+							parts: [
+								{ inlineData: { data: REAL_PNG_DATA, mimeType: "image/png" } },
+								{ inlineData: { data: svg, mimeType: "image/svg+xml" } },
+							],
+						},
+					},
+				],
+			}),
+		);
+		ctx.sessionManager = SessionManager.inMemory(temp.path());
+		const result = await run({ format: "svg", output: "map.svg" });
+		expect(requests[0]?.body.generationConfig).toMatchObject({ imageConfig: { task: "SVG_LAYERING" } });
+		expect((await Bun.file(temp.join("map.svg")).bytes()).toBase64()).toBe(svg);
+		expect((await Bun.file(temp.join("map.png")).bytes()).toBase64()).toBe(REAL_PNG_DATA);
+		expect(result.content.filter(block => block.type === "image")).toEqual([
+			{ type: "image", data: REAL_PNG_DATA, mimeType: "image/png" },
+		]);
+	});
+
+	it("edits the original session attachment rather than its downsampled inline image", async () => {
+		using temp = TempDir.createSync("image-attachment-");
+		const sourcePath = temp.join("source.png");
+		await Bun.write(sourcePath, Buffer.from(REAL_PNG_DATA, "base64"));
+		const { ctx, requests } = imageClient({ models: [first], settings: imageRole(first) });
+		ctx.sessionManager = SessionManager.inMemory(temp.path());
+		const tool = createImageGenTool({
+			cwd: temp.path(),
+			hasUI: false,
+			settings: ctx.settings!,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getImageAttachments: () => [
+				{
+					label: "Image #1",
+					uri: "attachment://1",
+					sourcePath,
+					image: { type: "image", data: PNG_DATA, mimeType: "image/png" },
+				},
+			],
+		});
+		await tool.execute(
+			"edit",
+			{ prompt: "add a boat", input: ["attachment://1"], output: "edit.png", aspect_ratio: "9:16" },
+			undefined,
+			ctx,
+		);
+		expect(requests[0]?.body).toMatchObject({
+			size: "864x1536",
+			images: [{ image_url: `data:image/png;base64,${REAL_PNG_DATA}` }],
+		});
+	});
+
+	it("reuses the full original for edits even when the model preview is smaller", async () => {
+		const temp = TempDir.createSync("image-original-");
+		try {
+			const png = encodeRawPng(new Uint8Array(2048 * 512 * 3), 2048, 512, 3).toBase64();
+			const { ctx, run, requests } = imageClient({ models: [first], settings: imageRole(first) }, () =>
+				Response.json({ data: [{ b64_json: png }] }),
+			);
+			ctx.sessionManager = SessionManager.inMemory(temp.path());
+			const output = "assets/original.png";
+			const generated = await run({ output, size: "2048x1152" });
+			const preview = generated.content[1];
+			if (preview?.type !== "image") throw new Error("Missing preview");
+			const dimensions = await new Bun.Image(Buffer.from(preview.data, "base64")).metadata();
+			expect(dimensions.width).toBeLessThan(2048);
+			expect(dimensions.width / dimensions.height).toBe(4);
+			await expect(run({ output })).rejects.toThrow("already exists");
+			await run({ input: [output], output: "edit.png" });
+			expect(requests).toHaveLength(2);
+			expect(requests[1]?.body.images).toEqual([{ image_url: `data:image/png;base64,${png}` }]);
+		} finally {
+			temp.removeSync();
+		}
 	});
 
 	it("routes OpenAI hosted images through the active same-provider carrier", async () => {
@@ -324,14 +539,14 @@ describe("imageGenTool catalog routing", () => {
 				},
 			),
 		);
-		const result = await run({ aspect_ratio: "16:9" });
+		const result = await run({ aspect_ratio: "3:2" });
 		expect(requests[0]?.body).toMatchObject({ model: "gpt-5.5", tools: [{ type: "image_generation" }] });
 		expect((requests[0]?.body.tools as object[] | undefined)?.[0]).not.toHaveProperty("model");
 		expect(result.details?.model).toBe("gpt-image-2-codex");
 		expect(result.content[1]).toMatchObject({ type: "image", data: WEBP_DATA });
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 		expect(text).toContain("Model: gpt-image-2-codex (catalog entry openai-codex/gpt-image-2)");
-		expect(text).toContain("(1774x887, quality low)");
+		expect(text).toContain("1774x887, quality low");
 	});
 
 	it("fails when Codex returns no image", async () => {
@@ -340,20 +555,15 @@ describe("imageGenTool catalog routing", () => {
 
 	it.each([
 		[{ aspect_ratio: "3:2" }, "landscape image, 3:2 aspect ratio", "1536x1024"],
-		[{ image_size: "1024x1536" }, "portrait image, 1024x1536 pixels", "1024x1536"],
+		[{ size: "1024x1536" }, "portrait image, 1024x1536 pixels", "1024x1536"],
 	] as const)("sends the Codex size in the prompt and tool: %j", async (param, description, size) => {
 		const { run, requests } = codexClient(() => codexResponse(completed([imageItem(REAL_PNG_DATA)])));
-		const result = await run({ subject: "apple", ...param });
+		const result = await run({ prompt: "apple", ...param });
 		expect(requests[0]?.body).toMatchObject({
-			input: [{ content: [{ text: `apple.\n\nOutput format: ${description}.` }] }],
+			input: [{ content: [{ text: `apple\n\nOutput format: ${description}.` }] }],
 			tools: [{ size }],
 		});
-		if (!("image_size" in param)) return;
-		const image = result.content[1];
-		if (image?.type !== "image") throw new Error("Expected an image");
-		const dimensions = { width: 1024, height: 1536 };
-		expect(await new Bun.Image(Buffer.from(image.data, "base64")).metadata()).toMatchObject(dimensions);
-		expect(await new Bun.Image(fs.readFileSync(result.details!.imagePaths[0]!)).metadata()).toMatchObject(dimensions);
+		expect(fs.readFileSync(result.details!.imagePaths[0]!).toString("base64")).toBe(REAL_PNG_DATA);
 	});
 
 	it.skipIf(process.platform === "win32")(
@@ -377,7 +587,7 @@ describe("imageGenTool catalog routing", () => {
 				const loading = imageGenTool
 					.execute(
 						"special-image",
-						{ subject: "edit", model: "deepinfra/test-image", input: [{ path: fifo }] },
+						{ prompt: "edit", model: "deepinfra/test-image", input: [fifo] },
 						undefined,
 						ctx,
 					)

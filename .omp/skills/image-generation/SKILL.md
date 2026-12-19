@@ -1,0 +1,1 @@
+../../../packages/coding-agent/src/prompts/skills/image-generation/SKILL.md

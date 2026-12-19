@@ -1,6 +1,35 @@
 // Model-lineage compat for "openai"; regenerated from the frozen census using class taxonomy selectors.
 
 class "openai" {
+	// The Images and Responses APIs expose the named models. A Codex
+	// subscription's hosted tool chooses its own backend and controls.
+	on-api "openai-images" "openai-responses" {
+		family "gpt-image" {
+			revision ">=2" {
+				image-input-fidelity #false
+			}
+		}
+	}
+	on-api "openai-images" {
+		family "gpt-image" {
+			revision "=2.5" {
+				image-generation-features "4k" "extended-quality" "markup"
+			}
+			revision "=2.6" {
+				image-generation-features "4k" "extended-quality" "complexity" "markup" "svg" "gif"
+			}
+		}
+	}
+	on-api "openai-responses" {
+		family "gpt-image" {
+			revision "=2.5" {
+				image-generation-features "4k" "extended-quality"
+			}
+			revision "=2.6" {
+				image-generation-features "4k" "extended-quality" "complexity"
+			}
+		}
+	}
 	// Snapcompact frames: an 8px advance on a 22px pitch (`8on22-bw`). Patch
 	// billing is area-proportional, so 1568 is already optimal.
 	snapcompact-variant "8on22-bw"

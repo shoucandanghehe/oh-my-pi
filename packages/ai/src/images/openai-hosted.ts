@@ -15,6 +15,7 @@ import {
 	errorMessage,
 	ImageApiError,
 	modelHeaders,
+	openAIImageOptions,
 	resolveOpenAIImageSize,
 	sniffBase64ImageMimeType,
 	toDataUrl,
@@ -181,7 +182,9 @@ export async function generateHostedImage(
 	const tool = {
 		type: "image_generation",
 		action: content.length > 1 ? "edit" : "generate",
-		output_format: "webp",
+		...openAIImageOptions(request),
+		output_format: request.outputFormat ?? "webp",
+		...(request.mask ? { input_image_mask: { image_url: toDataUrl(request.mask) } } : {}),
 		...(size ? { size } : {}),
 		// A chat model generating on its own lets the host pick the image model.
 		...(model.api === "openai-responses" && modelKind(model) === "image"

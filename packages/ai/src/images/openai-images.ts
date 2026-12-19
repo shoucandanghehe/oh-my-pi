@@ -5,6 +5,7 @@ import { resolveXaiBaseUrl } from "../providers/xai-base-url";
 import {
 	decodeImageResponse,
 	imageBaseUrl,
+	openAIImageOptions,
 	postJson,
 	postMultipart,
 	resolveOpenAIImageSize,
@@ -23,18 +24,22 @@ export function resolveXAIResolution(imageSize?: string): "1k" | "2k" {
 	return !imageSize || imageSize === "1024x1024" ? "1k" : "2k";
 }
 
+export function usesXaiImageProtocol(model: Model): boolean {
+	return model.provider === "xai" || model.provider === "xai-oauth";
+}
+
 export async function generateOpenAIImage(
 	model: Model,
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
 	const fetchImpl = options.fetch ?? fetch;
-	const size = resolveOpenAIImageSize(request.aspectRatio, request.imageSize);
+	const isXAI = usesXaiImageProtocol(model);
+	const size = isXAI ? undefined : resolveOpenAIImageSize(request.aspectRatio, request.imageSize);
 	const count = request.count ?? 1;
 	const wireModelId = model.requestModelId ?? model.id;
 	// Hand-built image models (SDK callers, tests) may skip `buildModel` and carry no identity.
 	const isGptImage = model.identity?.family === "gpt-image";
-	const isXAI = model.provider === "xai" || model.provider === "xai-oauth";
 	const isStencil = model.provider === STENCIL_PROVIDER;
 	// Provider-specific body params (e.g. `watermark: false` for SenseNova) ride the
 	// same `compat.extraBody` knob chat transports honor.
@@ -57,6 +62,15 @@ export async function generateOpenAIImage(
 					n: count,
 					...(isGptImage ? {} : { response_format: "b64_json" }),
 					...(size ? { size } : {}),
+					...openAIImageOptions(request),
+					frame_count: request.frameCount,
+					frame_duration_ms: request.frameDurationMs,
+					svg: request.svgModel
+						? {
+								model: request.svgModel,
+								reasoning: request.svgReasoningEffort ? { effort: request.svgReasoningEffort } : undefined,
+							}
+						: undefined,
 				}),
 		...extraBody,
 	};
@@ -90,7 +104,12 @@ export async function generateOpenAIImage(
 		// the 404 fallback.
 		const buildEditBody = (): Record<string, unknown> => {
 			if (!isXAI) {
-				return { ...generationBody, images: inputImages.map(image => ({ image_url: toDataUrl(image) })) };
+				return {
+					...generationBody,
+					images: inputImages.map(image => ({ image_url: toDataUrl(image) })),
+					...(request.mask ? { mask: { image_url: toDataUrl(request.mask) } } : {}),
+					...(request.markup ? { markup: { image_url: toDataUrl(request.markup) } } : {}),
+				};
 			}
 			const references = inputImages.map(image => ({ type: "image_url", url: toDataUrl(image) }));
 			return references.length === 1
@@ -101,13 +120,8 @@ export async function generateOpenAIImage(
 		try {
 			if (model.imageEditFormat === "multipart" || model.provider === "openai") {
 				const form = new FormData();
-				form.set("model", wireModelId);
-				form.set("prompt", request.prompt);
-				form.set("n", String(count));
-				if (!isGptImage) form.set("response_format", "b64_json");
-				if (size) form.set("size", size);
 				// Multipart carries scalars only; nested values stay on the JSON routes.
-				for (const [key, value] of Object.entries(extraBody ?? {})) {
+				for (const [key, value] of Object.entries(generationBody)) {
 					if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
 						form.set(key, String(value));
 					}
@@ -115,6 +129,17 @@ export async function generateOpenAIImage(
 				// 重复的标量 `image` 字段会被判为 `duplicate_parameter`；多图须使用官方 SDK
 				// 同款的 `image[]` 数组语法。单图保留标量字段，兼容只接受 `image` 的端点。
 				const imageField = inputImages.length === 1 ? "image" : "image[]";
+				if (request.svgModel) form.set("svg[model]", request.svgModel);
+				if (request.svgReasoningEffort) form.set("svg[reasoning][effort]", request.svgReasoningEffort);
+				for (const field of ["mask", "markup"] as const) {
+					const overlay = request[field];
+					if (!overlay) continue;
+					validateImageInput(overlay);
+					form.set(
+						field,
+						new File([Buffer.from(overlay.data, "base64")], `${field}.png`, { type: overlay.mimeType }),
+					);
+				}
 				for (const image of inputImages) {
 					validateImageInput(image);
 					form.append(
@@ -143,7 +168,14 @@ export async function generateOpenAIImage(
 				});
 			}
 		} catch (error) {
-			if (!(error instanceof AIError.ProviderHttpError) || error.status !== 404) throw error;
+			if (
+				request.mask ||
+				request.markup ||
+				request.inputFidelity ||
+				!(error instanceof AIError.ProviderHttpError) ||
+				error.status !== 404
+			)
+				throw error;
 			response = await postJson({
 				model,
 				url: endpoint("/images/generations"),
@@ -155,5 +187,5 @@ export async function generateOpenAIImage(
 			});
 		}
 	}
-	return decodeImageResponse(response, fetchImpl, options.signal);
+	return decodeImageResponse(response, fetchImpl, options.signal, request.outputFormat);
 }

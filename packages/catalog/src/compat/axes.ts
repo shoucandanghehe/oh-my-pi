@@ -652,6 +652,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"judgment-base-path": { key: "judgmentBasePath", set: "catalog", shape: "scalar" },
 	"image-edit-format": { key: "imageEditFormat", set: "catalog", shape: "scalar", values: ["multipart"] },
+	"image-input-fidelity": { key: "imageInputFidelity", set: "catalog", shape: "scalar", values: [true, false] },
+	"image-generation-features": {
+		key: "imageGenerationFeatures",
+		set: "catalog",
+		shape: "array",
+		values: ["4k", "extended-quality", "complexity", "markup", "svg", "gif", "native-tasks"],
+	},
 	"limits-patch": { key: "limitsPatch", set: "catalog", shape: "object" },
 	/** Seeds `maxTokens` only when the row reports none; applied after `limits-patch`. */
 	"max-tokens-fallback": { key: "maxTokensFallback", set: "catalog", shape: "scalar" },

@@ -1,96 +1,94 @@
 # generate_image
 
-> Generate or edit images and write generated image files to temporary paths.
+> Generate or edit images, inspect a preview, and keep the original for delivery or further edits.
 
 ## Source
 
 - Entry: `packages/coding-agent/src/tools/image-gen.ts`
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/image-gen.md`
-- Session injection: `packages/coding-agent/src/sdk.ts` (`imageGenTool`)
+- Session injection: `packages/coding-agent/src/sdk.ts` (`createImageGenTool`)
 - Provider transports: `packages/ai/src/images/`
 - Image role/candidate resolution: `packages/coding-agent/src/config/model-roles.ts`, `packages/coding-agent/src/config/model-resolver.ts`
 
 The custom tool is registered only when `generate_image.enabled=true` (default `false`) and the session's explicit tool filter, if any, requests `generate_image`. Toggling the setting reconciles it in the running session; a same-named extension tool takes precedence. It requests `write` approval, is non-strict, and emits no progress updates.
 
+## Usage
+
+```bash
+generate_image --models
+generate_image --info google/gemini-nano-banana-3
+generate_image --guide
+generate_image --prompt 'Use the uploaded sketch as the base. Keep the skyline.' --input attachment://1 --size 2K --aspect-ratio 16:9 --output assets/skyline
+generate_image --prompt 'A watercolor lighthouse at dawn' --output assets/coast.png
+generate_image --prompt 'Keep the lighthouse from image 1. Use the palette of image 2.' --input assets/coast.png palette.png --output assets/dusk.png
+```
+
+Discovery calls return text without generating images. `--models` lists the available image catalog, subject to offline restrictions. `--info` shows the wire id and parameters the transport can send; the endpoint determines accepted values. `--guide` reads the bundled image-generation skill.
+
+## Native features by route
+
+`--models` and `--info` distinguish subscription tools from API routes. The model's configured API matters even when both routes share one provider or name. The Codex subscription host selects its own renderer and treats size as a hint. Antigravity and Factory Droid use their own subscription protocols. Select a native API entry for the controls below.
+
+### GPT Image
+
+```bash
+generate_image --model gpt-image-2.6-flare --prompt 'Night harbor panorama' --size 4K --quality xhigh --complexity medium --output harbor
+generate_image --model gpt-image-2.6-sunburst --format gif --frame-count 6 --frame-duration-ms 200 --prompt 'A lighthouse beacon pulses in a seamless loop' --output beacon
+generate_image --model gpt-image-2.6-flare --format svg --prompt 'A two-color lighthouse icon' --output icon
+generate_image --model gpt-image-2.6-flare --input harbor.png --markup annotation.png --prompt 'Recolor the circled object red' --output revision
+```
+
+- [Images API](https://developers.openai.com/api/docs/guides/image-generation): 2.5 and 2.6 support `xhigh` and `max` quality, `4K` (3840×2160 or portrait 2160×3840) and transparent PNG `markup` aligned to the first input. Choose one of `mask` and `markup`. GPT Image 2 and newer omit legacy `input_fidelity`.
+- 2.6 adds `complexity` (planning, independent of quality). The standalone Images API also accepts `gif` and `svg`. GIF previews show a still frame. SVG previews are rasterized locally. Projects with SVG model selection enabled require `--svg-model <author>` and accept optional `--svg-effort`. Choose a supported author for the endpoint.
+- `--compression` applies to JPEG and WebP. Use PNG or WebP for transparent raster images.
+
+### Nano Banana 3
+
+```bash
+generate_image --model google/gemini-nano-banana-3 --task upscale --input original.jpg --size 8K --output enlarged
+generate_image --model google/gemini-nano-banana-3 --input original.jpg --layers 3 --prompt 'Background, lighthouse, lettering' --output scene
+generate_image --model google/gemini-nano-banana-3 --input original.jpg --task cutout --prompt 'Only the lighthouse' --output tower
+generate_image --model google/gemini-nano-banana-3 --input original.jpg --task normals --output normals
+generate_image --model google/gemini-nano-banana-3 --format svg --prompt 'An editable maritime emblem' --output emblem
+```
+
+- [Gemini native image generation](https://ai.google.dev/gemini-api/docs/image-generation): use `size` 1K, 2K, 4K or 8K. `thinking_level` controls visual thinking. `search` enables web, images or both; inspect returned sources for relevance.
+- `task: upscale` takes 1–14 images in order without text, aspect ratio, search or thinking. Target 2K, 4K or 8K; 8K requires at least a 2K-tier input. `format: svg` uses native SVG layering with a PNG companion. Run SVG and upscaling separately from search.
+- `background: transparent` requests RGBA. A `mask` is a same-size binary PNG: white edits, black preserves. For exact preservation, compare against the original and composite the edit over it locally.
+- Prompt-guided tasks request lossless PNG: `layers` (3–6 full-canvas layers, background first), `cutout`, `segmentation` (distinct instance colors), `depth` (rainbow distance estimates) and `normals` (camera-space RGB). Use `prompt` to identify subjects and layer order. Verify alignment and counts; these are model predictions.
+
 ## Inputs
 
-| Field          | Type                                                            | Required | Description                                                                                                                                                                     |
-| -------------- | --------------------------------------------------------------- | -------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `subject`      | `string`                                                        |      Yes | Main image prompt. For edits, describe the desired result and each input image's role.                                                                                          |
-| `action`       | `string`                                                        |       No | What the subject is doing.                                                                                                                                                      |
-| `scene`        | `string`                                                        |       No | Location or environment.                                                                                                                                                        |
-| `composition`  | `string`                                                        |       No | Camera angle and framing.                                                                                                                                                       |
-| `lighting`     | `string`                                                        |       No | Lighting setup.                                                                                                                                                                 |
-| `style`        | `string`                                                        |       No | Artistic style.                                                                                                                                                                 |
-| `text`         | `string`                                                        |       No | Text to render in the image. Keep short and specify legibility when needed.                                                                                                     |
-| `changes`      | `string[]`                                                      |       No | Edit instructions for input images.                                                                                                                                             |
-| `aspect_ratio` | `"1:1" \| "3:4" \| "4:3" \| "9:16" \| "16:9" \| "3:2" \| "2:3"` |       No | Requested output aspect ratio.                                                                                                                                                  |
-| `image_size`   | `"1024x1024" \| "1536x1024" \| "1024x1536"`                     |       No | Requested output size where the selected model transport supports it.                                                                                                           |
-| `input`        | `Array<{ path?: string; data?: string; mime_type?: string }>`   |       No | Input images by local path or inline base64 data.                                                                                                                               |
-| `model`        | `string`                                                        |       No | Image-model selector for this request, for example `openrouter/google/gemini-nano-banana-3` or `xai/grok-imagine-image`. When omitted, the configured `image` role chain is used. |
+- `prompt`: complete generation or edit instructions, required to draw. Include the former `subject`, `action`, `scene`, `composition`, `lighting`, `style`, `text` and `changes` in the prompt. Quote exact lettering.
+- `model`: optional image selector, preferably `provider/id`.
+- `input`: ordered array of paths, session attachments (`attachment://1`), or `data:image/...;base64,...` strings. Replace old `{path}` entries with the path and `{data, mime_type}` with a data URL. Refer to the images by number.
+- `size`: replaces `image_size`. Gemini receives a native resolution tier. OpenAI accepts `auto`, explicit pixels (`1536x1024`), or a `2K` preset (square unless a ratio is specified).
+- `aspect_ratio`: composition ratio. Gemini accepts it alongside the resolution tier. For OpenAI use it alone or with a supported preset. For example, `16:9` requests `1536x864` by itself or `2048x1152` with `2K`.
+- OpenAI image options: `quality`, `background`, `format`, numeric `compression`. Edits accept `mask` (path or session attachment for the first input) and `input_fidelity` where supported. The Codex Images route for GPT Image 2.6 Flare rejects `input_fidelity` before upload.
+- `output`: new filename or stem under the session working directory. Parent directories are created as needed. Original bytes are preserved: a JPEG returned for `poster.png` is saved as `poster.jpg`. Follow the returned `Original:` paths. Batches use `stem-1.png`, `stem-2.png`, etc. An SVG and its preview share the stem. Existing files are protected. Omit `output` for temporary files.
+- Discovery: `models: true`, `info: "provider/id"` or `guide: true` instead of a drawing request.
 
 ## Outputs
 
-- Success with image data:
-   - `content[0].type = "text"`
-   - `content[0].text` summarizes provider/model and saved image paths, with each image's reported size/quality when the provider returns them.
-   - `details = { provider, model, imageCount, imagePaths, images, responseText?, usage? }`; each image includes base64 `data` and `mimeType`.
-   - `model` is the image model the provider reports having run when it echoes one (hosted OpenAI transports), otherwise the selected catalog model id. When they differ, the text shows both, e.g. `Model: gpt-image-2-codex (catalog entry openai-codex/gpt-image-2)`. Each `images[]` entry may carry the provider-reported `size` and `quality`.
-- Model responses with no image data return `No image data returned.`, `imageCount: 0`, empty `imagePaths` / `images`, and any response text/usage available. No image content blocks are returned; open the saved paths with `read`.
+The first content block reports the provider, model, elapsed time, original file paths, sizes, MIME types, byte counts and reported quality when available. Image blocks contain previews. `details` includes `provider`, `model`, `durationMs`, `imageCount`, `imagePaths`, `responseText` and `usage`. Reuse `imagePaths` for edits; original bytes are preserved even when the returned dimensions differ from the request.
 
 ## Flow
 
-1. The SDK injects `imageGenTool` as the `generate_image` custom tool only when the feature gate and tool filter allow it.
+1. The SDK binds `generate_image` to the calling session when the feature gate and tool filter allow it.
 2. A request with `model` resolves that selector against available catalog models of kind `image` and attempts only the selected model. Without it, candidates are ordered as explicitly configured image-role/fallback entries, the active model's configured `imageModel` target and then the active model itself when it supports hosted images, then non-explicit role-chain defaults. Duplicate provider/model entries are removed. `retry.fallbackChains.image: []` removes fallback selectors from the role chain, but does not suppress the active model's image candidates.
-3. The tool skips candidates with an unsupported API transport, unavailable credentials, or an unavailable hosted carrier. A provider HTTP failure advances to the next model in the resolved chain; validation, parsing, local I/O, cancellation, and timeout failures do not.
-4. Input images are resolved once, after the first usable model is found. A `path` is resolved relative to session cwd, checked to be a regular file, size-checked, and content-sniffed. Inline `data` may be raw base64 (requiring `mime_type`) or a `data:<mime>;base64,...` URL.
+3. The tool skips unsupported transports, unavailable credentials and missing hosted carriers. Once a request is sent, failures are reported without trying a different model.
+4. Local paths resolve relative to the session working directory. Each file must be a supported image up to 35 MiB. Inline data URLs have no separate tool-level size cap.
 5. The selected catalog model's `api` determines the transport:
-   - `openai-images`: OpenAI-compatible `/images/generations` and `/images/edits` requests. OpenAI uses multipart uploads for edits; xAI and xAI OAuth use their own JSON format. Other providers receive JSON `images: [{ image_url: "data:…" }]`. A `404` from the edit endpoint retries the generation endpoint with the edit payload.
+   - `openai-images`: OpenAI-compatible `/images/generations` and `/images/edits`. OpenAI and catalog models marked for multipart upload use form data. xAI and xAI OAuth use their own JSON format. Other providers receive JSON `images: [{ image_url: "data:…" }]`. A `404` from the edit endpoint retries the same model's generation endpoint unless the edit uses a mask or input fidelity.
    - `openrouter-images`: OpenRouter's native `/images` endpoint, not chat completions. The catalog's request model id is sent directly, for example `google/gemini-nano-banana-3` for selector `openrouter/google/gemini-nano-banana-3`.
-   - `google-generative-ai`: Gemini `:generateContent` with `responseModalities: ["IMAGE"]`.
+   - `google-generative-ai`: Gemini `:generateContent`, with text and image modalities for grounded and layered SVG requests.
    - `openai-responses`: OpenAI hosted Responses image generation.
    - `openai-codex-responses`: ChatGPT/Codex hosted Responses image generation through a connected subscription.
    - `antigravity-acp`: a one-shot `agy acp` session (Antigravity CLI login) whose only tool is agy's built-in `generate_image`; reference images are written to a temporary directory and passed as `ImagePaths`, and the saved images are read back from the conversation's brain directory, which is then deleted. Google picks the image model server-side (Nano Banana 3 since 2026-12-08).
-6. Hosted Responses transports use a model with the catalog's `hostedImage` capability as carrier. A selected hosted-capable model carries its own request; otherwise the active model is preferred only when it has that capability and the same provider, then the available same-provider carrier with the lowest input cost. For an `openai-responses` image-kind entry, the image tool names the selected image model. For Codex, or a chat model carrying its own image request, the host chooses the image model. The request always selects `image_generation` and requests WebP; a resolved size is sent for both hosted transports.
-7. Inline images in a successful response are saved to temporary files; paths and base64/MIME image metadata are returned. A response with no image data returns a normal zero-image result rather than `isError`.
+6. Hosted Responses use a same-provider `hostedImage` carrier: the selected model itself if capable, then the active model, then the lowest-input-cost available carrier. The host chooses the image model for Codex or a chat model carrying its own request. WebP is the default hosted format.
 
-## Modes / Variants
+## Limits and failures
 
-- Text-to-image: provide `subject` and optional style/composition fields, no `input`.
-- Image edit: provide one or more `input` images plus `changes` and a subject that identifies each image role.
-- Text rendering: use `text`; the prompt instructs callers to request sharp, legible, correctly spelled short text.
-- Model selection: set `model` to pin one available image catalog model for the request. Omit it to use the `image` role and its fallback chain.
-
-## Side Effects
-
-- Filesystem: reads local input images and writes generated output images to `omp-image-<snowflake>.<ext>` files under the OS temporary directory.
-- Network: sends prompts and optional images through the selected catalog model's API transport. OpenRouter/xAI image URLs in responses are downloaded before saving.
-- Session state: reads the active model and its image capabilities/target, session id, cwd, credentials, `modelRoles.image`, `retry.fallbackChains.image`, model endpoints/headers, and optional injected `fetch`.
-- Background work / cancellation: provider calls use the caller abort signal combined with a 3 minute timeout.
-
-## Limits & Caps
-
-- Local path inputs are capped at `35 * 1024 * 1024` bytes (`MAX_IMAGE_SIZE`). Inline base64 inputs have no separate tool-level size cap.
-- A path input must exist, be a regular file, and have a supported content-sniffed image type. Each input object must contain `path` or `data`; `path` wins when both are present.
-- Raw base64 `data` requires `mime_type`; a data URL supplies its own MIME type.
-- Request timeout is `3 * 60 * 1000` ms.
-- OpenAI hosted output is requested as WebP. Other response files use MIME-derived extensions (`png`, `jpg`, `gif`, or `webp`; unknown MIME types fall back to `.png`).
-- The schema accepts `1:1`, `3:4`, `4:3`, `9:16`, `16:9`, `3:2`, and `2:3`; upstream support depends on the selected model transport. xAI/xAI OAuth receive the ratio unchanged, defaulting to `1:1`.
-- `image_size` accepts `1024x1024`, `1536x1024`, and `1024x1536`. On xAI these map to `1k`, `2k`, and `2k`; omission defaults to `1k`.
-- OpenAI-compatible and hosted transports prefer explicit `image_size`; otherwise `1:1` maps to `1024x1024`, `3:4` / `9:16` to `1024x1536`, and `4:3` / `16:9` to `1536x1024`. `3:2` / `2:3` have no inferred OpenAI size. OpenRouter and Gemini receive the requested ratio/size directly. Upstream acceptance and actual dimensions remain provider-dependent.
-- The ChatGPT/Codex subscription backend chooses the image model; the tool does send requested/resolved size rather than discarding it. Results report the backend-returned model, size, and quality when available.
-- xAI/xAI OAuth edit requests are limited to 3 input images.
-
-## Errors
-
-- No usable model in the resolved chain: the aggregate error lists attempted models and candidates skipped for unsupported transports, unavailable credentials, invalid credentials, or unavailable hosted carriers.
-- Invalid input: file not found, a non-regular file, file over 35 MiB, unsupported content-sniffed image type, missing `path`/`data`, empty image data, or raw base64 without `mime_type`.
-- Hosted image models without an available same-provider `hostedImage` carrier are skipped as `hosted chat carrier unavailable`; a carrier without usable credentials is skipped as `carrier credentials unavailable`.
-- More than three xAI/xAI OAuth edit references: `<provider> image edits accept up to 3 reference images; got <N>`.
-- Credentialed model HTTP failures fall through to later candidates in the image chain. If every candidate fails or is skipped, the tool throws an `AggregateError` naming the attempted models and containing collected provider HTTP errors.
-- Cancellation, the three-minute timeout, malformed provider responses, and local I/O errors throw directly.
-
-## Notes
-
-- The tool is a custom tool, not a built-in `AgentTool` class, so its root docs live here even though the model-facing prompt is in `src/prompts/tools/image-gen.md`.
-- Multiple input images should be named in `subject` as `Image 1`, `Image 2`, etc. so the provider receives unambiguous edit instructions.
+- Generation honors cancellation and a five-minute request timeout. Empty image responses surface the provider's explanation. A save failure reports recovery paths when the originals could be saved to temporary storage.
+- xAI accepts up to three edit references.
+- Prompts and references are sent to the selected endpoint. OpenRouter and xAI image URLs in responses are downloaded before saving. Usage is recorded in the session.

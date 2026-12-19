@@ -118,6 +118,16 @@ providers:
 
 A `modelOverrides` key may contain `*`, which matches any run of characters (including `/`): `gpt-6*` or `*/gpt-6*`. Every matching key applies: wildcard keys layer in file order, then the model's exact key on top. `compat`, `headers`, `cost`, `promptCache`, and `remoteCompaction` merge field by field; every other field, including `thinking`, replaces as a whole.
 
+Use `modelOverrides.<id>.requestModelId` when a proxy requires a different request name. For example, this keeps `google/gemini-nano-banana-3` as the local selector and sends the prefixed name to the [image endpoint](./tools/generate_image.md):
+
+```yaml
+providers:
+  google:
+    modelOverrides:
+      gemini-nano-banana-3:
+        requestModelId: vertex/gemini-nano-banana-3
+```
+
 `maxContextWindow` is available on both `models` entries and `modelOverrides`.
 
 Set `contextWindow` to the normal prompt window and `maxContextWindow` to the

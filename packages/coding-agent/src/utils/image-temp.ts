@@ -5,6 +5,7 @@ const MEDIA_EXTENSIONS: Record<string, string> = {
 	"image/png": "png",
 	"image/jpeg": "jpg",
 	"image/gif": "gif",
+	"image/svg+xml": "svg",
 	"image/webp": "webp",
 	"audio/mpeg": "mp3",
 	"audio/mp3": "mp3",
@@ -18,6 +19,16 @@ const MEDIA_EXTENSIONS: Record<string, string> = {
 	"video/x-msvideo": "avi",
 	"video/x-ms-wmv": "wmv",
 };
+
+/** Match the actual encoding without re-encoding the original or renaming an equivalent JPEG suffix. */
+export function imageOutputPath(target: string, mimeType: string): string {
+	const extension = MEDIA_EXTENSIONS[mimeType.toLowerCase()];
+	if (!extension) return target;
+	const suffix = path.extname(target);
+	const requested = suffix.slice(1).toLowerCase();
+	if (requested === extension || (extension === "jpg" && requested === "jpeg")) return target;
+	return `${target.slice(0, target.length - suffix.length)}.${extension}`;
+}
 
 /** Writes each attachment under the OS temp dir and returns the absolute paths in order. */
 export async function saveMediaToTemp(media: readonly { data: string; mimeType: string }[]): Promise<string[]> {

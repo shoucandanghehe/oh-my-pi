@@ -6,7 +6,7 @@ import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applyInferenceHeaders } from "../providers/inference-headers";
 import type { ImageContent } from "../types";
-import type { GeneratedImage, ImageInput } from "./types";
+import type { GeneratedImage, ImageGenerationRequest, ImageGenerationResult, ImageInput } from "./types";
 
 export class ImageApiError extends AIError.ProviderHttpError {
 	override readonly name = "ImageApiError";
@@ -173,11 +173,20 @@ export async function decodeImageResponse(
 	value: unknown,
 	fetch: FetchImpl,
 	signal?: AbortSignal,
-): Promise<{ images: GeneratedImage[]; usage: Usage }> {
+	requestedFormat?: string,
+): Promise<ImageGenerationResult> {
 	if (value === null || typeof value !== "object") {
 		throw new AIError.ProviderResponseError("Image API returned a malformed response", { kind: "envelope" });
 	}
-	const root = value as { data?: unknown; usage?: unknown };
+	const root = value as {
+		data?: unknown;
+		usage?: unknown;
+		size?: unknown;
+		quality?: unknown;
+		model?: unknown;
+		output_format?: unknown;
+	};
+	const format = root.output_format ?? requestedFormat;
 	if (!Array.isArray(root.data)) {
 		throw new AIError.ProviderResponseError("Image API response is missing data", { kind: "envelope" });
 	}
@@ -187,15 +196,26 @@ export async function decodeImageResponse(
 		const image = item as { b64_json?: unknown; url?: unknown; media_type?: unknown };
 		if (typeof image.b64_json === "string" && image.b64_json.length > 0) {
 			const mimeType =
-				typeof image.media_type === "string"
+				sniffBase64ImageMimeType(image.b64_json) ??
+				(typeof image.media_type === "string"
 					? image.media_type
-					: (sniffBase64ImageMimeType(image.b64_json) ?? "image/png");
+					: format === "svg"
+						? "image/svg+xml"
+						: "image/png");
 			images.push({ data: image.b64_json, mimeType });
 		} else if (typeof image.url === "string" && image.url.length > 0) {
 			images.push(await imageFromUrl(image.url, fetch, signal));
 		}
 	}
-	return { images, usage: usageFromWire(root.usage) };
+	for (const image of images) {
+		if (typeof root.size === "string") image.size = root.size;
+		if (typeof root.quality === "string") image.quality = root.quality;
+	}
+	return {
+		images,
+		usage: usageFromWire(root.usage),
+		...(typeof root.model === "string" && root.model ? { model: root.model } : {}),
+	};
 }
 
 /**
@@ -282,22 +302,37 @@ export function embeddedImageDataUrl(image: unknown): string {
 	return toDataUrl({ data: image.data, mimeType: image.mimeType.toLowerCase() });
 }
 
+export function openAIImageOptions(request: ImageGenerationRequest) {
+	return {
+		quality: request.quality,
+		complexity: request.complexity,
+		background: request.background,
+		output_format: request.outputFormat,
+		output_compression: request.outputCompression,
+		input_fidelity: request.inputFidelity,
+	};
+}
+
+/** Pixel canvases, not post-processing targets. Keep both edges aligned to 16 pixels. */
+export const OPENAI_IMAGE_SIZES: Readonly<Record<string, { standard: string; large: string; uhd?: string }>> = {
+	"1:1": { standard: "1024x1024", large: "2048x2048" },
+	"3:2": { standard: "1536x1024", large: "2016x1344" },
+	"2:3": { standard: "1024x1536", large: "1344x2016" },
+	"4:3": { standard: "1536x1152", large: "2048x1536" },
+	"3:4": { standard: "1152x1536", large: "1536x2048" },
+	"16:9": { standard: "1536x864", large: "2048x1152", uhd: "3840x2160" },
+	"9:16": { standard: "864x1536", large: "1152x2048", uhd: "2160x3840" },
+};
+
 export function resolveOpenAIImageSize(aspectRatio?: string, imageSize?: string): string | undefined {
-	if (imageSize) return imageSize;
-	switch (aspectRatio) {
-		case "1:1":
-			return "1024x1024";
-		case "2:3":
-		case "3:4":
-		case "9:16":
-			return "1024x1536";
-		case "3:2":
-		case "4:3":
-		case "16:9":
-			return "1536x1024";
-		default:
-			return undefined;
+	if (imageSize?.toUpperCase() === "4K") {
+		const canvas = OPENAI_IMAGE_SIZES[aspectRatio ?? "16:9"]?.uhd;
+		if (!canvas) throw new AIError.ValidationError("Use 16:9 or 9:16 for 4K, or supply exact pixel dimensions.");
+		return canvas;
 	}
+	if (imageSize?.toUpperCase() === "2K") return OPENAI_IMAGE_SIZES[aspectRatio ?? "1:1"]?.large;
+	if (imageSize) return imageSize;
+	return aspectRatio ? OPENAI_IMAGE_SIZES[aspectRatio]?.standard : undefined;
 }
 
 export const PROVIDER_IMAGE_OMISSION_TEXT = "[image omitted: provider image limit]";

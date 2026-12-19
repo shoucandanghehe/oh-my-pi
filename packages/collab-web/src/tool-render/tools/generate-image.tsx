@@ -23,7 +23,9 @@ function withDetailImages(result: ToolResultLike | undefined): ToolResultLike | 
 }
 
 function Summary({ args }: ToolRenderProps): ReactNode {
-	const subject = str(args.subject);
+	const subject =
+		str(args.prompt ?? args.subject ?? args.info ?? args.task) ??
+		(args.layers ? "Layers" : args.models ? "Models" : args.guide ? "Guide" : null);
 	const aspect = str(args.aspect_ratio);
 	const changes = Array.isArray(args.changes) ? args.changes.length : 0;
 	return (
@@ -40,6 +42,26 @@ function Summary({ args }: ToolRenderProps): ReactNode {
 }
 
 const PROMPT_FIELDS = [
+	["prompt", "prompt"],
+	["model", "model"],
+	["task", "task"],
+	["layers", "layers"],
+	["thinking_level", "thinking"],
+	["search", "search"],
+	["complexity", "complexity"],
+	["markup", "markup"],
+	["frame_count", "frames"],
+	["frame_duration_ms", "frame ms"],
+	["svg_model", "SVG author"],
+	["svg_effort", "SVG effort"],
+	["size", "size"],
+	["quality", "quality"],
+	["mask", "mask"],
+	["format", "format"],
+	["background", "background"],
+	["compression", "compression"],
+	["input_fidelity", "input fidelity"],
+	["output", "output"],
 	["subject", "subject"],
 	["action", "action"],
 	["scene", "scene"],
@@ -73,7 +95,11 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 					const value = args[arg];
 					return (
 						<Kv key={arg} k={label}>
-							{value === undefined ? null : (str(value) ?? <InvalidArg what={label} />)}
+							{value === undefined
+								? null
+								: typeof value === "number"
+									? String(value)
+									: (str(value) ?? <InvalidArg what={label} />)}
 						</Kv>
 					);
 				})}
@@ -90,11 +116,12 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 			{inputs && inputs.length > 0 && (
 				<div className="tv-list">
 					{inputs.map((input, i) => {
-						const path = isRecord(input) ? str(input.path) : null;
+						const inline = typeof input === "string" && input.startsWith("data:");
+						const path = isRecord(input) ? str(input.path) : inline ? null : str(input);
 						const mime = isRecord(input) ? str(input.mime_type) : null;
 						return (
 							<Row key={i} k={i === 0 ? "input" : undefined}>
-								{!isRecord(input) ? (
+								{!isRecord(input) && !inline && !path ? (
 									<InvalidArg what="input" />
 								) : path ? (
 									<PathText path={path} />
@@ -118,7 +145,9 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 					))}
 				</div>
 			)}
-			{!hasImages && <ResultText result={result} maxLines={8} />}
+			{!hasImages || args.prompt !== undefined || args.task || args.layers ? (
+				<ResultText result={result} maxLines={8} />
+			) : null}
 		</>
 	);
 }

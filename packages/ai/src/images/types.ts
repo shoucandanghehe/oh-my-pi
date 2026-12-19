@@ -9,6 +9,21 @@ export interface ImageInput {
 export interface ImageGenerationRequest {
 	prompt: string;
 	inputImages?: ImageInput[];
+	mask?: ImageInput;
+	markup?: ImageInput;
+	complexity?: "low" | "medium" | "high";
+	frameCount?: number;
+	frameDurationMs?: number;
+	svgModel?: string;
+	svgReasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	imageTask?: "upscale" | "svg_layering";
+	thinkingLevel?: "minimal" | "low" | "medium" | "high";
+	search?: "web" | "images" | "both";
+	quality?: string;
+	background?: string;
+	outputFormat?: string;
+	outputCompression?: number;
+	inputFidelity?: string;
 	aspectRatio?: string;
 	imageSize?: string;
 	count?: number;

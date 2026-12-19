@@ -343,6 +343,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 
 	const ModelOverrideSchema = type({
 		"name?": "string",
+		"requestModelId?": "string > 0",
 		"api?": ModelApiSchema,
 		"kind?": ModelKindSchema,
 		"reasoning?": "boolean",
