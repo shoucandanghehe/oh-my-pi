@@ -462,7 +462,13 @@ impl Shared {
 		on_frame: FrameCallback,
 		on_close: &Function<'_, Option<String>, UnknownReturnValue>,
 	) -> Result<()> {
-		let mut sink = build_sink(env, on_frame, Arc::clone(&self.upgrade), on_close.create_ref()?)?;
+		let mut sink = build_sink(
+			env,
+			on_frame,
+			Arc::clone(&self.upgrade),
+			on_close.create_ref()?,
+			self.commands.clone(),
+		)?;
 		let mut js = self.js.lock();
 		if !js.refed {
 			#[allow(deprecated, reason = "explicit loop ref toggling is the documented intent")]
@@ -566,6 +572,17 @@ fn concat_from(parts: &[&[u8]], mut skip: usize) -> Vec<u8> {
 	bytes
 }
 
+/// A started socket can outlive its JS wrapper, but not the environment
+/// receiving its events. Worker teardown finalizes the threadsafe callback
+/// even when the peer is idle and the actor still owns the stream.
+struct CloseOnSinkDrop(UnboundedSender<Command>);
+
+impl Drop for CloseOnSinkDrop {
+	fn drop(&mut self) {
+		let _ = self.0.send(Command::Destroy);
+	}
+}
+
 /// Build the ordered event sink. The threadsafe function wraps a native no-op
 /// so its call-JS callback can dispatch each event to the right JS callback.
 fn build_sink(
@@ -573,11 +590,14 @@ fn build_sink(
 	on_frame: FrameCallback,
 	upgrade: Arc<RawUpgrade>,
 	on_close: FunctionRef<Option<String>, UnknownReturnValue>,
+	commands: UnboundedSender<Command>,
 ) -> Result<EventSink> {
 	let dispatcher = env.create_function_from_closure::<(), (), _>("ipcDispatch", |_| Ok(()))?;
+	let close = CloseOnSinkDrop(commands);
 	dispatcher
 		.build_threadsafe_function::<Event>()
 		.build_callback(move |ctx: ThreadsafeCallContext<Event>| {
+			let _keep_alive = &close;
 			dispatch(&ctx.env, &on_frame, &upgrade, &on_close, ctx.value)
 		})
 }
