@@ -399,7 +399,8 @@ export interface AgentChildOptions {
 	beforeToolCall?: AgentLoopConfig["beforeToolCall"];
 	/** `null` disables the parent's unadvertised-tool resolver in an isolated child. */
 	resolveFallbackTool?: AgentOptions["resolveFallbackTool"] | null;
-	/** Inherit the tool prefix at creation (`true`) or from a deferred conversation snapshot. Execution stays child-scoped. */
+	/** `true` inherits a prefix and appends child tools. A deferred snapshot supplies the entire declaration.
+	 * Execution stays child-scoped in both cases. */
 	advertiseParentTools?: boolean | (() => WireTools | undefined);
 	afterToolCall?: AgentLoopConfig["afterToolCall"];
 	transformAssistantMessage?: AgentLoopConfig["transformAssistantMessage"];
@@ -555,6 +556,7 @@ export class Agent {
 	#pruneToolDescriptions: boolean;
 	#wireTools?: WireTools;
 	#parentWireTools?: () => WireTools | undefined;
+	#extendParentTools = false;
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
 	/** Whether text the model writes may become a tool call (`StreamOptions.textToolCalls`); applies from the next request. */
@@ -770,6 +772,7 @@ export class Agent {
 			advertisedTools: options.advertiseParentTools
 				? model => {
 						const parentTools = this.#toolsForModel(model);
+						if (!child.#extendParentTools) return parentTools;
 						const parentNames = new Set(parentTools.map(tool => tool.name));
 						return [...parentTools, ...child.#toolsForModel(model).filter(tool => !parentNames.has(tool.name))];
 					}
@@ -791,6 +794,7 @@ export class Agent {
 		if (options.advertiseParentTools) {
 			const wire = this.#wireTools;
 			child.#parentWireTools = options.advertiseParentTools === true ? () => wire : options.advertiseParentTools;
+			child.#extendParentTools = options.advertiseParentTools === true;
 		}
 		child.setMetadataResolver(provider => this.metadataForProvider(provider));
 		return child;
@@ -904,6 +908,7 @@ export class Agent {
 		const modelKey = wireModelKey(model);
 		const parent = this.#parentWireTools?.();
 		if (parent?.modelKey === modelKey) {
+			if (!this.#extendParentTools) return parent;
 			const options = {
 				...this.#toolOptions(parent.dialect),
 				injectIntent: parent.intentTracing,

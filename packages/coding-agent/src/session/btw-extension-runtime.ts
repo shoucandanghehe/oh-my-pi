@@ -2,7 +2,7 @@ import type { Agent, AgentTool, AgentToolContext, ToolCallContext } from "@oh-my
 import type { Model } from "@oh-my-pi/pi-ai";
 import { type } from "@oh-my-pi/omptype";
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { createToolCommandHandler } from "../exec/tool-command-host";
@@ -17,7 +17,7 @@ import { runExtensionCompact, runExtensionSetModel } from "../extensibility/exte
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { SessionManager } from "./session-manager";
 
-import type { ToolSession } from "../tools";
+import type { Tool, ToolSession } from "../tools";
 import type { ToolCommandDispatch } from "../tools/tool-commands";
 import btwCommandBashDescription from "../prompts/tools/btw-command-bash.md" with { type: "text" };
 import sendToMainSessionDescription from "../prompts/tools/send-to-main-session.md" with { type: "text" };
@@ -88,6 +88,7 @@ export class BtwExtensionRuntime {
 	static async create(options: {
 		agent: Agent;
 		availableTools: readonly AgentTool[];
+		mountedNames: readonly string[];
 		preparedExtensions: readonly PreparedExtension[];
 		modelRegistry: ModelRegistry;
 		settings: Settings;
@@ -125,6 +126,7 @@ export class BtwExtensionRuntime {
 			options.toolInfos.filter(info => info.sourceInfo.source === "builtin").map(info => info.name),
 		);
 		const tools: AgentTool[] = [];
+		const commands = new Map<string, Tool>();
 		for (const mainTool of options.availableTools) {
 			if (!isBtwInvestigationTool(mainTool.name) || !safeNames.has(mainTool.name)) continue;
 			// Main's wrapper must never execute in BTW.
@@ -139,7 +141,9 @@ export class BtwExtensionRuntime {
 				},
 			} satisfies Pick<AgentTool, "execute">;
 			applyToolProxy(native, guarded);
-			tools.push(new ExtensionToolWrapper(guarded as AgentTool, runner));
+			const tool = new ExtensionToolWrapper(guarded as AgentTool, runner);
+			if (options.mountedNames.includes(tool.name)) commands.set(tool.name, tool);
+			else tools.push(tool);
 		}
 		const { approveSummary, approvalUI, sendToMainSession } = options;
 		const summaryTool: AgentTool<typeof sendToMainSessionParameters> | undefined = sendToMainSession
@@ -165,9 +169,9 @@ export class BtwExtensionRuntime {
 				}
 			: undefined;
 		let bash: AgentTool<typeof btwCommandBashParameters, { toolCommands: ToolCommandDispatch[] }> | undefined;
-		if (summaryTool) {
-			const { name } = summaryTool;
-			const names = new Set([name]);
+		if (summaryTool) commands.set(summaryTool.name, summaryTool);
+		if (commands.size > 0) {
+			const names = new Set(commands.keys());
 			const commandSession: ToolSession = {
 				cwd: options.cwd,
 				settings,
@@ -176,7 +180,7 @@ export class BtwExtensionRuntime {
 				getSessionSpawns: () => sessionManager.getSessionId(),
 				isToolActive: command => command === "bash",
 				toolCommands: {
-					tools: new Map([[name, summaryTool]]),
+					tools: commands,
 					builtInNames: names,
 					mountedNames: names,
 					isActive: () => false,
@@ -185,13 +189,17 @@ export class BtwExtensionRuntime {
 			bash = {
 				name: "bash",
 				label: "Bash",
-				description: btwCommandBashDescription,
+				description: prompt.render(btwCommandBashDescription, {
+					commands: [...names].join(", "),
+					share: Boolean(summaryTool),
+				}),
 				parameters: btwCommandBashParameters,
 				approval: "read",
 				async execute(toolCallId, { command }, signal, _onUpdate, context) {
 					const invocation = analyzeBashApproval(command, "bash").single;
-					if (!invocation?.strictlyLiteral || invocation.assignNames.length || invocation.argv[0] !== name) {
-						throw new ToolCliUsageError(`BTW Bash accepts only one literal ${name} command.`);
+					const name = invocation?.argv[0];
+					if (!invocation?.strictlyLiteral || invocation.assignNames.length || !name || !names.has(name)) {
+						throw new ToolCliUsageError(`BTW Bash accepts only one literal command: ${[...names].join(", ")}.`);
 					}
 					const toolCommands: ToolCommandDispatch[] = [];
 					const dispatch = createToolCommandHandler({
@@ -200,7 +208,7 @@ export class BtwExtensionRuntime {
 						signal,
 						context,
 						readSource: async () => {
-							throw new ToolCliUsageError("Pass the summary as an inline argument in BTW.");
+							throw new ToolCliUsageError("Pass command arguments inline in BTW.");
 						},
 						onDispatch: entry => toolCommands.push(entry),
 					});

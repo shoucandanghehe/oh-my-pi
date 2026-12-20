@@ -111,12 +111,13 @@ describe("BTW investigation capabilities", () => {
 			}
 			if (presentation === "mounted")
 				for (const tool of [ast, lsp, github, mutation]) toolCommands.mountedNames.add(tool.name);
-			const call = (id: string, name: string, args: Record<string, unknown>): ToolCall => ({
-				type: "toolCall",
-				id,
-				name,
-				arguments: args,
-			});
+			const call = (id: string, name: string, args: Record<string, unknown>): ToolCall => {
+				if (toolCommands.mountedNames.has(name)) {
+					const command = quotePosixArgv([name, "-j", JSON.stringify(args)]);
+					return { type: "toolCall", id, name: "bash", arguments: { command } };
+				}
+				return { type: "toolCall", id, name, arguments: args };
+			};
 			const calls: ToolCall[] = [
 				call("structural-search", "ast_grep", { pat: "const $NAME = 42", path: file }),
 				call("web-search", "web_search", { query: "investigation" }),
@@ -126,9 +127,17 @@ describe("BTW investigation capabilities", () => {
 				call("repo-write", "github", { op: "pr_create", title: "not authorized" }),
 				call("memory-write", "retain", {}),
 				{ type: "toolCall", id: "file-write", name: "write", arguments: { path: file, content: "not authorized" } },
-				call("shell", "bash", { command: "lsp --help" }),
+				call("shell", "bash", { command: "pwd" }),
 				call("resolve", "resolve", { reason: "apply" }),
 			];
+			if (presentation === "mounted") {
+				calls.push({
+					type: "toolCall",
+					id: "unmounted",
+					name: "github",
+					arguments: { op: "file_read", path: "fixture.ts" },
+				});
+			}
 			let requests = 0;
 			let results: ToolResultMessage[] = [];
 			let declaredTools: Context["tools"];
@@ -171,14 +180,7 @@ describe("BTW investigation capabilities", () => {
 				await conversation.initializeExtensionRuntime();
 				await conversation.prompt("Inspect the fixture without changing it");
 				const mainTools = (await session.agent.buildSideRequestContext([])).tools ?? [];
-				// Preserve Main's declaration prefix; append tools mounted only as commands in Main.
-				expect(declaredTools?.slice(0, mainTools.length)).toEqual(mainTools);
-				expect(
-					declaredTools
-						?.slice(mainTools.length)
-						.map(tool => tool.name)
-						.sort(),
-				).toEqual(presentation === "mounted" ? ["ast_grep", "github", "lsp"] : []);
+				expect(declaredTools).toEqual(mainTools);
 				const structural = results.find(result => result.toolCallId === "structural-search");
 				expect(structural?.content).toEqual(
 					expect.arrayContaining([
@@ -297,6 +299,7 @@ describe("BTW investigation capabilities", () => {
 			});
 			expect(main.messages).toEqual([]);
 			expect((await conversation.prompt("Send these findings to Main")).replyText).toBe("Sent");
+			expect(side.calls[0]?.context.tools ?? []).toEqual((await main.agent.buildSideRequestContext([])).tools ?? []);
 			const result = side.calls[1]?.context.messages.find(message => message.role === "toolResult");
 			expect(result?.content).toEqual([expect.objectContaining({ text: "Summary sent to the main session." })]);
 			await conversation.session?.settleInFlightMessagePersistence();
