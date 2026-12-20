@@ -239,6 +239,33 @@ describe("native IPC", () => {
 		expect(await fs.exists(endpoint)).toBe(false);
 	});
 
+	test("terminating a worker closes its started connection while the parent stays alive", async () => {
+		const endpoint = freshEndpoint();
+		const accepted = Promise.withResolvers<IpcConnection>();
+		await listen(endpoint, LINES, connection => accepted.resolve(connection));
+		const script = `
+			import { IpcConnection } from ${JSON.stringify(import.meta.resolve("../native/index.js"))};
+			const connection = await IpcConnection.connect(${JSON.stringify(endpoint)}, { framing: "lines" });
+			connection.start(() => {}, () => {});
+			connection.send("started");
+		`;
+		const url = URL.createObjectURL(new Blob([script], { type: "application/javascript" }));
+		const worker = new Worker(url, { type: "module" });
+		worker.onerror = event => accepted.reject(event.error);
+		try {
+			const connection = await accepted.promise;
+			cleanups.push(() => connection.destroy());
+			const peer = record(connection);
+			await peer.until(1);
+			worker.terminate();
+			await peer.closed;
+			expect(peer.events).toEqual(["started", "<close>"]);
+		} finally {
+			worker.terminate();
+			URL.revokeObjectURL(url);
+		}
+	}, 15_000);
+
 	test("an unref'd idle client does not keep the process alive", async () => {
 		const endpoint = freshEndpoint();
 		const accepted = Promise.withResolvers<IpcConnection>();
