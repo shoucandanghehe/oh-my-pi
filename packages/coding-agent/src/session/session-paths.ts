@@ -406,7 +406,7 @@ function isFoundByManagedScan(file: string): boolean {
  * `sessionFile` may be relative (e.g. `--session .omp-sessions/work`); it is
  * resolved against the recorded `cwd`, matching how the breadcrumb stores it.
  */
-function recordCustomSessionFile(cwd: string, sessionFile: string, scope: CustomSessionFileScope | undefined): void {
+export function recordCustomSessionFile(cwd: string, sessionFile: string, scope?: CustomSessionFileScope): void {
 	if (scope?.remoteStorage) return;
 	// Suites' temp transcripts would otherwise pile up as dangling markers in the real registry,
 	// which `omp mv` and gc scan in full.

@@ -1739,7 +1739,7 @@ export function registerRpcPersistenceSurface(
 ): () => void {
 	const unsubscribeFailures = session.sessionManager.onPersistenceError(error => {
 		onFailure?.(error);
-		const message = formatPersistenceFailure(error.message);
+		const message = formatPersistenceFailure(error);
 		output({ type: "notice", level: "error", message, source: "session-persistence" });
 		process.stderr.write(`${message}\n`);
 	});
@@ -2307,7 +2307,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// process ends (review 3983906393).
 			await outputWriter.close();
 			try {
-				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(persistenceFailure.message));
+				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(persistenceFailure));
 			} catch {
 				// A mirror that cannot be written must not cost the exit code.
 			}

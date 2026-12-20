@@ -16,7 +16,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { BlobStore, blobStagingPath } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import * as sessionContext from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionLeaseUnavailableError } from "@oh-my-pi/pi-coding-agent/session/lease-client";
+import { SessionManager, SessionRecoveryError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, sessionStagingPath } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	getBlobsDir,
@@ -345,6 +346,30 @@ describe("runGcCommand blob sweep", () => {
 		const transcript = path.join(root, "external-sessions", "work");
 		await Bun.write(path.join(getCustomSessionFilesDir(root), "session-1"), transcript);
 		await expectSweepScans(transcript);
+	});
+
+	test("--apply keeps attachments referenced only by a recovery journal outside the managed root", async () => {
+		setAgentDir(root);
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(root, path.join(root, "external"), storage, { suppressBreadcrumb: true });
+		await manager.ensureOnDisk();
+		const referenced = await writeBlob("offline attachment");
+		const orphan = await writeBlob("rolled back attachment");
+		await expect(
+			manager.appendEntriesAtomically(() => {
+				manager.appendMessage({ role: "user", content: blobRef(orphan.hash), timestamp: Date.now() });
+				// Lose ownership between staging and publication. Only subsequent,
+				// committed dialogue belongs in the private recovery transcript.
+				spyOn(storage, "assertSessionClaim").mockImplementation(() => {
+					throw new SessionLeaseUnavailableError();
+				});
+			}),
+		).rejects.toBeInstanceOf(SessionRecoveryError);
+		manager.appendMessage({ role: "user", content: blobRef(referenced.hash), timestamp: Date.now() });
+		await expect(manager.close()).rejects.toBeInstanceOf(SessionRecoveryError);
+		await blobGc();
+		expect(await exists(referenced.file)).toBe(true);
+		expect(await exists(orphan.file)).toBe(false);
 	});
 
 	test("--apply keeps a blob referenced only by a session under another agent dir's managed root", async () => {

@@ -40,7 +40,6 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 		daemon = await probeDaemon({
 			strict: true,
 			capability: SESSION_LEASES_CAPABILITY,
-			onHandoff: waitMs => Atomics.store(state, 2, waitMs),
 			// Waiting out a restart outlasts the host's synchronous wait, and the successor would
 			// not know this connection's listener anyway.
 			awaitRestart: false,
@@ -111,7 +110,6 @@ async function answer(message: LeaseRequest): Promise<LeaseReply> {
 // the host matches replies to requests by order.
 let queue: Promise<void> = Promise.resolve();
 async function serve(message: Extract<LeaseWorkerInput, { type: "request" }>): Promise<void> {
-	Atomics.store(state, 2, 0);
 	replies.postMessage(await answer(message));
 	Atomics.add(state, 0, 1);
 	Atomics.notify(state, 0);

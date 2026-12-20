@@ -141,8 +141,6 @@ interface ConnectOptions {
 	spawn: boolean;
 	/** Ask an older daemon to re-exec, either unconditionally or only to supply a missing capability. */
 	upgrade: boolean | DaemonCapability;
-	/** Let synchronous bridges budget for the upgrade reply, re-exec and successor hello. */
-	onHandoff?: (waitMs: number) => void;
 	/** Re-dial after the connection drops while anything listens for events. */
 	reconnect: boolean;
 	/** Wait out a restarting daemon and retry once against its successor, instead of surfacing {@link DaemonRestartingError}. */
@@ -730,13 +728,12 @@ class DaemonConnection implements DaemonClient {
 			token = existing ?? "";
 		}
 		let link = await this.#establish(token, this.#options.spawn ? "start" : "probe");
-		const { upgrade, onHandoff } = this.#options;
+		const { upgrade } = this.#options;
 		if (
 			upgrade &&
 			(upgrade === true || link.welcome.caps[upgrade.kind] !== upgrade.version) &&
 			isOlderBuild(link.welcome.daemon.build)
 		) {
-			onHandoff?.(UPGRADE_TIMEOUT_MS + 3 * START_TIMEOUT_MS + HELLO_TIMEOUT_MS);
 			link = await this.#upgrade(link, token);
 		}
 		const reconnected = this.#connectedOnce;
@@ -1316,15 +1313,12 @@ export async function closeDaemonClient(): Promise<void> {
 export async function probeDaemon(options?: {
 	strict?: boolean;
 	capability?: DaemonCapability;
-	/** Called before requesting a capability handoff, with its bounded wait in milliseconds. */
-	onHandoff?: (waitMs: number) => void;
 	/** False: a request refused by a restarting daemon rejects with {@link DaemonRestartingError} at once. */
 	awaitRestart?: boolean;
 }): Promise<DaemonClient | undefined> {
 	const client = new DaemonConnection({
 		spawn: false,
 		upgrade: options?.capability ?? false,
-		onHandoff: options?.onHandoff,
 		reconnect: false,
 		awaitRestart: options?.awaitRestart ?? true,
 		strictProbe: options?.strict,

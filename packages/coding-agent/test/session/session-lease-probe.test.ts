@@ -12,7 +12,10 @@ import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
+import { SessionLeaseUnavailableError } from "../../src/session/lease-client";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
+import { loadSessionFile } from "../../src/session/session-loader";
+import { SessionManager, SessionRecoveryError } from "../../src/session/session-manager";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
@@ -133,7 +136,7 @@ enroll();
 ${act}
 process.stdout.write(lease ? "held" : "refused");
 await lines.next();
-lease?.release();
+await lease?.release();
 process.stdout.write("released");
 await lines.next();`,
 			id,
@@ -170,7 +173,7 @@ describe("session lease bridge", () => {
 				exiting.kill("SIGKILL");
 				return exiting.exited;
 			});
-			// Not the host's synchronous lease timeout (10s), and not an error.
+			// No restart wait. A timed-out reservation would throw instead of returning a lease.
 			expect(performance.now() - started).toBeLessThan(5_000);
 			expect(lease).not.toBeNull();
 			try {
@@ -233,7 +236,7 @@ describe("session lease bridge", () => {
 				expect(await next()).toBe("asked");
 				// Nothing else in this realm asks the daemon anything: only the enrollment's own deadline can move on.
 				expect(await next()).toBe("asked");
-				lease!.assertHeld();
+				expect(() => lease!.assertHeld()).toThrow(SessionLeaseUnavailableError);
 			} finally {
 				silent.kill("SIGKILL");
 				await silent.exited;
@@ -264,23 +267,27 @@ describe("session lease bridge", () => {
 		expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params)).toEqual([false]);
 	}, 30_000);
 
-	it("stops the next claim when an enrollment on its way is refused", async () => {
+	it("fences only the refused writer when its enrollment is still on the way", async () => {
 		await using daemon = await IsolatedDaemon.create();
 		using dir = TempDir.createSync("omp-lease-refused-");
 		const id = Bun.randomUUIDv7();
 		await using realm = await offlineRealm(
 			id,
 			dir,
-			`try { lease = tryAcquireSessionLease("other"); } catch (error) {
-	if (!error.message.includes("Another writer holds")) throw error;
-}`,
+			`try {
+	new FileSessionStorage().assertSessionClaim(id);
+	throw new Error("Refused writer was allowed to continue");
+} catch (error) {
+	if (error.name !== "SessionLeaseLostError") throw error;
+}
+lease = tryAcquireSessionLease("other");`,
 		);
 		const peer = await daemonClient();
 		daemon.track(peer.welcome.daemon.pid);
 		// Another process claimed the session before the realm reached the daemon.
 		const claim = { profile: getSessionsDir(), key: `session:${id}` };
 		expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
-		expect(await realm.step()).toBe("refused");
+		expect(await realm.step()).toBe("held");
 	}, 30_000);
 
 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
@@ -341,6 +348,55 @@ describe("session lease bridge", () => {
 			release!();
 		}
 	}, 15_000);
+
+	it.skipIf(process.platform === "win32").each(["session", "publish"] as const)(
+		"moves only the writer refused its offline %s claim and preserves both transcripts",
+		async kind => {
+			await using _daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-lease-contention-");
+			const peer = await daemonClient();
+			const endpoint = daemonEndpoint();
+			// Keep the peer connected while the new writer starts offline.
+			fs.renameSync(endpoint, `${endpoint}.away`);
+			let manager: SessionManager;
+			let params: { profile: string; key: string };
+			try {
+				manager = SessionManager.create(dir.path(), dir.path(), undefined, { suppressBreadcrumb: true });
+				await manager.ensureOnDisk();
+				manager.appendMessage({ role: "user", content: "before", timestamp: Date.now() });
+				const key =
+					kind === "session" ? `session:${manager.getSessionId()}` : `publish:${manager.getSessionFile()}`;
+				params = { profile: getSessionsDir(), key };
+				expect(await peer.call(SESSION_LEASES_KIND, "claim", params)).toBe(true);
+			} finally {
+				fs.renameSync(`${endpoint}.away`, endpoint);
+			}
+			const original = manager.getSessionFile()!;
+			const before = await Bun.file(original).text();
+			try {
+				// This first append itself must observe a newly available daemon.
+				manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+				const independent = tryAcquireSessionLease(Bun.randomUUIDv7());
+				expect(independent).not.toBeNull();
+				await independent!.release();
+				await manager.flush();
+				expect(manager.getSessionFile()).not.toBe(original);
+				expect(await Bun.file(original).text()).toBe(before);
+				const copy = await SessionManager.open(manager.getSessionFile()!, undefined, undefined, {
+					suppressBreadcrumb: true,
+				});
+				expect(copy.buildSessionContext().messages.map(m => m.role === "user" && m.content)).toEqual([
+					"before",
+					"after",
+				]);
+				await copy.close();
+			} finally {
+				await peer.call(SESSION_LEASES_KIND, "release", params);
+				await manager.close();
+			}
+		},
+		30_000,
+	);
 
 	it("exposes draft owners, refuses contention and fenced claims, and reclaims a crashed owner's lease", async () => {
 		await using _daemon = await IsolatedDaemon.running();
@@ -404,30 +460,106 @@ describe("session lease bridge", () => {
 				process.kill(pid, "SIGSTOP");
 				try {
 					// Blocks until the deadline, then gives the connection up.
-					tryAcquireSessionLease(Bun.randomUUIDv7())!.release();
+					expect(() => tryAcquireSessionLease(Bun.randomUUIDv7())).toThrow(SessionLeaseUnavailableError);
+					expect(() => lease!.assertHeld()).toThrow(SessionLeaseUnavailableError);
 				} finally {
 					process.kill(pid, "SIGCONT");
 				}
-				// The daemon granting a new claim means the next connection already asked for the old one.
-				await waitFor(async () => {
-					const next = Bun.randomUUIDv7();
-					const nextLease = tryAcquireSessionLease(next);
+				await waitFor(() => {
 					try {
-						return await held(next);
-					} finally {
-						nextLease!.release();
+						lease!.assertHeld();
+						return true;
+					} catch (error) {
+						if (error instanceof SessionLeaseUnavailableError) return false;
+						throw error;
 					}
-				}, "a claim on the next connection");
-				lease!.assertHeld();
+				}, "confirmed ownership on the next connection");
+				expect(await held(id)).toBe(true);
 			} finally {
-				lease!.release();
+				await lease!.release();
 			}
 			expect(await held(id)).toBe(false);
 		},
 		40_000,
 	);
 
-	it("keeps writing through a claim whose daemon died, and claims it again from the next daemon", async () => {
+	it.skipIf(process.platform === "win32")(
+		"releases without waiting on a stalled daemon and keeps the next claim ordered",
+		async () => {
+			await using _daemon = await IsolatedDaemon.running();
+			const peer = await daemonClient();
+			const id = Bun.randomUUIDv7();
+			const first = tryAcquireSessionLease(id)!;
+			const pid = peer.welcome.daemon.pid;
+			// The only thread that can resume this private daemon is the one calling release.
+			process.kill(pid, "SIGSTOP");
+			const start = performance.now();
+			try {
+				first.release();
+			} finally {
+				process.kill(pid, "SIGCONT");
+			}
+			expect(performance.now() - start).toBeLessThan(1_000);
+			const next = tryAcquireSessionLease(id)!;
+			const params = { profile: getSessionsDir(), key: `session:${id}` };
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", params)).toBe(false);
+			await next.release();
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", params)).toBe(true);
+			await peer.call(SESSION_LEASES_KIND, "release", params);
+		},
+		30_000,
+	);
+
+	it("saves a private journal during an outage and republishes all turns without another append", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-recovery-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
+		const file = manager.getSessionFile()!;
+		const failures: Error[] = [];
+		manager.onPersistenceError(error => failures.push(error));
+		const append = (content: string) => manager.appendMessage({ role: "user", content, timestamp: Date.now() });
+		const messages = async (journal: string) =>
+			(await loadSessionFile(journal)).entries.flatMap(e =>
+				e.type === "message" && e.message.role === "user" ? [e.message.content] : [],
+			);
+		try {
+			await manager.ensureOnDisk();
+			append("before");
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitFor(() => {
+				try {
+					storage.assertSessionClaim(manager.getSessionId());
+					return false;
+				} catch (error) {
+					if (error instanceof SessionLeaseUnavailableError) return true;
+					throw error;
+				}
+			}, "writer to observe the lost daemon");
+			append("offline 1");
+			await expect(manager.appendEntriesAtomically(() => append("uncommitted"))).rejects.toBeInstanceOf(
+				SessionRecoveryError,
+			);
+			append("offline 2");
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionRecoveryError);
+			expect(failures).toHaveLength(1);
+			const recovery = failures[0];
+			if (!(recovery instanceof SessionRecoveryError)) throw recovery;
+			expect(await messages(file)).toEqual(["before"]);
+			expect(await messages(recovery.path)).toEqual(["before", "offline 1", "offline 2"]);
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			await recovery.cleared.promise;
+			expect(manager.getSessionFile()).toBe(file);
+			expect(await messages(file)).toEqual(["before", "offline 1", "offline 2"]);
+			expect(await Bun.file(recovery.path).exists()).toBe(false);
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("reclaims a dead daemon's lease from the next daemon", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		const id = Bun.randomUUIDv7();
 		const lease = tryAcquireSessionLease(id);

@@ -147,7 +147,7 @@ import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
 import { type SessionContext } from "../session/session-context";
-import type { SessionManager } from "../session/session-manager";
+import { type SessionManager, SessionRecoveryError } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import {
 	canAutoCreateWorktree,
@@ -279,7 +279,7 @@ import {
 } from "./loop-limit";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import { OAuthManualInputManager } from "./oauth-manual-input";
-import { formatPersistenceNotice } from "./persistence-failure";
+import { formatPersistenceFailure, formatPersistenceNotice } from "./persistence-failure";
 import { hintUsage } from "../utils/usage-counter";
 import {
 	getInspectableSubagentCount,
@@ -1406,6 +1406,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#closeAttempt: AbortController | undefined;
 	/** A graceful teardown threw; the memoized teardown would repeat it, so the next shutdown exits without writing (#12238). */
 	#teardownFailed = false;
+	#pendingRecovery?: SessionRecoveryError;
 	get teardownFailed(): boolean {
 		return this.#teardownFailed;
 	}
@@ -2656,13 +2657,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Single side-effect point for title changes; registered before the init steps that can rename.
 		this.#eventBusUnsubscribers.push(
 			this.sessionManager.onPersistenceError(error => {
-				const detail = truncateToWidth(
-					replaceTabs(sanitizeText(error.message)).replace(/[\r\n]+/g, " "),
-					TRUNCATE_LENGTHS.LINE,
-				);
-				this.showWarning(
-					`Session persistence failed: ${detail}. Unsaved entries remain in memory; persistence will retry on the next entry.`,
-				);
+				const message = formatPersistenceFailure(error);
+				if (!(error instanceof SessionRecoveryError)) {
+					this.showWarning(message);
+					return;
+				}
+				this.#pendingRecovery = error;
+				const slot = this.shell.dock.slot("persistence");
+				slot.set(() => jsx(ErrorBanner, { message }));
+				void error.cleared.promise.then(() => {
+					if (this.#pendingRecovery !== error) return;
+					this.#pendingRecovery = undefined;
+					slot.set(undefined);
+				});
 			}),
 			this.sessionManager.onPersistenceNotice(notice => this.showWarning(formatPersistenceNotice(notice))),
 			this.sessionManager.onSessionNameChanged(() => {
@@ -6893,7 +6900,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#closeAttempt?.signal !== signal) return false;
 		this.#pausedExitRequested = paused;
 		try {
-			await this.#teardown({ clearResume: true });
+			if (!(await this.#teardown({ clearResume: true }))) return false;
 		} catch (error) {
 			this.#pausedExitRequested = false;
 			this.#handleTeardownError("close", error);
@@ -6979,7 +6986,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#isShuttingDown) return;
 		this.#beginClose();
 		try {
-			await this.#teardown({ reason: postmortem.Reason.EXIT });
+			if (!(await this.#teardown({ reason: postmortem.Reason.EXIT }))) return;
 		} catch (error) {
 			this.#handleTeardownError("restart", error);
 			return;
@@ -7056,7 +7063,21 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Shared `shutdown()`/`restart()` teardown: dispose the session and hand the terminal back.
 	 * `reason` is the dispose reason; absent, running turns are stopped as by a quit.
 	 */
-	async #teardown(options?: { clearResume?: boolean; reason?: postmortem.Reason }): Promise<void> {
+	async #teardown(options?: { clearResume?: boolean; reason?: postmortem.Reason }): Promise<boolean> {
+		if (this.#pendingRecovery?.snapshotFailure) {
+			const discard = "Exit and lose unsaved messages";
+			const choice = await this.showHookSelector(
+				"Session and recovery journal unsaved",
+				["Keep session open", discard],
+				{ signal: this.#closeAttempt?.signal },
+				{ kind: "user" },
+			);
+			if (choice !== discard) {
+				this.#pausedExitRequested = false;
+				this.#abandonClose();
+				return false;
+			}
+		}
 		this.#closeAttempt = undefined;
 		// A loop condition, auto-submit or goal continuation must not fire into a disposing session.
 		this.#abortLoopCondition();
@@ -7118,6 +7139,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} catch (error) {
 			logger.warn("Terminal hand-back failed during teardown", { error: errorMessage(error) });
 		}
+		return true;
 	}
 
 	requestShutdown(): void {

@@ -1,8 +1,15 @@
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getActiveProfile, sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { SessionContinuation } from "../session/session-listing";
-import type { SessionPersistenceNotice } from "../session/session-manager";
+import { type SessionPersistenceNotice, SessionRecoveryError } from "../session/session-manager";
+
+function recoveryCommand(path: string): string {
+	const file = replaceTabs(sanitizeText(shortenPath(path))).replace(/[\r\n]+/g, " ");
+	const argument = file.startsWith("~/") ? `~/${Bun.$.escape(file.slice(2))}` : Bun.$.escape(file);
+	const profile = getActiveProfile();
+	return `${APP_NAME} ${profile ? `--profile ${profile} ` : ""}--fork ${argument}`;
+}
 
 /**
  * First-failure notice. The store keeps the unlanded entries in memory and
@@ -11,7 +18,18 @@ import type { SessionPersistenceNotice } from "../session/session-manager";
  * `sanitizeText` leaves tabs and newlines intact, so both are normalized here
  * to keep the result on one line.
  */
-export function formatPersistenceFailure(message: string): string {
+export function formatPersistenceFailure(error: string | Error): string {
+	if (error instanceof SessionRecoveryError) {
+		if (error.snapshotFailure) {
+			const problem = truncateToWidth(
+				replaceTabs(sanitizeText(error.snapshotFailure.message)).replace(/[\r\n]+/g, " "),
+				TRUNCATE_LENGTHS.LINE,
+			);
+			return `Session unsaved. Export before closing: /export recovery.html\nRecovery write failed: ${problem}`;
+		}
+		return `Session lock pending. Recovery journal saved; retrying automatically.\nTo recover in a new process: ${recoveryCommand(error.path)}`;
+	}
+	const message = typeof error === "string" ? error : error.message;
 	const detail = truncateToWidth(replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
 	return `Session persistence failed: ${detail}. Writes are retried; unsaved entries stay in memory until the store accepts them again.`;
 }
@@ -21,7 +39,11 @@ export function formatPersistenceFailure(message: string): string {
  * still latched at dispose: the retry never landed, so the transcript is not
  * durable and the in-memory entries are gone with the process.
  */
-export function formatPersistenceDurabilityFailure(message: string): string {
+export function formatPersistenceDurabilityFailure(error: Error): string {
+	if (error instanceof SessionRecoveryError && !error.snapshotFailure) {
+		return `Session lock unavailable at shutdown. Recover with: ${recoveryCommand(error.path)}`;
+	}
+	const message = error.message;
 	const detail = truncateToWidth(replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
 	return `Session persistence is still failing at shutdown: ${detail}. The session transcript is not durable; unsaved entries are lost.`;
 }
