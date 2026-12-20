@@ -11,6 +11,7 @@ const MAX_ROWS = 4;
 export interface ErrorBannerTerm {
 	/** The raw message (ANSI styling kept). */
 	readonly message: string;
+	readonly dismissible: boolean;
 }
 
 defineRolePainter("row", "omp.errorBanner", (node, cx): Block => {
@@ -45,8 +46,10 @@ defineRolePainter("row", "omp.errorBanner", (node, cx): Block => {
 		const hint = theme.fg("dim", `  … +${body.length - MAX_ROWS} more lines (${expandKeyLabel(theme)} to expand)`);
 		rows.push(`${pad}${headRows.length > MAX_ROWS ? theme.style("strong", hint) : hint}`);
 	}
-	for (const row of wrap(theme.fg("dim", "Dismissed when you send your next message."), inner)) {
-		rows.push(pad + row);
+	if (term?.dismissible) {
+		for (const row of wrap(theme.fg("dim", "Dismissed when you send your next message."), inner)) {
+			rows.push(pad + row);
+		}
 	}
 	rows.push(rule);
 	return { rows };

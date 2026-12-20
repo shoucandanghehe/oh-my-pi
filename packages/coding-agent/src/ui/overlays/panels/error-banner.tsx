@@ -39,7 +39,7 @@ export function ErrorBanner(props: ErrorBannerProps): JSXNode {
 			tone="error"
 			gap="sm"
 			align={() => (expanded() ? "start" : "center")}
-			term={{ message: props.message }}
+			term={{ message: props.message, dismissible: !!props.onDismiss }}
 			onAction={act => {
 				if (act === "details") expanded.set(!expanded());
 				else if (act === "dismiss") props.onDismiss?.();

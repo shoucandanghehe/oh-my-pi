@@ -16,6 +16,12 @@ export type MoveControl =
 	| { phase: "moved"; token: string; paths: ProjectPathMove[] }
 	| { phase: "thaw"; token: string };
 
+/** One JS realm can replace its lease worker while the old socket is still closing. */
+export interface LeaseWriter {
+	id: string;
+	generation: number;
+}
+
 export interface SessionOwnerInfo {
 	id: string;
 	file: string;

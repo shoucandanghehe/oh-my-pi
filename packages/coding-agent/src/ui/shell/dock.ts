@@ -27,6 +27,7 @@ export type DockSlot =
 	| "omfg"
 	| "cleanse"
 	| "errorBanner"
+	| "persistence"
 	| "modelCycle"
 	| "deferredCommand"
 	/** Judge batches and downloads, above the working row. */
@@ -70,6 +71,7 @@ export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"attachments",
 	"status",
 	"jobs",
+	"persistence",
 	"editorGap",
 	"widgetsAbove",
 	"composer",
@@ -91,6 +93,7 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 	"status",
 	"jobs",
 	"tray",
+	"persistence",
 	"composer",
 	"widgetsBelow",
 ];

@@ -10,7 +10,16 @@ import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { WORK_SLICE_MS } from "../utils/sliced-work";
-import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
+import {
+	checkSessionLease,
+	claimLease,
+	type LeaseHandle,
+	localLeaseHeld,
+	probeSessionLeases,
+	SessionLeaseLostError,
+	SessionLeaseUnavailableError,
+	updateSessionOwner,
+} from "./lease-client";
 export {
 	isSessionLeaseHeld,
 	probeSessionLeases,
@@ -96,6 +105,8 @@ export interface SessionStorageWriter {
 
 /** Optimistic precondition for replacing a session file. */
 export interface SessionStorageWriteOptions {
+	/** Recheck this session after the path lock has enrolled pending claims. */
+	sessionId?: string;
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
 }
@@ -209,7 +220,7 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle(path: string, update: SessionTitleUpdate, sessionId?: string): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	listFilesSync(dir: string, pattern: string): string[];
 
@@ -266,6 +277,8 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null;
+	/** Recheck an existing claim before publication, including after a broker reconnect. */
+	assertSessionClaim?(sessionId: string): void;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
 		sessionId: string,
@@ -299,6 +312,7 @@ export interface SessionStorage {
 }
 
 interface SessionWriterOptions {
+	sessionId?: string;
 	flags?: "a" | "w";
 	onError?: (err: Error) => void;
 	/** SessionManager closes its descriptor before acknowledging a move freeze. */
@@ -361,6 +375,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	#fpath: string;
 	readonly #lease: LeaseHandle | undefined;
 	readonly #publishPath: string;
+	readonly #sessionId: string | undefined;
 	readonly #profile: string;
 	#closed = false;
 	#error: Error | undefined;
@@ -375,6 +390,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	) {
 		this.#fpath = fpath;
 		this.#publishPath = publishPath;
+		this.#sessionId = options?.sessionId;
 		this.#profile = profile;
 		this.#lease = lease;
 		this.#onError = options?.onError;
@@ -542,13 +558,19 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 				// The managed writer holds the publish lease with its descriptor: no
 				// per-line IPC, open or release. A lost daemon connection fails closed.
 				this.#lease.assertHeld();
+				if (this.#sessionId) checkSessionLease(this.#sessionId);
 				this.#writeNow(line, this.#reopenIfReplaced());
 			} else {
 				withPublishLease(this.#profile, this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
 			}
 		} catch (err) {
 			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
-			if (err instanceof SessionFileMissingError) throw err;
+			if (
+				err instanceof SessionFileMissingError ||
+				err instanceof SessionLeaseLostError ||
+				err instanceof SessionLeaseUnavailableError
+			)
+				throw err;
 			throw this.#recordError(err);
 		}
 	}
@@ -579,7 +601,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		} catch {
 			// Ignore close errors
 		}
-		this.#lease?.release();
+		await this.#lease?.release();
 		if (this.#error) throw this.#error;
 	}
 
@@ -631,12 +653,15 @@ function writesAlone(line: SessionLine): boolean {
 }
 
 /**
- * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.
+ * Write `lines` in bounded chunks, never holding their full concatenation.
  * Runs as the `session.rewrite` loop phase.
  */
-function writeLinesToFileSync(target: string, lines: readonly SessionLine[]): void {
+function writeLinesToFileSync(target: string, lines: readonly SessionLine[], mode?: "snapshot" | "append"): void {
 	withLoopPhase("session.rewrite", () => {
-		const fd = fs.openSync(target, "w");
+		const fd =
+			mode === "append"
+				? fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW)
+				: fs.openSync(target, mode === "snapshot" ? "wx" : "w", mode === "snapshot" ? 0o600 : undefined);
 		try {
 			let chunk = "";
 			for (const line of lines) {
@@ -788,6 +813,7 @@ export class FileSessionStorage implements SessionStorage {
 		// append between the size check and the rename.
 		try {
 			this.#withPublishLock(target, () => {
+				if (options?.sessionId) checkSessionLease(options.sessionId);
 				this.#assertExpectedSize(target, options?.expectedSize);
 				try {
 					this.renameSync(tempPath, target);
@@ -802,9 +828,10 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(fpath: string, update: SessionTitleUpdate, sessionId?: string): Promise<void> {
 		const target = sessionPublishTarget(fpath);
 		this.#withPublishLock(target, () => {
+			if (sessionId) checkSessionLease(sessionId);
 			const fd = fs.openSync(target, "r+");
 			try {
 				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
@@ -934,6 +961,7 @@ export class FileSessionStorage implements SessionStorage {
 			// its EPERM fallback): a cooperating appender or rewrite cannot
 			// interleave, and appenders re-open a replaced path before writing.
 			this.#withPublishLock(target, () => {
+				if (options?.sessionId) checkSessionLease(options.sessionId);
 				this.#assertExpectedSize(target, options?.expectedSize);
 				try {
 					this.renameSync(tempPath, target);
@@ -1096,6 +1124,22 @@ export class FileSessionStorage implements SessionStorage {
 			replaced = true;
 		});
 		return replaced;
+	}
+
+	readonly assertSessionClaim = checkSessionLease;
+
+	/** A private, per-writer snapshot outside the shared journal namespace. */
+	writeRecoverySync(file: string, lines: readonly SessionLine[], mode: "snapshot" | "append"): void {
+		if (mode === "append") return writeLinesToFileSync(file, lines, mode);
+		this.ensureDirSync(path.dirname(file));
+		const staged = sessionStagingPath(file);
+		try {
+			writeLinesToFileSync(staged, lines, mode);
+			fs.renameSync(staged, file);
+		} catch (error) {
+			this.#discardTemp(staged, file);
+			throw error;
+		}
 	}
 
 	/** Share one daemon ownership claim between managers of this session in this realm. */

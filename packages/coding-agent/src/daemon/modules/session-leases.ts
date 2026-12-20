@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { errorMessage, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
+	type LeaseWriter,
 	type MoveControl,
 	type ProjectPathMove,
 	remapMovePath,
@@ -26,6 +27,7 @@ const CLAIMS_FILE = "claims.json";
 interface Lease {
 	/** Connection holding the claim; undefined while the claim waits for its process (an orphan). */
 	owner: string | undefined;
+	writer?: LeaseWriter;
 	/** The claiming process: only it takes an orphan back, and only while it is the same process. */
 	pid: number;
 	startedAt: number | undefined;
@@ -69,6 +71,10 @@ function strings(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every(nonempty);
 }
 
+function leaseWriter(value: unknown): value is LeaseWriter {
+	return isRecord(value) && nonempty(value.id) && Number.isSafeInteger(value.generation);
+}
+
 function sessionInfo(value: unknown, key: string): value is SessionOwnerInfo {
 	return (
 		isRecord(value) &&
@@ -108,10 +114,9 @@ async function allReplies(work: Iterable<Promise<void>>): Promise<void> {
 }
 
 /**
- * Claims and fences belong to RPC connections, not to the room lease, tunnel, or advertised session
- * id. A claim outlives its connection as an orphan when the connection closes while its process
- * lives, or when the daemon is replaced: until the grace ends, only that process can claim the key
- * again (on any connection), so a writer that reconnects keeps its journal.
+ * Claims and fences belong to RPC connections. A later connection of the same writer can
+ * reclaim its keys even before disconnect arrives. Disconnected claims survive as orphans
+ * for a bounded grace period, including across a daemon upgrade.
  */
 export class SessionLeasesModule implements DaemonModule {
 	readonly kind = SESSION_LEASES_KIND;
@@ -167,12 +172,14 @@ export class SessionLeasesModule implements DaemonModule {
 				typeof claim.until !== "number" ||
 				claim.until <= now ||
 				(claim.startedAt !== undefined && typeof claim.startedAt !== "number") ||
+				(claim.writer !== undefined && !leaseWriter(claim.writer)) ||
 				(claim.session !== undefined && !sessionInfo(claim.session, claim.key))
 			) {
 				continue;
 			}
 			this.#claims.set(claim.key, {
 				owner: undefined,
+				writer: claim.writer,
 				pid: claim.pid,
 				startedAt: claim.startedAt,
 				until: claim.until,
@@ -191,8 +198,8 @@ export class SessionLeasesModule implements DaemonModule {
 		for (const key of this.#claims.keys()) {
 			const lease = this.#lease(key);
 			if (!lease) continue;
-			const { pid, startedAt, profile, session } = lease;
-			claims.push({ key, pid, startedAt, profile, session, until: lease.until ?? until });
+			const { pid, startedAt, profile, session, writer } = lease;
+			claims.push({ key, pid, startedAt, profile, session, writer, until: lease.until ?? until });
 		}
 		if (claims.length) await Bun.write(this.#stateFile, JSON.stringify({ claims }));
 	}
@@ -341,8 +348,18 @@ export class SessionLeasesModule implements DaemonModule {
 				lease.session = raw.session;
 				return;
 			}
-			// The claiming process takes its orphan back as a writer reentering on a new connection.
-			const resumed = lease?.owner === undefined && lease?.pid === client.pid && lease.profile === profile;
+			const { writer } = raw;
+			if (writer !== undefined && !leaseWriter(writer)) throw new Error("Invalid session lease writer");
+			// An older client's orphan can only be matched by process. A tagged writer
+			// may also supersede a still-connected predecessor, never a sibling realm.
+			const resumed =
+				!reentrant &&
+				lease?.pid === client.pid &&
+				lease.profile === profile &&
+				(lease.writer
+					? writer?.id === lease.writer.id && writer.generation > lease.writer.generation
+					: lease.owner === undefined) &&
+				isSameProcess(lease.pid, lease.startedAt);
 			if (sessionKey && !reentrant && !resumed) {
 				if (fence && fence.coordinator !== owner) throw this.#fenceError(fence);
 				const reserved = this.#reservations.get(key);
@@ -356,7 +373,14 @@ export class SessionLeasesModule implements DaemonModule {
 					throw new Error("Cannot update session owner information during a project move");
 				}
 				if (resumed) {
+					// Freeze and adoption acknowledgements belong to the original listener.
+					if (lease.owner && this.#fences.size) {
+						for (const move of this.#moves.values()) {
+							if (move.participants.has(lease.owner)) throw this.#fenceError(move);
+						}
+					}
 					lease.owner = owner;
+					lease.writer = writer;
 					lease.until = undefined;
 					lease.refs = 1;
 				} else {
@@ -366,6 +390,7 @@ export class SessionLeasesModule implements DaemonModule {
 			} else {
 				this.#claims.set(key, {
 					owner,
+					writer,
 					pid: client.pid,
 					startedAt: processStartTime(client.pid),
 					profile,

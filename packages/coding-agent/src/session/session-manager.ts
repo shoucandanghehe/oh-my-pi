@@ -154,12 +154,14 @@ import {
 	type SessionLoadResult,
 	visitEntriesFromFile,
 } from "./session-loader";
+import { SessionLeaseLostError, SessionLeaseUnavailableError } from "./lease-client";
 import { generateId, migrateToCurrentVersion } from "./session-migrations";
 import {
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
 	projectSessionDirs,
 	readTerminalBreadcrumbEntry,
+	recordCustomSessionFile,
 	resolveManagedSessionRoot,
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
@@ -173,6 +175,7 @@ import {
 	MemorySessionStorage,
 	SessionFileMissingError,
 	type SessionLine,
+	SessionLockError,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -1117,7 +1120,7 @@ export interface SessionClaimHandle {
  */
 interface OwnedSessionClaim {
 	readonly sessionId: string;
-	release: (() => void) | undefined;
+	release: (() => void | Promise<void>) | undefined;
 	refs: number;
 }
 
@@ -1274,6 +1277,24 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
 		this.name = "SessionPersistenceIndeterminateError";
 		this.operationError = cause;
 		this.recoveryErrors = [...recoveryErrors];
+	}
+}
+
+/** An unconfirmed write lease, with the last attempt to save a private journal. */
+export class SessionRecoveryError extends Error {
+	readonly cleared = Promise.withResolvers<void>();
+
+	constructor(
+		readonly path: string,
+		readonly snapshotFailure?: Error,
+	) {
+		super(
+			snapshotFailure
+				? `Session lock pending; recovery write failed: ${snapshotFailure.message}`
+				: `Session lock pending; recovery journal: ${path}`,
+			{ cause: snapshotFailure },
+		);
+		this.name = "SessionRecoveryError";
 	}
 }
 
@@ -1444,6 +1465,8 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	#recoveryStamp?: SessionBodyStamp;
+	#recoveryTimer?: Timer;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
 	/** Observer notifications withheld until their entries are proven durable. */
@@ -1658,7 +1681,21 @@ export class SessionManager {
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, false);
 	}
 
-	#clearDiskError(): void {
+	#clearDiskError(saved = false): void {
+		if (this.#diskFailure instanceof SessionRecoveryError) {
+			clearTimeout(this.#recoveryTimer);
+			this.#recoveryTimer = undefined;
+			this.#recoveryStamp = undefined;
+			this.#diskFailure.cleared.resolve();
+			if (saved) {
+				try {
+					fs.unlinkSync(this.#diskFailure.path);
+				} catch (error) {
+					if (!isEnoent(error))
+						logger.warn("Could not remove recovered session snapshot", { error: String(error) });
+				}
+			}
+		}
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
 	}
@@ -1681,8 +1718,86 @@ export class SessionManager {
 		for (const observer of this.#persistenceErrorCallbacks) this.#invokePersistenceObserver(observer, error);
 	}
 
+	/** Preserve each completed append even if ownership stays uncertain until process exit. */
+	#saveRecovery(storage: FileSessionStorage, sessionFile: string): SessionRecoveryError {
+		const prior = this.#diskFailure instanceof SessionRecoveryError ? this.#diskFailure : undefined;
+		const file = prior?.path ?? path.join(path.dirname(sessionFile), `.omp-${crypto.randomUUID()}.recovery`);
+		let failure: Error | undefined;
+		try {
+			const stamp = this.#recoveryStamp;
+			const added = stamp && this.#entriesRecordedSince(stamp);
+			if (stamp && added) {
+				if (added.length) {
+					storage.writeRecoverySync(
+						file,
+						added.map(entry => this.#lineFor(entry)),
+						"append",
+					);
+					stamp.entryCount += added.length;
+					stamp.lastEntry = added.at(-1);
+				}
+			} else {
+				const body = this.#serializeBody();
+				storage.writeRecoverySync(file, body.lines, "snapshot");
+				// Recovery files live outside the journal glob, including in custom
+				// session directories. Keep their media reachable for blob GC.
+				recordCustomSessionFile(this.#cwd, path.resolve(file));
+				this.#recoveryStamp = body.stamp;
+			}
+		} catch (error) {
+			this.#recoveryStamp = undefined;
+			failure = toError(error);
+		}
+		if (!this.#recoveryTimer) {
+			this.#recoveryTimer = setTimeout(() => {
+				this.#recoveryTimer = undefined;
+				try {
+					this.#retryLeaseWrite();
+				} catch (error) {
+					logger.warn("Session recovery deferred", { error: String(error) });
+				}
+			}, 1_000).unref();
+		}
+		if (prior && !!prior.snapshotFailure === !!failure) return prior;
+		prior?.cleared.resolve();
+		this.#diskFailureLogged = false;
+		return new SessionRecoveryError(file, failure);
+	}
+
+	#retryLeaseWrite(): void {
+		if (
+			!(this.#diskFailure instanceof SessionRecoveryError) ||
+			this.#released ||
+			this.#atomicEntryBatch ||
+			this.#sessionFileRelocating
+		)
+			return;
+		this.#moveWriter.assertWritable();
+		this.#rewriteSynchronously();
+	}
+
 	#noteDiskFailure(errorLike: unknown): Error {
-		const error = toError(errorLike);
+		let error = toError(errorLike);
+		// A batch can still roll back. Its staged entries must never reach a recovery file.
+		if (error instanceof SessionLeaseUnavailableError && this.#atomicEntryBatch) {
+			return (this.#diskFailure ??= error);
+		}
+		const recovering = this.#diskFailure instanceof SessionRecoveryError;
+		if (
+			(recovering
+				? error !== this.#diskFailure
+				: error instanceof SessionLeaseUnavailableError && !this.#diskFailure) &&
+			this.#storage instanceof FileSessionStorage &&
+			this.#sessionFile &&
+			!this.#released &&
+			!this.#atomicEntryBatch &&
+			!this.#sessionFileRelocating
+		) {
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = true;
+			error = this.#saveRecovery(this.#storage, this.#sessionFile);
+			this.#diskFailure = error;
+		}
 		if (!this.#diskFailure) this.#diskFailure = error;
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
@@ -1747,7 +1862,15 @@ export class SessionManager {
 		if (this.#released || this.#sessionFileRelocating) return false;
 		this.#claimSession();
 		const claim = this.#sessionClaim;
-		return claim !== undefined && claim.sessionId === this.#sessionId && claim.release === undefined;
+		if (!claim || claim.sessionId !== this.#sessionId) return false;
+		if (!claim.release) return true;
+		try {
+			this.#storage.assertSessionClaim?.(claim.sessionId);
+			return false;
+		} catch (error) {
+			if (error instanceof SessionLeaseLostError) return true;
+			throw error;
+		}
 	}
 
 	/**
@@ -1827,6 +1950,14 @@ export class SessionManager {
 	 * Returns the path to retry, or `undefined` to report the conflict as before.
 	 */
 	#recoverFromWriteConflictSync(error: unknown, recoveries: number): string | undefined {
+		if (
+			(error instanceof SessionLockError || error instanceof SessionLeaseLostError) &&
+			recoveries === 0 &&
+			!this.#sessionFileRelocating &&
+			!this.#released
+		) {
+			return this.#moveOffSessionFile("open-elsewhere");
+		}
 		const contested = this.#conflictedSessionFile(error);
 		if (!contested) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
@@ -1848,6 +1979,14 @@ export class SessionManager {
 
 	/** Asynchronous {@link #recoverFromWriteConflictSync}. */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number): Promise<string | undefined> {
+		if (
+			(error instanceof SessionLockError || error instanceof SessionLeaseLostError) &&
+			recoveries === 0 &&
+			!this.#sessionFileRelocating &&
+			!this.#released
+		) {
+			return this.#moveOffSessionFile("open-elsewhere");
+		}
 		const contested = this.#conflictedSessionFile(error);
 		if (!contested) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
@@ -2113,7 +2252,7 @@ export class SessionManager {
 				? this.#moveOffSessionFile("open-elsewhere")
 				: sessionFile;
 		const body = this.#serializeBody();
-		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
+		const options = { expectedSize: this.#expectedDiskSize, sessionId: this.#sessionId, commitGuard };
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
@@ -2148,6 +2287,7 @@ export class SessionManager {
 		if (this.#writer?.isOpen()) return this.#writer;
 
 		this.#writer = this.#storage.openWriter(this.#sessionFile, {
+			sessionId: this.#sessionId,
 			flags: "a",
 			managed: true,
 			onError: err => this.#noteDiskFailure(err),
@@ -2310,7 +2450,7 @@ export class SessionManager {
 			this.#closeWriterEventually();
 			for (let recoveries = 0; ; recoveries++) {
 				try {
-					const options = { expectedSize: this.#expectedDiskSize };
+					const options = { expectedSize: this.#expectedDiskSize, sessionId: this.#sessionId };
 					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 					else this.#storage.writeTextSync(targetPath, joinSessionLines(body.lines), options);
 					break;
@@ -2321,7 +2461,8 @@ export class SessionManager {
 					body = this.#serializeBody();
 				}
 			}
-			this.#clearDiskError();
+			const recovered = this.#diskFailure instanceof SessionRecoveryError;
+			this.#clearDiskError(true);
 			if (this.#storage.defersSyncPublish) {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
@@ -2372,6 +2513,7 @@ export class SessionManager {
 				this.#materializeBreadcrumb();
 				this.#rewriteRequired = false;
 				this.#hasTitleSlot = true;
+				if (recovered && this.#pendingDurabilityNotifications.length) this.#notifyDurableEntries();
 			} else {
 				// Destination body is current on disk; in-memory still needs a
 				// header-cwd rewrite after repoint, but entries are durable.
@@ -2467,6 +2609,7 @@ export class SessionManager {
 				body ??= this.#serializeBody();
 				const options = {
 					expectedSize: this.#expectedDiskSize,
+					sessionId: this.#sessionId,
 					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
 				};
 				try {
@@ -2594,25 +2737,25 @@ export class SessionManager {
 			return;
 		}
 
-		// The first durable entry after draft consumption races the old manager's
-		// close-time GC. Serialize that one transition with the GC; once any
-		// durable entry exists, later appends cannot satisfy its delete predicate.
-		if (
-			this.#storage.withSessionFileLockSync &&
-			this.#draftOnlySessionCleanupArmed &&
-			!isDraftOnlyMetadataEntry(entry) &&
-			this.#entries.every(candidate => candidate === entry || isDraftOnlyMetadataEntry(candidate))
-		) {
-			try {
+		try {
+			// The first durable entry after draft consumption races the old manager's
+			// close-time GC. Serialize that one transition with the GC; once any
+			// durable entry exists, later appends cannot satisfy its delete predicate.
+			if (
+				this.#storage.withSessionFileLockSync &&
+				this.#draftOnlySessionCleanupArmed &&
+				!isDraftOnlyMetadataEntry(entry) &&
+				this.#entries.every(candidate => candidate === entry || isDraftOnlyMetadataEntry(candidate))
+			) {
 				this.#storage.withSessionFileLockSync(this.#sessionFile, () => this.#appendToCurrentSessionFile(entry));
-			} catch (err) {
-				this.#fileIsCurrent = false;
-				this.#rewriteRequired = true;
-				this.#noteDiskFailure(err);
+			} else {
+				this.#appendToCurrentSessionFile(entry);
 			}
-			return;
+		} catch (error) {
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = true;
+			this.#noteDiskFailure(error);
 		}
-		this.#appendToCurrentSessionFile(entry);
 	}
 
 	#appendToCurrentSessionFile(entry: SessionEntry): void {
@@ -2692,6 +2835,11 @@ export class SessionManager {
 		} catch (err) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
+			if (err instanceof SessionLeaseLostError || err instanceof SessionLockError) {
+				this.#moveOffSessionFile("open-elsewhere");
+				this.#rewriteSynchronously();
+				return;
+			}
 			if (err instanceof SessionFileMissingError) {
 				// Deleted from outside while open. Republish every entry now: waiting
 				// for the next write would leave this one only in memory if the
@@ -2770,7 +2918,7 @@ export class SessionManager {
 						await this.#appendWriter().append(line);
 						this.#recordDurableAppend(line);
 					}
-					await this.#storage.updateSessionTitle(sessionFile, update);
+					await this.#storage.updateSessionTitle(sessionFile, update, this.#sessionId);
 					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
 				} catch {
 					if (!(await this.#runFencedAtomicRewrite(epoch))) return;
@@ -3259,11 +3407,12 @@ export class SessionManager {
 	 * Release `claim`'s OS lease at once regardless of remaining references: by {@link close}, and
 	 * by {@link #giveUpSessionClaims} for a session whose file was replaced or that failed closed.
 	 */
-	static #giveUpClaim(claim: OwnedSessionClaim | undefined): void {
+	static #giveUpClaim(claim: OwnedSessionClaim | undefined): void | Promise<void> {
 		if (!claim) return;
 		claim.refs = 0;
-		claim.release?.();
+		const released = claim.release?.();
 		claim.release = undefined;
+		return released;
 	}
 
 	/**
@@ -3667,8 +3816,7 @@ export class SessionManager {
 			// Every persisted move rewrites the journal (at least its header cwd),
 			// even when the path stays the same.
 			await assertSourceIsOurs(this.#sessionFile);
-			this.#claimSession();
-			if (this.#sessionClaim?.release === undefined) {
+			if (this.#sessionOwnedElsewhere()) {
 				throw new SessionMoveRefusedError(
 					`Cannot move session "${this.#sessionFile}": another live omp process writes it. Nothing was moved.`,
 				);
@@ -3863,6 +4011,7 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#forceFileCreation = true;
+		this.#retryLeaseWrite();
 		if (this.#fileIsCurrent && !this.#rewriteRequired) return;
 		await this.#rewriteAtomically();
 	}
@@ -3929,6 +4078,9 @@ export class SessionManager {
 			await this.ensureOnDisk();
 			await this.flush();
 		} catch (error) {
+			// No batch entries were staged. Preserve the live recovery journal
+			// until the writer can prove ownership again.
+			if (error instanceof SessionRecoveryError) throw error;
 			const operationError = toError(error);
 			await this.#authoritativelyRewriteCurrentStateLocked(operationError);
 			this.#notifyDurableEntries();
@@ -3970,6 +4122,15 @@ export class SessionManager {
 			batch.appendOnly = false;
 			const submitted = uncertain ? batch.deferredNotifications.slice() : undefined;
 			this.#rollbackAtomicEntryBatch(batch);
+			const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
+			if (operationError instanceof SessionLeaseUnavailableError && this.#storage instanceof FileSessionStorage) {
+				// Ownership checks run before the append or rename. Only the
+				// surviving, concurrent entries need publication after reconnect.
+				this.#atomicEntryBatch = undefined;
+				this.#pendingDurabilityNotifications.push(...retainedNotifications);
+				this.#clearDiskError();
+				throw this.#noteDiskFailure(operationError);
+			}
 			try {
 				// An append can land before its acknowledgement fails. If the extra bytes belong
 				// to this batch, repair this file rather than treating our own tail as a foreign edit.
@@ -3987,7 +4148,6 @@ export class SessionManager {
 				}
 				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
 			} catch (repairError) {
-				const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
 				this.#pendingDurabilityNotifications.push(...retainedNotifications);
 				this.#atomicEntryBatch = undefined;
 				this.#fileIsCurrent = false;
@@ -3995,7 +4155,6 @@ export class SessionManager {
 				if (repairError instanceof SessionPersistenceIndeterminateError) throw repairError;
 				throw this.#latchIndeterminate(operationError, [toError(repairError)]);
 			}
-			const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
 			this.#atomicEntryBatch = undefined;
 			this.#notifyDurableEntries(retainedNotifications);
 			throw error;
@@ -4021,6 +4180,7 @@ export class SessionManager {
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		this.#retryLeaseWrite();
 		await this.#scheduleDiskWork(async () => {
 			if (this.#writer?.isOpen()) await this.#writer.flush();
 		});
@@ -4050,6 +4210,7 @@ export class SessionManager {
 		this.#moveWriter.assertWritable();
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#atomicEntryBatch) throw new Error("Cannot synchronously flush during an atomic session batch.");
+		this.#retryLeaseWrite();
 		if (this.#diskFailure) throw this.#diskFailure;
 		if (this.#fileIsCurrent && !this.#rewriteRequired) {
 			this.#writer?.flushSync?.();
@@ -4119,11 +4280,14 @@ export class SessionManager {
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist) return;
+		this.#retryLeaseWrite();
+		clearTimeout(this.#recoveryTimer);
+		this.#recoveryTimer = undefined;
 		// Closing gives up this process's ownership claims, those that switches in flight hold
 		// included; a later write reclaims the session.
-		SessionManager.#giveUpClaim(this.#sessionClaim);
+		const releases = [SessionManager.#giveUpClaim(this.#sessionClaim)];
 		this.#sessionClaim = undefined;
-		for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
+		for (const claim of this.#switchClaims.values()) releases.push(SessionManager.#giveUpClaim(claim));
 		this.#switchClaims.clear();
 		// A prior `flushSync` can self-conflict with this manager's own
 		// unconfirmed deferred publish; drain despite the latch so that
@@ -4132,6 +4296,7 @@ export class SessionManager {
 			async () => {
 				const hadWriter = this.#writer !== undefined;
 				await this.#closeWriterHandle();
+				await Promise.all(releases);
 				if (hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
 					this.#fileIsCurrent = true;
 			},
@@ -4214,6 +4379,7 @@ export class SessionManager {
 	 */
 	releaseRetainedEntries(): void {
 		this.seal();
+		this.#recoveryStamp = undefined;
 		this.#entries = [];
 		this.#index.clear();
 		this.#cold = undefined;

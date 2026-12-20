@@ -367,6 +367,31 @@ it("keeps a lost connection's claims for its live process alone until the grace 
 	}
 });
 
+it("transfers a writer's claims before disconnect arrives and fences the superseded connection", async () => {
+	const { call, module } = fixture();
+	const next = { ...live, connectionId: "next" };
+	const id = crypto.randomUUID();
+	const keys = ["session:active", "publish:/active.jsonl"];
+	for (const key of keys) {
+		const first = { profile, key, writer: { id, generation: 1 } };
+		const resume = { profile, key, writer: { id, generation: 2 } };
+		expect(await call(live, "claim", first)).toBe(true);
+		expect(await call(next, "claim", { profile, key, writer: { id: crypto.randomUUID(), generation: 2 } })).toBe(
+			false,
+		);
+		expect(await call(cli, "claim", resume)).toBe(false);
+		expect(await call(next, "claim", resume)).toBe(true);
+		expect(await call(live, "claim", first)).toBe(false);
+		await call(live, "release", { profile, key });
+	}
+	module.disconnected(live);
+	for (const key of keys) {
+		expect(await call(cli, "claim", { profile, key })).toBe(false);
+		await call(next, "release", { profile, key });
+		expect(await call(cli, "claim", { profile, key })).toBe(true);
+	}
+});
+
 it("hands live claims to the next daemon image for their process to take back, once", async () => {
 	using dir = TempDir.createSync("omp-session-leases-");
 	const context = { stateDir: dir.path() } as ModuleContext;
