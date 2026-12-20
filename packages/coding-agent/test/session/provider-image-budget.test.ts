@@ -384,6 +384,21 @@ describe("provider context image budgets", () => {
 			expect(send()).toEqual(first);
 		});
 
+		it("keeps the newest copy of an identical image across both clamps and a warm replay", () => {
+			const evicted = new Set<string>();
+			const pair = user([image("same"), text("between"), image("same")], 0);
+			const full = ctx([pair, ...seq(599, i => user([image(`image-${i}`)], i + 1))]);
+			const counted = clampProviderContextImages(full, DEEPSEEK_MODEL, 0, evicted);
+			const expected = [text("between"), image("same"), text(omitted())];
+			expect(counted.messages[0].content).toEqual(expected);
+			expect(clampProviderContextImageBytes(counted, DEEPSEEK_MODEL, 0, evicted).messages[0].content).toEqual(
+				expected,
+			);
+			expect(clampProviderContextImages(ctx([pair]), DEEPSEEK_MODEL, 0, evicted).messages[0].content).toEqual(
+				expected,
+			);
+		});
+
 		it("keeps a byte-evicted image evicted when the context shrinks", () => {
 			const evicted = new Set<string>();
 			const fourteenMegabytes = "A".repeat(14_000_000);

@@ -178,12 +178,21 @@ function imageScope(message: Message, state: ImageBudgetState): string | undefin
 }
 
 /**
- * An image's eviction key: `<message key>#<content digest>`. Content, not block position: the transforms between the
- * count and byte clamps (resize, unreadable drops, URL decoration) rebuild messages and move blocks, and a re-encoded
- * image is a different image to the byte clamp.
+ * Count identical images from the end: the count clamp removes older copies first, so the survivors keep
+ * their keys when the byte clamp sees the shortened message. Unrelated blocks can move between clamps.
  */
-function contentImageKey(scope: string, part: ImageContent): string {
-	return `${scope}#${imageDigest(part)}`;
+function contentImageKeys(scope: string, content: readonly UserContentBlock[]): string[] {
+	const keys: string[] = [];
+	let copies: Map<string, number> | undefined;
+	for (let i = content.length - 1; i >= 0; i--) {
+		const part = content[i];
+		if (part.type !== "image") continue;
+		const digest = imageDigest(part);
+		const newer = copies?.get(digest) ?? 0;
+		keys.push(`${scope}#${digest}:${newer}`);
+		if (i > 0) (copies ??= new Map()).set(digest, newer + 1);
+	}
+	return keys;
 }
 
 /** A computer result whose route sends its metadata screenshot is one image. */
@@ -207,8 +216,8 @@ function dropEvictedImages(context: Context, model: Model, metadataWire: boolean
 		if (anyEvicted) continue;
 		if (sentScreenshotBytes(message, metadataWire) !== undefined) {
 			anyEvicted = evicted.has(screenshotImageKey(key));
-		} else if (Array.isArray(message.content)) {
-			anyEvicted = message.content.some(part => part.type === "image" && evicted.has(contentImageKey(key, part)));
+		} else if (message.role !== "assistant" && Array.isArray(message.content)) {
+			anyEvicted = contentImageKeys(key, message.content).some(image => evicted.has(image));
 		}
 	}
 	for (const key of evicted) {
@@ -256,10 +265,12 @@ function clampContent(
 ): UserContentBlock[] | undefined {
 	let clamped: UserContentBlock[] | undefined;
 	let dropped = 0;
+	let keys: string[] | undefined;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
 		if (part.type === "image") {
-			const key = scope === undefined ? undefined : contentImageKey(scope, part);
+			if (scope !== undefined) keys ??= contentImageKeys(scope, content);
+			const key = keys?.pop();
 			if (key !== undefined && state.evicted?.has(key)) {
 				clamped ??= content.slice(0, index);
 				dropped++;
