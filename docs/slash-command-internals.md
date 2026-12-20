@@ -443,8 +443,13 @@ there during retry.
 When a journal continues in a new file, BTW opens the complete continuation
 even if the previous writer has since recorded a clean exit. Divergent copies
 are kept and reported, and the other topics remain available.
-BTW shares summaries through `send_to_main_session` inside `bash`. The user
-approves the exact text; arbitrary shell commands remain unavailable in BTW.
+
+BTW reuses Main's tool declarations for prompt caching. Direct read and
+search tools stay direct. For tools Main mounts as commands, BTW accepts
+one literal `bash` invocation at a time, with inline arguments. The thread
+checks the requested operation before running it: for example, `lsp hover`
+is available and `lsp rename` is blocked. `send_to_main_session` asks the
+user to approve the exact summary before sharing it with Main.
 
 Version-1 thread JSON checkpoints and legacy `btw-thread` entries in Main's
 journal require a separate, manually run migration. Opening a workspace

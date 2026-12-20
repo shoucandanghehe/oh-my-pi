@@ -18681,12 +18681,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
-		const readonlyInstructions: AgentMessage = {
+		const readonlyInstructions = {
 			role: "developer",
 			content: [{ type: "text", text: sideChannelReadonlyReminder }],
 			attribution: "agent",
 			timestamp: Date.now(),
-		};
+		} satisfies AgentMessage;
 		const convertMessages = (messages: AgentMessage[], reader: Model | undefined) => {
 			const replay = convertToLlm(replayInterruptedBtwText(messages), reader, this.#obfuscator);
 			return cfgImagesBlockImages.get(settings)
@@ -18843,6 +18843,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					onSessionClosed: options?.onSessionClosed,
 					onStatusChange: options?.onStatusChange,
 					sessionManager,
+					mountedNames: this.#tools.getMountedToolCommandNames(),
 					availableTools: this.#tools
 						.getEnabledToolNames()
 						.map(name => this.#tools.getToolByName(name))
@@ -18864,6 +18865,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					approvalUI: this.#extensionRunner?.hasUI() ? this.#extensionRunner.getUIContext() : undefined,
 					createSession: binding => {
 						sideRuntime = binding;
+						const bash = binding.tools.find(tool => tool.name === "bash");
+						if (bash) readonlyInstructions.content.push({ type: "text", text: bash.description });
 						child.setTools(binding.tools);
 						const session = new AgentSession({
 							agent: child,

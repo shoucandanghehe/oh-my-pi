@@ -93,28 +93,31 @@ describe("Agent.carryWireTools", () => {
 });
 
 describe("Agent wire head per request", () => {
-	it("keeps the parent's pinned definitions across a side conversation's own tool commits", async () => {
-		let wording = "read v1";
-		const parent = new Agent({
-			initialState: { model, tools: [tool("read", () => wording), tool("bash", () => "bash v1")] },
-		});
-		parent.commitWireTools();
-		wording = "read v2";
-		const child = parent.createChild({
-			sessionId: "side",
-			advertiseParentTools: true,
-			initialState: { tools: [tool("read", () => "side read"), tool("find", () => "side find")] },
-		});
-		parent.commitWireTools();
-		child.commitWireTools();
-		const request = await child.buildSideRequestContext([]);
-		expect(request.tools?.map(spec => [spec.name, spec.description])).toEqual([
-			["read", "read v1"],
-			["bash", "bash v1"],
-			["find", "side find"],
-		]);
-		expect(child.state.tools.map(tool => tool.name)).toEqual(["read", "find"]);
-	});
+	it.each(["prefix", "snapshot"] as const)(
+		"keeps the parent's pinned %s across a child's tool commits",
+		async mode => {
+			let wording = "read v1";
+			const parent = new Agent({
+				initialState: { model, tools: [tool("read", () => wording), tool("bash", () => "bash v1")] },
+			});
+			const snapshot = parent.commitWireTools();
+			wording = "read v2";
+			const child = parent.createChild({
+				sessionId: "side",
+				advertiseParentTools: mode === "prefix" ? true : () => snapshot,
+				initialState: { tools: [tool("read", () => "side read"), tool("find", () => "side find")] },
+			});
+			parent.commitWireTools();
+			child.commitWireTools();
+			const request = await child.buildSideRequestContext([]);
+			expect(request.tools?.map(spec => [spec.name, spec.description])).toEqual([
+				["read", "read v1"],
+				["bash", "bash v1"],
+				...(mode === "prefix" ? [["find", "side find"]] : []),
+			]);
+			expect(child.state.tools.map(tool => tool.name)).toEqual(["read", "find"]);
+		},
+	);
 
 	it("sends the head committed with the request's prompt and roster, not one committed during preparation", async () => {
 		const read = tool("read", () => "read v1");
