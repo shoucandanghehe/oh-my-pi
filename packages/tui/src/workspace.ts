@@ -45,6 +45,8 @@ export interface WorkspacePaneMinimum {
 }
 
 export interface WorkspaceOpenOptions extends WorkspacePaneMinimum {
+	/** Take over a visible secondary pane's existing split, preserving its size and position. */
+	readonly replace?: string;
 	/** Split this pane. Defaults to the active pane, then tries other visible panes if it cannot fit. */
 	readonly target?: string;
 	/** Restrict automatic placement to permitted splits, without reflowing the existing tree. */

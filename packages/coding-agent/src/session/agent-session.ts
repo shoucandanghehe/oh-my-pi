@@ -551,7 +551,7 @@ import {
 import { BtwExtensionRuntime } from "./btw-extension-runtime";
 import { type BtwTurnOptions, runCheckpointedBtwTurn } from "./btw-turn";
 import type { EphemeralTurnResult as BtwTurnResult } from "./ephemeral-conversation";
-import type { BtwPromotionLifecycle, BtwPromotionRequest } from "./btw-thread";
+import type { BtwPromotionRequest } from "./btw-thread";
 import {
 	EphemeralConversation,
 	type EphemeralConversationCheckpoint,
@@ -579,7 +579,6 @@ import {
 	BTW_SUMMARY_MESSAGE_TYPE,
 	type BtwSummary,
 	createBtwSummaryMessage,
-	assistantMessageWithReplyText,
 	wrapSteeringForModel,
 	buildReplanTitleContext,
 	buildTitleDriftTurns,
@@ -19836,33 +19835,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		images?: ImageContent[],
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }>;
 	/** Promotes a durable conversation at its frozen anchor, even if Main has advanced. */
-	branchFromBtw(
-		request: BtwPromotionRequest,
-		lifecycle?: BtwPromotionLifecycle,
-	): Promise<{ cancelled: boolean; sessionFile: string | undefined }>;
+	branchFromBtw(request: BtwPromotionRequest): Promise<{ cancelled: boolean; sessionFile: string | undefined }>;
 	async branchFromBtw(
 		input: string | BtwPromotionRequest,
-		answerOrLifecycle?: AssistantMessage | BtwPromotionLifecycle,
+		answer?: AssistantMessage,
 		quickLeafId?: string,
 		quickSessionId?: string,
 		images?: ImageContent[],
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
-		const queued = this.#enterSessionTransition(() =>
-			typeof input === "string"
-				? this.branchFromBtw(input, answerOrLifecycle as AssistantMessage, quickLeafId!, quickSessionId!, images)
-				: this.branchFromBtw(input, answerOrLifecycle as BtwPromotionLifecycle | undefined),
-		);
-		if (queued) return queued;
-		using _transition = this.#beginSessionTransition();
+		if (typeof input === "string") {
+			const queued = this.#enterSessionTransition(() =>
+				this.branchFromBtw(input, answer!, quickLeafId!, quickSessionId!, images),
+			);
+			if (queued) return queued;
+		}
+		using _transition = typeof input === "string" ? this.#beginSessionTransition() : undefined;
 		const previousSessionFile = this.sessionFile;
 		const leafId = typeof input === "string" ? quickLeafId : input.anchorLeafId;
 		const sessionId = typeof input === "string" ? quickSessionId : input.sessionId;
-		const lifecycle =
-			typeof input === "string" ? undefined : (answerOrLifecycle as BtwPromotionLifecycle | undefined);
-		if (!this.sessionManager.getSessionFile()) {
+		if (!previousSessionFile) {
 			throw new Error("Cannot branch /btw: session is not persisted");
 		}
-		if (typeof input !== "string" && !(input.messages?.length ?? input.turns.length)) {
+		if (typeof input !== "string" && !input.messages.length) {
 			throw new Error("Cannot promote BTW: no completed turns");
 		}
 		const matchesAnchor = (anchor: string): boolean =>
@@ -19874,7 +19868,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error("Cannot branch /btw: session changed since /btw started");
 		}
 
-		this.#assertIdleForSnapshot("branch /btw");
+		if (typeof input === "string") this.#assertIdleForSnapshot("branch /btw");
 
 		if (this.#extensionRunner?.hasHandlers("session_before_branch")) {
 			const result = (await this.#extensionRunner.emit({
@@ -19892,51 +19886,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error("Cannot branch /btw: session changed since /btw started");
 		}
 
-		const promotedMessages: AgentMessage[] = [];
-		if (typeof input === "string") {
-			const promotedImages = await this.#normalizeImagesForModel(images);
-			promotedMessages.push({
+		if (typeof input !== "string") {
+			// Only the independent writer changes identity. Main can keep appending past the frozen anchor.
+			const fork = this.sessionManager.cloneCurrentSession();
+			try {
+				const sessionFile = fork.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
+				for (const message of input.messages) {
+					if (
+						message.role === "developer" &&
+						Array.isArray(message.content) &&
+						message.content.some(block => block.type === "text" && block.text === sideChannelReadonlyReminder)
+					)
+						continue;
+					const copied = structuredClone(message);
+					fork.appendMaterializedContextMessage(
+						copied.role === "assistant"
+							? sanitizeAssistantForReparentedHistory(copied)
+							: copied.role === "compactionSummary"
+								? { ...copied, providerPayload: undefined, historyRewriteAt: undefined }
+								: copied,
+					);
+				}
+				await fork.flush();
+				return { cancelled: false, sessionFile };
+			} finally {
+				await fork.close();
+			}
+		}
+		const promotedImages = await this.#normalizeImagesForModel(images);
+		const promotedMessages: AgentMessage[] = [
+			{
 				role: "user",
 				content: [{ type: "text", text: input }, ...(promotedImages ?? [])],
 				attribution: "user",
 				timestamp: Date.now(),
-			});
-			promotedMessages.push(sanitizeAssistantForReparentedHistory(answerOrLifecycle as AssistantMessage));
-		} else if (input.messages) {
-			for (const message of input.messages) {
-				if (
-					message.role === "developer" &&
-					Array.isArray(message.content) &&
-					message.content.some(block => block.type === "text" && block.text === sideChannelReadonlyReminder)
-				)
-					continue;
-				const copied = structuredClone(message);
-				if (copied.role === "assistant") promotedMessages.push(sanitizeAssistantForReparentedHistory(copied));
-				else if (copied.role === "compactionSummary")
-					promotedMessages.push({ ...copied, providerPayload: undefined, historyRewriteAt: undefined });
-				else promotedMessages.push(copied);
-			}
-		} else {
-			for (const turn of input.turns) {
-				const promotedImages = await this.#normalizeImagesForModel(turn.images);
-				const copied = structuredClone({
-					prefix: turn.prefixMessages ?? [],
-					intermediate: turn.intermediateMessages ?? [],
-				});
-				promotedMessages.push(...copied.prefix, {
-					role: "user",
-					content: [{ type: "text", text: turn.input }, ...(promotedImages ?? [])],
-					attribution: "user",
-					timestamp: turn.timestamp,
-				});
-				promotedMessages.push(
-					...copied.intermediate.map(message =>
-						message.role === "assistant" ? sanitizeAssistantForReparentedHistory(message) : message,
-					),
-					assistantMessageWithReplyText(turn.assistantMessage, turn.replyText),
-				);
-			}
-		}
+			},
+			sanitizeAssistantForReparentedHistory(answer!),
+		];
 
 		await withTimeout(
 			this.#cancelPostPromptTasks(),
@@ -19961,7 +19947,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
-		let promotionPrepared = false;
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
@@ -19972,20 +19957,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#invalidateBranch();
-				if (lifecycle) {
-					promotionPrepared = true;
-					await lifecycle.prepare();
-					if (!matchesAnchor(leafId)) throw new Error("Cannot promote BTW: frozen anchor changed");
-				}
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
-			} catch (error) {
-				if (promotionPrepared && !sessionTransitioned) await lifecycle?.rollback();
-				throw error;
 			} finally {
 				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}

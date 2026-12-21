@@ -28,6 +28,13 @@ export function consoleStateLabel(
 	return { tone: "error", text: `exit ${exitCode}` };
 }
 
+// A nested session has already laid out the entire grid. Wrapping its rows a second time
+// would push the top of the screen off the pane and displace the editor cursor.
+defineRolePainter("col", "omp.session.pty", (node, cx): Block => {
+	const { rows = [], cursor } = termOf<Block>(node);
+	return { rows: rows.map(row => truncate(styleReplayedRow(row, ""), cx.width)), cursor };
+});
+
 defineRolePainter("col", "omp.overlay.console", (node, cx): Block => {
 	const theme = cx.theme;
 	const term = termOf<PtyConsoleTerm>(node);

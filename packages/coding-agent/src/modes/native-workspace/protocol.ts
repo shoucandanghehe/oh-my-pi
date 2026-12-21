@@ -12,4 +12,8 @@ export type NativePaneToHost =
 	| { type: "capabilities"; capabilities: TerminalCapabilities }
 	| { type: "input"; event: InputEvent };
 
-export type NativePaneToRelay = { type: "write"; data: string } | { type: "title"; title: string } | { type: "stop" };
+export type NativePaneToRelay =
+	| { type: "write"; data: string }
+	| { type: "title"; title: string }
+	| { type: "resume"; sessionFile: string }
+	| { type: "stop" };

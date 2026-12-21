@@ -413,6 +413,7 @@ export class TerminalWorkspace implements AnsiWorkspace {
 		this.#panes.set(id, pane);
 		this.endPointer();
 		batch(() => {
+			if (options.replace !== undefined) this.close(options.replace);
 			this.#layout.set(layout);
 			if (options.focus !== false) this.#focused.set(id);
 		});
@@ -421,6 +422,12 @@ export class TerminalWorkspace implements AnsiWorkspace {
 
 	#openPlacement(entry: Leaf, options: WorkspaceOpenOptions): WorkspacePlacement | undefined {
 		const current = this.#geometry.read();
+		if (options.replace !== undefined) {
+			const rect = current.panes.get(options.replace);
+			if (!rect || options.replace === MAIN) return undefined;
+			const layout = replacePane(this.#layout.peek(), options.replace, () => entry)!;
+			return { layout, rect, splits: 0 };
+		}
 		const targets =
 			options.target === undefined
 				? [...new Set([this.#focused.peek(), ...current.panes.keys()])]

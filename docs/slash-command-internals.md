@@ -451,6 +451,11 @@ checks the requested operation before running it: for example, `lsp hover`
 is available and `lsp rename` is blocked. `send_to_main_session` asks the
 user to approve the exact summary before sharing it with Main.
 
+After a reply finishes, `/promote` opens an independent Main session in
+the same pane. The fork includes the frozen Main context and the thread's
+conversation, has normal Main tools and commands, and appears in `/resume`.
+The original Main session and other BTW threads keep running.
+
 Version-1 thread JSON checkpoints and legacy `btw-thread` entries in Main's
 journal require a separate, manually run migration. Opening a workspace
 neither loads, rewrites, nor archives those legacy records, and OMP does not

@@ -1,13 +1,15 @@
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
+import { resolveCliEntryCmd } from "../../subprocess/worker-client";
 import type { NativePaneToHost, NativePaneToRelay } from "./protocol";
 
-/** Own only this pane's PTY. The parent process owns TSP and the UI; no session is loaded here. */
+/** Relay the pane until close or hand its terminal to an independent session on promotion. */
 export async function runNativePaneRelay(endpoint: string): Promise<void> {
 	const driver = createTerminalDriver();
 	const socket = new WebSocket(endpoint);
 	const done = Promise.withResolvers<void>();
 	let stopping: Promise<void> | undefined;
 	let ready = false;
+	let sessionFile: string | undefined;
 	const send = (message: NativePaneToHost): void => {
 		if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
 	};
@@ -55,6 +57,10 @@ export async function runNativePaneRelay(endpoint: string): Promise<void> {
 				case "title":
 					driver.setTitle(message.title);
 					break;
+				case "resume":
+					sessionFile = message.sessionFile;
+					stop();
+					break;
 				case "stop":
 					stop();
 					break;
@@ -66,4 +72,12 @@ export async function runNativePaneRelay(endpoint: string): Promise<void> {
 	socket.addEventListener("close", () => stop());
 	socket.addEventListener("error", () => stop(new Error("Native workspace pane could not connect to Main")));
 	await done.promise;
+	if (sessionFile) {
+		const child = Bun.spawn([...resolveCliEntryCmd(), "--restore", sessionFile], {
+			stdin: "inherit",
+			stdout: "inherit",
+			stderr: "inherit",
+		});
+		process.exitCode = await child.exited;
+	}
 }

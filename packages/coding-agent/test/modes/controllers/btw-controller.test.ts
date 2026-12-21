@@ -29,6 +29,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { BtwManager } from "@oh-my-pi/pi-coding-agent/session/btw-manager";
+import type { BtwPromotionRequest } from "@oh-my-pi/pi-coding-agent/session/btw-thread";
 import { BtwSessionStore } from "@oh-my-pi/pi-coding-agent/session/btw-session-store";
 import type { BtwTurnOptions } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { recordAgentsContinued } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
@@ -482,6 +483,69 @@ describe("BtwController in Tern and durable workspaces", () => {
 			]);
 		},
 	);
+
+	it("promotes a completed thread while Main and a sibling continue their own turns", async () => {
+		const manager = SessionManager.create(harness.cwd, harness.cwd, undefined, { suppressBreadcrumb: true });
+		const original = manager.getSessionFile();
+		const release = Promise.withResolvers<void>();
+		const hold = async () => {
+			await release.promise;
+			return { content: ["Finished independently"] };
+		};
+		const side = createMockModel({ responses: [hold, { content: ["Fork answer"] }] });
+		const { session, mock } = harness.create({
+			sessionManager: manager,
+			settings: { "title.generator": "tiny" },
+			mock: { responses: [hold] },
+			config: { sideStreamFn: side.stream },
+		});
+		vi.spyOn(AgentSession.prototype, "generateTitle").mockResolvedValue(null);
+		const { adapter, pane } = nativeWorkspace();
+		let forkFile: string | undefined;
+		const ctx = {
+			...makeCtx(session),
+			sessionManager: manager,
+			async handleBtwPromotion(request: BtwPromotionRequest) {
+				const result = await session.branchFromBtw(request);
+				forkFile = result.sessionFile;
+				adapter.close();
+				return !result.cancelled;
+			},
+		};
+		await using _ui = await nativeShell(ctx.shell);
+		const controller = new BtwController(ctx, adapter);
+		const main = session.prompt("Main input");
+		try {
+			await waitFor(() => mock.calls.length === 1);
+			await controller.start("Sibling");
+			await waitFor(() => side.calls.length === 1);
+			await controller.start("Fork question");
+			await waitFor(() => notesIn(ctx.shell).some(note => note.text().includes("Fork answer")));
+			notesIn(ctx.shell)[1]!.press("btw-open-thread");
+			await waitFor(() => pane() !== undefined);
+			pane()!.surface.focused()!.handlers.onSend!("/promote", { type: "send", key: "", text: "/promote" });
+			await waitFor(() => forkFile !== undefined && notesIn(ctx.shell).length === 1);
+			expect(manager.getSessionFile()).toBe(original);
+			expect(session.isStreaming).toBe(true);
+			expect(side.calls[0]!.options?.signal?.aborted).toBe(false);
+			release.resolve();
+			await main;
+			await waitFor(() => noteIn(ctx.shell).text().includes("Finished independently"));
+			const fork = await SessionManager.open(forkFile!, harness.cwd, undefined, { suppressBreadcrumb: true });
+			try {
+				const messages = fork
+					.buildSessionContext()
+					.messages.filter(m => m.role === "user" || m.role === "assistant");
+				expect(messageTexts(messages)).toEqual(["Main input", "Fork question", "Fork answer"]);
+			} finally {
+				await fork.close();
+			}
+		} finally {
+			release.resolve();
+			await main;
+			await controller.dispose();
+		}
+	});
 
 	it("parks both quick questions with Main and continues each journal once after reopening", async () => {
 		const manager = SessionManager.create(harness.cwd, harness.cwd, undefined, { suppressBreadcrumb: true });

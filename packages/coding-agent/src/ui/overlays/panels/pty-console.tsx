@@ -101,6 +101,7 @@ export class PtyConsoleModel {
 	readonly exitCode = signal<number | undefined>(undefined);
 	/** The visible screen rows (SGR kept). */
 	readonly screen = signal<readonly string[]>([]);
+	readonly cursor = signal<{ row: number; col: number } | undefined>(undefined);
 	/** The PTY grid's width in cells. */
 	readonly cols: Signal<number>;
 	readonly #replay: PtyReplay;
@@ -136,13 +137,17 @@ export class PtyConsoleModel {
 
 	/** Follow a terminal of `columns`×`rows` cells: resize the screen and the PTY. */
 	fit(columns: number, rows: number): void {
-		const grid = PtyConsoleModel.gridFor(columns, rows);
+		this.resize(PtyConsoleModel.gridFor(columns, rows));
+	}
+
+	resize(grid: { cols: number; rows: number }): void {
 		if (grid.cols === this.#cols && grid.rows === this.#rows) return;
 		this.#cols = grid.cols;
 		this.#rows = grid.rows;
 		this.cols.set(grid.cols);
 		this.#replay.resize(grid.cols, grid.rows);
 		this.screen.set(this.#replay.screen());
+		this.cursor.set(this.#replay.cursor);
 		try {
 			this.#handlers.onResize(grid.cols, grid.rows);
 		} catch {
@@ -170,6 +175,7 @@ export class PtyConsoleModel {
 		while (this.#queue.length > 0) {
 			await this.#replay.write(this.#queue.shift()!);
 			this.screen.set(this.#replay.screen());
+			this.cursor.set(this.#replay.cursor);
 		}
 		this.#writing = false;
 		const waiters = this.#flushed;
@@ -198,10 +204,6 @@ export class PtyConsoleModel {
 
 	key(key: KeyEvent): boolean {
 		if (this.state() !== "running") return false;
-		if (key.id === "escape" && key.kind !== "release") {
-			this.#handlers.onKill();
-			return true;
-		}
 		const bytes = ptyKeyBytes(key, this.#replay.applicationCursorKeys());
 		if (bytes) this.#handlers.onInput(bytes);
 		return true;
@@ -257,7 +259,11 @@ export function PtyConsole(props: {
 				exitCode: model.exitCode(),
 				screen: model.screen(),
 			})}
-			onKey={key => model.key(key)}
+			onKey={key => {
+				if (key.id !== "escape" || key.kind === "release" || model.state() !== "running") return model.key(key);
+				model.kill();
+				return true;
+			}}
 			onPaste={paste => model.paste(paste.text)}
 			onAction={act => {
 				if (act === KILL_ACTION) model.kill();
