@@ -39,7 +39,7 @@ import { actionKey } from "../../ui/keys/hints";
 import type { SideFigureOptions } from "../../ui/overlays/panels/btw-figures";
 import { BtwManager, type BtwThread } from "../../session/btw-manager";
 import { BtwSessionStore } from "../../session/btw-session-store";
-import type { BtwPromotionLifecycle, BtwPromotionRequest } from "../../session/btw-thread";
+import type { BtwPromotionRequest } from "../../session/btw-thread";
 import { EphemeralConversation, projectBtwMessages } from "../../session/ephemeral-conversation";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { parseCompactArgs } from "../../session/compaction";
@@ -113,7 +113,7 @@ export interface BtwWorkspaceAdapter {
 }
 
 type BtwHost = InteractiveModeContext & {
-	handleBtwPromotion?(request: BtwPromotionRequest, lifecycle: BtwPromotionLifecycle): Promise<boolean>;
+	handleBtwPromotion?(request: BtwPromotionRequest): Promise<boolean>;
 };
 
 interface DurableWorkspace {
@@ -1712,7 +1712,7 @@ export class BtwController {
 		if (
 			this.#busy() ||
 			this.#answeringBtw() ||
-			(this.#durable && this.#hasDurableWork(this.#durable))
+			this.#durable?.manager.children.some(thread => this.#threadBusy(thread))
 		)
 			return this.#hint("Wait for the current /btw answer to finish or cancel it before moving.");
 		this.#transitionCount++;
@@ -2645,9 +2645,7 @@ export class BtwController {
 			!this.#owns(workspace) ||
 			this.ctx.focusedAgentId ||
 			this.#branchInFlight ||
-			this.#transitionCount > 0 ||
-			workspace.owner.isStreaming ||
-			this.#hasDurableWork(workspace)
+			this.#transitionCount > 0
 		)
 			return false;
 		const thread = workspace.manager.thread(key);
@@ -2655,20 +2653,19 @@ export class BtwController {
 		return (
 			thread !== undefined &&
 			anchor != null &&
+			!this.#threadBusy(thread) &&
 			this.#completedMessages(thread) !== undefined &&
 			workspace.owner.sessionManager.getEntry(anchor) !== undefined
 		);
 	}
 
-	#hasDurableWork(workspace: DurableWorkspace): boolean {
-		return workspace.manager.children.some(thread => {
-			const session = thread.conversation.session;
-			return (
-				thread.phase === "running" ||
-				(threadSubmissions.get(thread)?.pending ?? 0) > 0 ||
-				Boolean(session && (session.isCompacting || sessionCommandQueue(session).holdsInput))
-			);
-		});
+	#threadBusy(thread: BtwThread): boolean {
+		const session = thread.conversation.session;
+		return (
+			thread.phase === "running" ||
+			(threadSubmissions.get(thread)?.pending ?? 0) > 0 ||
+			Boolean(session && (session.isCompacting || sessionCommandQueue(session).holdsInput))
+		);
 	}
 
 	async #promote(workspace: DurableWorkspace, key: string): Promise<boolean> {
@@ -2680,25 +2677,16 @@ export class BtwController {
 		this.#branchInFlight = true;
 		if (quick?.key === key) quick.panel?.markBranching();
 		try {
+			if (!this.#pane && !(await this.#openDurable(workspace, key))) return false;
 			await this.flush();
-			const promoted = await this.ctx.handleBtwPromotion?.(
-				{ anchorLeafId: thread.anchorLeafId!, sessionId: workspace.sessionId, turns: [...thread.turns], messages },
-				{
-					prepare: async () => {
-						if (!manager.preparePromotion(key)) throw new Error("BTW thread is no longer promotable");
-						await manager.flushEvents();
-					},
-					rollback: async () => {
-						if (manager.rollbackPromotion(key)) await manager.flushEvents();
-					},
-				},
-			);
+			const promoted = await this.ctx.handleBtwPromotion?.({
+				anchorLeafId: thread.anchorLeafId!,
+				sessionId: workspace.sessionId,
+				messages,
+			});
 			if (!promoted) return false;
-			try {
-				await manager.completePromotion(key);
-			} finally {
-				await this.#disposeDurable();
-			}
+			if (quick?.key === key) this.#dismissQuick(false);
+			await manager.remove(key, "promoted");
 			return true;
 		} catch (error) {
 			this.ctx.showError(sanitizeErrorLine(`Cannot branch /btw: ${toError(error).message}`));

@@ -142,7 +142,7 @@ import {
 } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
-import type { BtwPromotionLifecycle, BtwPromotionRequest } from "../session/btw-thread";
+import type { BtwPromotionRequest } from "../session/btw-thread";
 import type { PausedExitParticipant, RestoredQueuedMessage } from "../session/agent-session-types";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { AsyncJobSnapshotItem } from "../session/agent-session-types";
@@ -284,6 +284,7 @@ import { SelectorController } from "./controllers/selector-controller";
 import { SessionFocusController } from "./controllers/session-focus-controller";
 import { animatePanePetrification, NativeAgentPanes } from "./controllers/native-agent-panes";
 import { NativeWorkspace } from "./native-workspace/workspace";
+import { openPromotedSession } from "./promoted-session-pane";
 import { SSHCommandController } from "./controllers/ssh-command-controller";
 import { TanCommandController } from "./controllers/tan-command-controller";
 import { TerminalActivityController } from "./controllers/terminal-activity-controller";
@@ -8851,15 +8852,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async handleBtwPromotion(request: BtwPromotionRequest, lifecycle: BtwPromotionLifecycle): Promise<boolean> {
-		const result = await this.session.branchFromBtw(request, lifecycle);
-		if (result.cancelled) return false;
-		this.#omfgController.dispose();
-		this.#cleanseController.dispose();
-		await this.renderInitialMessages({ clearTerminalHistory: true });
-		this.updateEditorBorderColor();
-		this.showStatus(result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw");
-		return true;
+	async handleBtwPromotion(request: BtwPromotionRequest): Promise<boolean> {
+		const { cancelled, sessionFile } = await this.session.branchFromBtw(request);
+		if (cancelled || !sessionFile) return false;
+		const ansi = this.shell.host?.ansiWorkspace;
+		const opened = this.nativeWorkspace
+			? this.nativeWorkspace.resumeInPane("btw", sessionFile)
+			: ansi &&
+				(await openPromotedSession(ansi, sessionFile, this.sessionManager.getCwd(), error =>
+					this.showError(error),
+				));
+		if (!opened) this.showError(`BTW pane closed. Resume the fork with /resume ${path.basename(sessionFile)}`);
+		return Boolean(opened);
 	}
 
 	handleOmfgCommand(complaint: string): Promise<void> {

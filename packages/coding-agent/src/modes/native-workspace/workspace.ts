@@ -260,15 +260,26 @@ export class NativeWorkspace {
 			throw new Error("Native workspace view closed while opening or focusing");
 	}
 
-	#close(entry: PaneEntry): void {
+	resumeInPane(key: string, sessionFile: string): boolean {
+		const entry = this.#panes.get(key);
+		if (!entry?.view || !entry.socket) return false;
+		this.#close(entry, sessionFile);
+		return true;
+	}
+
+	#close(entry: PaneEntry, sessionFile?: string): void {
 		if (this.#panes.get(entry.key) !== entry) return;
 		this.#panes.delete(entry.key);
 		const block = entry.block;
-		if (block !== undefined) this.#closePane(block);
+		if (block !== undefined) {
+			if (sessionFile) this.#layout?.remove(block);
+			else this.#closePane(block);
+		}
 		try {
 			entry.stopRenderer?.();
 		} finally {
 			entry.connection?.close();
+			if (sessionFile) entry.driver.send({ type: "resume", sessionFile });
 			void entry.driver.stop();
 			if (this.#panes.size === 0) {
 				this.#server?.stop();

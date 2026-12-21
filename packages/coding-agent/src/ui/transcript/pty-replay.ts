@@ -188,6 +188,11 @@ export class PtyReplay {
 		this.#terminal?.resize(cols, rows);
 	}
 
+	get cursor(): { row: number; col: number } | undefined {
+		const buffer = this.#terminal?.buffer.active;
+		if (buffer) return { row: buffer.cursorY, col: Math.min(buffer.cursorX, this.#cols - 1) };
+	}
+
 	/** Whether the cursor sits after text on its row, where a line prompt leaves it. */
 	cursorAfterText(): boolean {
 		return (this.#terminal?.buffer.active.cursorX ?? 0) > 0;

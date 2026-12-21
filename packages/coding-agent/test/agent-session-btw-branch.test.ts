@@ -134,7 +134,6 @@ it("promotes a durable topic at its frozen anchor and keeps paired tool messages
 	const result = await session.branchFromBtw({
 		sessionId: manager.getSessionId(),
 		anchorLeafId: anchor,
-		turns: [],
 		messages: [
 			{ role: "user", content: "check this file", timestamp: 3 },
 			childCall,
@@ -150,6 +149,8 @@ it("promotes a durable topic at its frozen anchor and keeps paired tool messages
 		],
 	});
 	expect(result.cancelled).toBe(false);
+	expect(manager.getSessionFile()).not.toBe(result.sessionFile);
+	expect(manager.buildSessionContext().messages.at(-1)).toMatchObject({ content: "Main advanced independently" });
 	await manager.flush();
 	const reopened = await SessionManager.open(result.sessionFile!);
 	try {

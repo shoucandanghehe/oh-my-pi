@@ -142,7 +142,6 @@ export class BtwManager {
 	readonly #onChange: BtwManagerOptions["onChange"];
 	readonly #threads = new Map<string, BtwThread>();
 	readonly #childKeys: string[] = [];
-	readonly #preparedPromotions = new Set<string>();
 	readonly #removals = new Map<string, Promise<boolean>>();
 	readonly #stopping = new Map<string, Promise<void>>();
 	readonly #dirtyDrafts = new Set<string>();
@@ -307,34 +306,6 @@ export class BtwManager {
 		return true;
 	}
 
-	preparePromotion(key: string): boolean {
-		const thread = this.#threads.get(key);
-		if (!thread || thread.phase === "running" || this.#preparedPromotions.has(key)) {
-			return false;
-		}
-		this.#appendEvent({ version: 1, op: "remove", key, reason: "promoted" });
-		this.#preparedPromotions.add(key);
-		return true;
-	}
-
-	rollbackPromotion(key: string): boolean {
-		const thread = this.#threads.get(key);
-		if (!thread || !this.#preparedPromotions.delete(key)) return false;
-		this.#appendEvent(this.#createEvent(thread));
-		if (thread.draft || thread.draftImages.length || thread.draftImageLinks.length) this.#dirtyDrafts.add(key);
-		this.persistDraft(key);
-		return true;
-	}
-
-	async completePromotion(key: string): Promise<boolean> {
-		if (!this.#preparedPromotions.delete(key)) return false;
-		this.#subscriptions.get(key)?.();
-		this.#subscriptions.delete(key);
-		await this.#threads.get(key)?.conversation.disposeExtensionRuntime();
-		await this.#removeSession?.(key);
-		return this.#forget(key);
-	}
-
 	remove(key: string, reason: "deleted" | "promoted"): Promise<boolean> {
 		const pending = this.#removals.get(key);
 		if (pending) return pending;
@@ -351,9 +322,7 @@ export class BtwManager {
 		thread.request = undefined;
 		thread.abortController = undefined;
 		abortController?.abort();
-		if (!this.#preparedPromotions.has(key)) {
-			this.#appendEvent({ version: 1, op: "remove", key, reason });
-		}
+		this.#appendEvent({ version: 1, op: "remove", key, reason });
 		await this.#flushEvents?.();
 		this.#subscriptions.get(key)?.();
 		this.#subscriptions.delete(key);
@@ -370,7 +339,6 @@ export class BtwManager {
 			this.#onChange?.();
 			throw error;
 		}
-		this.#preparedPromotions.delete(key);
 		return this.#forget(key);
 	}
 
@@ -688,7 +656,6 @@ export class BtwManager {
 		await this.dispose();
 		this.#threads.clear();
 		this.#childKeys.length = 0;
-		this.#preparedPromotions.clear();
 		this.#dirtyDrafts.clear();
 		this.#activeKey = undefined;
 	}
