@@ -15,7 +15,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { cfgCompactionExperimentalContextManagement } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sshFileTransfer from "@oh-my-pi/pi-coding-agent/ssh/file-transfer";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -212,7 +211,6 @@ describe("GrepTool internal URL resolution", () => {
 
 	it("greps the caller-bound full current branch without materializing a session file", async () => {
 		const settings = Settings.isolated({ "grep.contextBefore": 0, "grep.contextAfter": 0 });
-		cfgCompactionExperimentalContextManagement.set(settings, true);
 		const branch = [
 			{
 				type: "message",

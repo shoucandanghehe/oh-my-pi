@@ -43,7 +43,6 @@ import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-import { cfgCompactionExperimentalContextManagement } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { stubTool, useSessionHarness } from "../helpers/agent-session-9";
 import { userMessage as user } from "../helpers/agent-session-8";
 import { resourceText } from "../helpers/resource-text";
@@ -849,7 +848,6 @@ describe("history:// protocol", () => {
 
 		const read = (model: Model) =>
 			InternalUrlRouter.instance().resolve("history://current/full", {
-				experimentalContextManagement: true,
 				getSessionBranch: () => entries,
 				session: { getActiveModel: () => model } as unknown as ToolSession,
 			});
@@ -868,7 +866,6 @@ describe("history:// protocol", () => {
 		// A query option `history://<id>` does not take is ignored, not read as a transcript view.
 		for (const route of ["history://current/full", "history://current/full?unexpected=true"]) {
 			const resource = await InternalUrlRouter.instance().resolve(route, {
-				experimentalContextManagement: true,
 				getSessionBranch: () => branch,
 			});
 
@@ -883,19 +880,17 @@ describe("history:// protocol", () => {
 
 	it("reads bare history://current as the caller's own branch when no agent is named current", async () => {
 		const resource = await InternalUrlRouter.instance().resolve("history://current", {
-			experimentalContextManagement: true,
 			getSessionBranch: currentBranchFixture,
 		});
 		expect(resource.content).toContain("latest raw request survives");
 		await expect(InternalUrlRouter.instance().resolve("history://current")).rejects.toThrow(
-			"experimentalContextManagement",
+			"bound live session branch",
 		);
 	});
 
 	it("narrows current-branch history with the query options of history://<id>", async () => {
 		const read = (route: string) =>
 			InternalUrlRouter.instance().resolve(route, {
-				experimentalContextManagement: true,
 				getSessionBranch: currentBranchFixture,
 			});
 		for (const route of ["history://current/full?turns=-1", "history://current?turns=-1"]) {
@@ -931,7 +926,6 @@ describe("history:// protocol", () => {
 		]) as unknown as SessionEntry[];
 		const read = (route: string) =>
 			InternalUrlRouter.instance().resolve(route, {
-				experimentalContextManagement: true,
 				getSessionBranch: () => entries,
 				session: {
 					getActiveModel: () => getBundledModel("anthropic", "claude-sonnet-4-5"),
@@ -969,7 +963,6 @@ describe("history:// protocol", () => {
 		// A reader that takes reasoning back, so only the budget decides.
 		const read = (route: string) =>
 			InternalUrlRouter.instance().resolve(route, {
-				experimentalContextManagement: true,
 				getSessionBranch: () => entries,
 				session: { getActiveModel: () => getBundledModel("openai", "gpt-4o-mini") } as unknown as ToolSession,
 			});
@@ -984,7 +977,6 @@ describe("history:// protocol", () => {
 
 	it("reads original branch evidence after the selected model context was revised", async () => {
 		const settings = Settings.isolated();
-		cfgCompactionExperimentalContextManagement.set(settings, true);
 		const manager = SessionManager.inMemory();
 		const id = manager.appendMessage({ role: "user", content: "Original evidence before pruning", timestamp: 1 });
 		const original = manager.getEntry(id);
@@ -1008,25 +1000,23 @@ describe("history:// protocol", () => {
 		expect(fullHistory).not.toContain("[elided]");
 	});
 
-	it("rejects current/full when disabled or without a caller-bound branch", async () => {
-		await expect(
-			InternalUrlRouter.instance().resolve("history://current/full", {
-				experimentalContextManagement: false,
-				getSessionBranch: currentBranchFixture,
+	it("keeps current/full bound to the live journal owner", async () => {
+		const manager = SessionManager.inMemory();
+		const tool = new ReadTool(
+			makeToolSession(os.tmpdir(), undefined, {
+				sessionManager: manager,
+				getSessionId: () => "foreign-session",
 			}),
-		).rejects.toThrow("experimentalContextManagement");
-		await expect(
-			InternalUrlRouter.instance().resolve("history://current/full", {
-				experimentalContextManagement: true,
-			}),
-		).rejects.toThrow("bound live session branch");
+		);
+		await expect(tool.execute("foreign", { path: "history://current/full" })).rejects.toThrow(
+			"bound live session branch",
+		);
 	});
 
 	it("rejects malformed current history routes without consulting agent history", async () => {
 		for (const route of ["history://current/full/", "history://current/extra", "history://current/full#entry"]) {
 			await expect(
 				InternalUrlRouter.instance().resolve(route, {
-					experimentalContextManagement: true,
 					getSessionBranch: currentBranchFixture,
 				}),
 			).rejects.toThrow("Invalid history://current route");
@@ -1035,7 +1025,6 @@ describe("history:// protocol", () => {
 
 	it("read applies selectors to caller-bound full history", async () => {
 		const settings = Settings.isolated();
-		cfgCompactionExperimentalContextManagement.set(settings, true);
 		const branch = currentBranchFixture();
 		const manager = {
 			getBranch: () => branch,

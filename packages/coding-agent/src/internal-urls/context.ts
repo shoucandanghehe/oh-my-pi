@@ -5,12 +5,11 @@
  */
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
-import { getExperimentalContextSession } from "../tools/context-notes";
+import { ownedSessionJournal } from "../tools/context-notes";
 import type { MCPElicitHandler } from "../mcp/types";
 import type { LocalProtocolOptions } from "./local-protocol";
 import type { ResolveContext, WriteContext } from "./types";
 
-import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { rawSessionEntry } from "../session/session-entries";
 
 /**
@@ -58,8 +57,10 @@ export function sessionResolveContext(
 		elicit: options.elicit,
 		sessionFile: session.getSessionFile() ?? undefined,
 		sessionStorage: session.sessionManager?.getStorage?.(),
-		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
-		getSessionBranch: () => getExperimentalContextSession(session).getBranch().map(rawSessionEntry),
+		getSessionBranch: () => {
+			const manager = ownedSessionJournal(session);
+			return typeof manager === "string" ? undefined : manager.getBranch().map(rawSessionEntry);
+		},
 		sessionId: owningSessionId(session),
 		agentRegistry: session.agentRegistry,
 		localProtocolOptions: contextLocalProtocolOptions(session),

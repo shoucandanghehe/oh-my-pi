@@ -17,7 +17,7 @@ import { ContextNotesTool, NewContextTool } from "@oh-my-pi/pi-coding-agent/tool
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-import { cfgCompactionExperimentalContextManagement } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { cfgCompactionContextNotes } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 const NOW = "2026-09-04T00:00:00.000Z";
 
@@ -54,7 +54,7 @@ function toolSession(
 
 describe("experimental context notes", () => {
 	function fixture(manager = SessionManager.inMemory()) {
-		const settings = Settings.isolated({ "compaction.experimentalContextManagement": true });
+		const settings = Settings.isolated();
 		const tool = ContextNotesTool.createIf(toolSession(settings, manager));
 		if (!tool) throw new Error("expected context notes tool");
 		return { manager, settings, tool };
@@ -143,7 +143,7 @@ describe("experimental context notes", () => {
 		const { manager, settings } = fixture();
 		const advisorBound = toolSession(settings, manager, "advisor-session");
 		expect(ContextNotesTool.createIf(advisorBound)).toBeNull();
-		cfgCompactionExperimentalContextManagement.override(settings, false);
+		cfgCompactionContextNotes.override(settings, false);
 		const disabled = toolSession(settings, manager);
 		expect(ContextNotesTool.createIf(disabled)).toBeNull();
 		expect(NewContextTool.createIf(disabled)).toBeNull();
@@ -164,14 +164,14 @@ describe("experimental context notes", () => {
 				if (change === "diverge") manager.branch(root);
 				if (change === "diverge" || change === "advance") manager.appendCustomEntry("new leaf");
 				if (change === "navigate to descendant") manager.branch(child);
-				if (change === "disable") cfgCompactionExperimentalContextManagement.override(settings, false);
+				if (change === "disable") cfgCompactionContextNotes.override(settings, false);
 				disk.resolve();
 				if (change === "advance") {
 					await pending;
 					expect(getContextNotes(manager.getBranch())?.text).toBe("keep me");
 				} else {
 					await expect(pending).rejects.toThrow(
-						change === "disable" ? "Experimental context management is disabled." : "session branch changed",
+						change === "disable" ? "Persistent context notes are disabled." : "session branch changed",
 					);
 					expect(getContextNotes(manager.getBranch())).toBeUndefined();
 				}

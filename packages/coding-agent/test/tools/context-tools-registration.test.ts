@@ -7,11 +7,15 @@ import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 const CONTEXT_TOOLS = ["context_notes", "new_context"];
 
-function createSession(enabled: boolean, { restricted = false, idSuffix = "" } = {}): ToolSession {
+function createSession(notes: boolean, { restricted = false, idSuffix = "" } = {}): ToolSession {
 	const sessionManager = SessionManager.inMemory();
 	return toolSession({
 		cwd: process.cwd(),
-		settings: Settings.isolated({ "compaction.experimentalContextManagement": enabled, "tools.commands": false }),
+		settings: Settings.isolated({
+			"compaction.contextNotes": notes,
+			"compaction.experimentalContextManagement": true,
+			"tools.commands": false,
+		}),
 		sessionManager,
 		getSessionId: () => `${sessionManager.getSessionId()}${idSuffix}`,
 		getSessionSpawns: () => null,
@@ -39,16 +43,17 @@ test.each([
 	for (const name of CONTEXT_TOOLS) expect(names).not.toContain(name);
 });
 
-test("SDK preserves the notes pair in an explicit runtime tool set and stores notes on the branch", async () => {
+test("SDK saves branch notes by default while leaving rollover off", async () => {
 	vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network disabled in registration test"));
 	await using kit = new LeanSessionKit("omp-context-tools-sdk-");
 	const sessionManager = SessionManager.inMemory(kit.dir.path());
 	const session = await kit.start({
 		sessionManager,
-		settings: Settings.isolated({ "compaction.experimentalContextManagement": true }),
+		settings: Settings.isolated(),
 		toolNames: ["read", "grep"],
 	});
-	expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining(CONTEXT_TOOLS));
+	expect(session.getEnabledToolNames()).toContain("context_notes");
+	expect(session.getEnabledToolNames()).not.toContain("new_context");
 	await session.getToolByName("context_notes")?.execute("store", { text: "stored through SDK" });
 	expect(sessionManager.getBranch()).toContainEqual(
 		expect.objectContaining({

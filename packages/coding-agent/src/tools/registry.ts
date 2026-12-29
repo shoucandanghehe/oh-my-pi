@@ -111,7 +111,7 @@ import {
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgBashEnabled } from "../exec/settings";
 import { cfgEditMode } from "../edit/settings";
-import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
+import { cfgCompactionContextNotes, cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
@@ -815,12 +815,16 @@ async function buildBuiltinToolPlan(
 	// Restricted callers own the active list and must not have it widened.
 	if (requestedTools && !restrictToolNames) {
 		if (
-			cfgCompactionExperimentalContextManagement.get(session.settings) &&
+			cfgCompactionContextNotes.get(session.settings) &&
 			requestedTools.includes("read") &&
 			requestedTools.includes("grep")
 		) {
 			if (!requestedTools.includes("context_notes")) requestedTools.push("context_notes");
-			if (!requestedTools.includes("new_context")) requestedTools.push("new_context");
+			if (
+				cfgCompactionExperimentalContextManagement.get(session.settings) &&
+				!requestedTools.includes("new_context")
+			)
+				requestedTools.push("new_context");
 		}
 		if (goalModeActive && !requestedTools.includes("goal")) {
 			requestedTools.push("goal");
@@ -894,8 +898,8 @@ async function buildBuiltinToolPlan(
 		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
 		if (name === "think") return externalThinkingActive;
 		if (name === "ask") return cfgAskEnabled.get(session.settings);
-		if (name === "context_notes" || name === "new_context")
-			return cfgCompactionExperimentalContextManagement.get(session.settings);
+		if (name === "context_notes") return cfgCompactionContextNotes.get(session.settings);
+		if (name === "new_context") return cfgCompactionExperimentalContextManagement.get(session.settings);
 		if (name === "checkpoint" || name === "rewind")
 			return (
 				cfgCheckpointEnabled.get(session.settings) &&

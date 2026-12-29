@@ -166,9 +166,22 @@ HTTP 413 / payload rejections are not automatically treated as token overflow. A
 
 When provider usage proves token overflow, maintenance can still shrink context. Snapcompact is excluded for byte/media-shaped rejections unless usage proves a token overflow without explicit media-limit evidence. With an unknown window, maintenance may attempt a runnable overflow method; an unavailable or no-progress recovery blocks automatic continuation rather than resubmitting unchanged history.
 
+### Branch history and working notes
+
+Use `grep` and `read` on `history://current/full` to recover the current branch's
+original messages and tool results with any compaction strategy. This works even
+when the notebook is disabled.
+
+**Persistent context notes** (`compaction.contextNotes`, on by default) lets the
+agent keep a compact working notebook across normal compaction and resume.
+`context_notes` reads the notebook with no arguments, replaces it with `text`,
+and clears it with `text: ""`. The latest revision on the branch survives a fork;
+a context reset clears it from view. Each revision holds up to 16,384 UTF-8 bytes.
+Disabling the tool leaves saved notes in the journal and provider context.
+
 ### Experimental notes-backed context windows
 
-Enable **Notes-backed context windows (experimental)** in `/settings`; the running session gains the tools immediately. The equivalent configuration is:
+With persistent notes enabled, turn on **Notes-backed context windows (experimental)** in `/settings` to add `new_context`. The equivalent configuration is:
 
 ```yaml
 compaction:
@@ -179,12 +192,6 @@ This opt-in mode replaces automatic summary recompression with local context-win
 boundaries. It also applies to `/compact` without an explicit mode or focus text.
 Explicit compaction modes and focused instructions retain their existing behavior.
 
-- `context_notes` reads the current notebook when `text` is omitted, replaces it
-  when `text` is supplied, and clears it with `text: ""`.
-- Notebook revisions are journal entries on the active branch. Only the latest
-  visible revision is injected into model context, including after resume or fork.
-  A context reset clears the visible notebook. Each replacement is limited to
-  **16,384 UTF-8 bytes**; oversized writes fail without replacing the notes.
 - `new_context` requests rollover at the next safe tool-loop boundary. Rollover
   retains complete recent tool-call/result units, the notebook, and the latest
   request with its user interjections without calling a summarization model.
@@ -205,9 +212,8 @@ Explicit compaction modes and focused instructions retain their existing behavio
 
 Experimental rollover requires the effective tool set to contain `context_notes`,
 `new_context`, `read`, and `grep`. Restricted sessions without all four retain
-legacy maintenance. Disabling the setting restores legacy compaction and disables
-the experimental tools and full-history route; existing notes remain in the journal
-and provider context.
+normal maintenance. Disabling rollover restores normal compaction while keeping
+the notebook and full-history route available.
 
 The default is `false`. A rollover is stored as a compaction, so with
 `display.collapseCompacted` at its default `true` the transcript collapses to the
@@ -578,7 +584,8 @@ Post-navigation event exposing new/old leaf and optional summary entry.
 Defined in `packages/coding-agent/src/session/context-settings.ts`:
 
 - `compaction.enabled` = `true`
-- `compaction.experimentalContextManagement` = `false`. Opt-in persistent notes, branch-bound raw-history retrieval, and local context-window rollover; toggling it adds or removes `context_notes`/`new_context` in the running session.
+- `compaction.contextNotes` = `true`. Enable the branch notebook tool `context_notes`.
+- `compaction.experimentalContextManagement` = `false`. Opt in to notes-backed rollover and `new_context`.
 - `compaction.methodOrder` = `["remote", "snapcompact", "handoff", "shake", "soft"]`. `remote` uses provider-native server compaction (OpenAI Responses compact, Anthropic compaction beta, including Bedrock Converse's Runtime side request) when available; unavailable or failed methods advance to the next preference.
 - `compaction.asyncEnabled` = `true`. In the band `[threshold − lead, threshold)` (`lead = clamp(threshold × 0.125, 8192, 32000)`), the first configured LLM-backed method (`remote`, `handoff`, or `soft`) can summarize a branch snapshot while the live turn continues. Codex V2 uses a separate WebSocket for this work, with the same session identity, prompt-cache key and replayed tool and reasoning controls. The background request sends the complete snapshot; the live turn can keep sending deltas until the summary is applied. A ready summary can be committed when the threshold is crossed; messages after the snapshot stay in the conversation. A changed branch prefix, incompatible native replay model or excessive history growth invalidates the candidate. A `session_before_compact` handler keeps compaction blocking. The status icon pulses while the summary is being prepared and stays accented when it is ready.
 - `compaction.reserveTokens` is unset by default. The effective reserve is `max(floor(contextWindow × 0.15), configuredReserve ?? 16384)`. Budget checks use the proportional reserve when the unset default is impractical on a small window, or when the effective reserve reaches/exceeds the whole window. Explicit reserves otherwise retain the 15% floor.

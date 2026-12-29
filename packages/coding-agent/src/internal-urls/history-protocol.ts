@@ -17,7 +17,7 @@
  * - history:// - Index of all registry + on-disk agents (id, status, kind, last activity)
  * - history://<agentId> - Transcript of that agent (`session/transcript-view.ts`):
  *   complete by default; `?detail=`, `?budget=`, `?turns=` compact or narrow it
- * - history://current/full - Full, caller-bound current branch history (experimental);
+ * - history://current/full - Full, caller-bound current branch history;
  *   bare history://current reads the same unless an agent is named `current`. With
  *   `?detail=`, `?budget=` or `?turns=` either reads as a `history://<id>` transcript.
  * - history://current/archive - Text of the tool calls and results the caller's
@@ -700,18 +700,12 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	}
 
 	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
-		if (!context?.experimentalContextManagement) {
-			throw new Error(
-				"history://current/full is available only when compaction.experimentalContextManagement is enabled; " +
-					"list agent transcripts with history://",
-			);
-		}
-		const branch = context.getSessionBranch?.();
+		const branch = context?.getSessionBranch?.();
 		if (!branch) {
 			throw new Error("history://current/full requires a bound live session branch");
 		}
 		// The caller reads its own branch: reasoning goes back to the model that wrote it.
-		const reader = context.session?.getActiveModel?.();
+		const reader = context?.session?.getActiveModel?.();
 		let content: string;
 		let note: string;
 		if (HISTORY_QUERY_OPTIONS.some(option => url.searchParams.has(option))) {

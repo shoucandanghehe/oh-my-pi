@@ -130,6 +130,18 @@ export const cfgCompactionEnabled = register({
 	},
 });
 
+export const cfgCompactionContextNotes = register({
+	id: "compaction.contextNotes",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Persistent context notes",
+		description: "Let the agent read and update a working notebook on the current branch across compactions.",
+	},
+});
+
 export const cfgCompactionExperimentalContextManagement = register({
 	id: "compaction.experimentalContextManagement",
 	type: "boolean",
@@ -138,7 +150,8 @@ export const cfgCompactionExperimentalContextManagement = register({
 		tab: "context",
 		group: "Compaction",
 		label: "Notes-backed context windows (experimental)",
-		description: "Keep persistent notes and searchable raw history across context windows.",
+		description:
+			"Use notes and recent messages for fresh windows instead of normal automatic compaction. Requires persistent context notes.",
 	},
 });
 

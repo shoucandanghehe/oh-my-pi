@@ -335,17 +335,11 @@ export interface ResolveContext {
 	 */
 	elicit?: MCPElicitHandler;
 	/**
-	 * Whether experimental context-management resources are enabled for this
-	 * caller. This is passed explicitly so resource resolution cannot infer a
-	 * feature gate from process-global settings.
-	 */
-	experimentalContextManagement?: boolean;
-	/**
 	 * Current live branch owned by the caller's session. `history://current/full`
 	 * uses only this callback; it never falls back to a registry entry, session
 	 * file, or on-disk transcript.
 	 */
-	getSessionBranch?: () => readonly SessionEntry[];
+	getSessionBranch?: () => readonly SessionEntry[] | undefined;
 	/**
 	 * Calling session's `local://` root mapping. When present, the local-protocol
 	 * handler resolves the URL against THIS session's artifacts dir instead of

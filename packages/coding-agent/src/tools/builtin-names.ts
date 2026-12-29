@@ -67,7 +67,7 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	gitlab: { summary: "Query and act on GitLab projects, issues, MRs, and CI pipelines", defaultState: "off" },
 	checkpoint: { summary: "Mark a conversation checkpoint before exploratory work", defaultState: "off" },
 	rewind: { summary: "Rewind to a saved checkpoint", defaultState: "off" },
-	context_notes: { summary: "Read or replace the session's persistent context notes", defaultState: "off" },
+	context_notes: { summary: "Read or replace the session's persistent context notes", defaultState: "on" },
 	new_context: { summary: "Request a fresh context window after the current turn", defaultState: "off" },
 	retain: { summary: "Store facts in long-term memory", defaultState: "off" },
 	recall: { summary: "Search long-term memory", defaultState: "off" },
