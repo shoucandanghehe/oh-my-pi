@@ -72,6 +72,7 @@
 
 ### Fixed
 
+- Pasted and named secret references keep working after intervening tool calls. Requests with authorized references send the full masked input so each request can verify them.
 - LSP finds nested Cargo projects and keeps session language servers available across linked worktrees. Symbol positions now respect case.
 - LSP stops unsafe renames before writing when a Python move breaks import syntax, a Rust type conflicts with a local struct, or a Rust macro still calls the old function.
 - `read` previews the first frame of animated WebP files and keeps document fetch errors when a range redirects to an unrelated HTML page.

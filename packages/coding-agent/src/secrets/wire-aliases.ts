@@ -61,6 +61,11 @@ export class SecretWireRequest {
 		});
 	}
 
+	/** A provider delta can omit the message that authorizes a reference the model still sees. */
+	get requiresFullInput(): boolean {
+		return this.#eligible.size > 0;
+	}
+
 	/** A registered stream receives Context, rather than a built-in serialized payload. */
 	projectContext(context: Context): Context {
 		return this.#project(context, mapContext, this.#eligible);

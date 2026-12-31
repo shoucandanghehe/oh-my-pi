@@ -18,6 +18,8 @@ import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import * as utils from "@oh-my-pi/pi-utils";
 import { flattenRichText } from "@oh-my-pi/pi-wire";
+import { endpoint, send, textEvents, toolEvents } from "../../ai/test/fixtures/openai-responses-server";
+import { createCodexTestModel, createCodexTestToken } from "../../ai/test/helpers/tai5";
 import { richTextFromProviderText, richTextToMarkdownView } from "../src/atoms/format";
 import { scanWireReferences } from "../src/atoms/wire-reference";
 import { withBrowserPromiseCombinatorTracking } from "../src/tools/run-scope";
@@ -278,6 +280,34 @@ describe("session secret boundaries", () => {
 		expect(JSON.stringify(unrelated.calls[0]!.context)).not.toContain(placeholder);
 		const unknown = untrusted.buildDisplaySessionContext().messages.findLast(message => message.role === "assistant");
 		expect(unknown?.content).toMatchObject([{ type: "text", text: `Echo ${guess}` }]);
+	});
+
+	it("keeps a pasted reference usable after an unrelated tool call on a Codex socket", async () => {
+		const execute = bashEcho();
+		let alias: string | undefined;
+		const { server, requests } = endpoint((socket, body, turn) => {
+			if (turn === 1) {
+				alias = [...scanWireReferences(JSON.stringify(body.input))].find(ref => ref.kind === "SEC")?.token;
+				send(socket, toolEvents("bash", JSON.stringify({ command: "echo ready" }), "resp_1", "call_1"));
+			} else if (turn === 2) {
+				send(socket, toolEvents("bash", JSON.stringify({ command: `echo ${alias}` }), "resp_2", "call_2"));
+			} else {
+				send(socket, textEvents("Done", "resp_3"));
+			}
+		});
+		try {
+			const model = createCodexTestModel(server.url.origin);
+			const target = await openSession(model, { "providers.openaiWebsockets": "only" }, ["bash"]);
+			authStorage!.keys.setRuntime(model.provider, createCodexTestToken());
+			const { n } = await target.registerNamedSecret(EPHEMERAL_ATOM.id, EPHEMERAL_SECRET, { ephemeral: true });
+			await target.prompt("Use the pasted value after setup", { richText: ["Use ", { ...EPHEMERAL_ATOM, n }] });
+			expect(execute.mock.calls.map(call => call[1].command)).toEqual(["echo ready", `echo ${EPHEMERAL_SECRET}`]);
+			expect(JSON.stringify(requests)).not.toContain(EPHEMERAL_SECRET);
+			await target.sessionManager.flush();
+			expect(await Bun.file(target.sessionFile!).text()).not.toContain(EPHEMERAL_SECRET);
+		} finally {
+			server.stop(true);
+		}
 	});
 
 	it("binds a built-in provider alias only after the payload hook leaves its capability on wire", async () => {
