@@ -75,6 +75,43 @@ it(
 	2 * COLLECT_DEADLINE_MS + 5_000,
 );
 
+it(
+	"releases cleared results and superseded replay data while preserving both on resume and rewind",
+	async () => {
+		using dir = TempDir.createSync("omp-cold-reset-");
+		const manager = SessionManager.create(dir.path(), dir.path());
+		managers.push(manager);
+		const first = manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+		manager.appendMessage(makeAssistantMessage());
+		const old = toolResult("cleared", "old result ".repeat(1024));
+		const oldId = manager.appendMessage(old);
+		const content = new WeakRef(old.content);
+		const payload = {
+			openaiRemoteCompaction: { provider: "openai", replacementHistory: [{ text: "prior ".repeat(1024) }] },
+		};
+		const replay = new WeakRef(payload);
+		const compacted = manager.appendCompaction("prior", undefined, first, 1000, { preserveData: payload });
+		manager.appendResetBoundary();
+		const kept = manager.appendMessage({ role: "user", content: "after", timestamp: 3 });
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+
+		expect(await collected(content, COLLECT_DEADLINE_MS)).toBe(true);
+		expect(await collected(replay, COLLECT_DEADLINE_MS)).toBe(true);
+		const resumed = await SessionManager.open(manager.getSessionFile()!, dir.path());
+		managers.push(resumed);
+		expect(resumed.buildSessionContext().messages[0]).toMatchObject({ role: "user", content: "after" });
+		resumed.appendCompaction("current", undefined, kept, 1000);
+		resumed.branch(compacted);
+		const previous = resumed.getEntry(compacted);
+		expect(previous?.type === "compaction" && previous.preserveData).toEqual({
+			openaiRemoteCompaction: { provider: "openai", replacementHistory: [{ text: "prior ".repeat(1024) }] },
+		});
+		expect(messageJson(resumed, oldId)).toBe(JSON.stringify(toolResult("cleared", "old result ".repeat(1024))));
+	},
+	2 * COLLECT_DEADLINE_MS + 5_000,
+);
+
 it("services an append between cold reads without publishing the replacement early", async () => {
 	using dir = TempDir.createSync("omp-cold-rewrite-");
 	const manager = SessionManager.create(dir.path(), dir.path());

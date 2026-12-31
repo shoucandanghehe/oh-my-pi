@@ -5262,6 +5262,7 @@ export class SessionManager {
 	appendResetBoundary(): string {
 		const entry: ResetBoundaryEntry = { type: "reset_boundary", ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
+		this.#stowColdEntries();
 		return entry.id;
 	}
 
@@ -5327,10 +5328,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * Stow the bulky fields of messages outside the model's context (before the kept point of the active
-	 * branch's latest compaction, or off the branch) in {@link ColdStore} spill space next to the session
-	 * file. Compaction shrinks the context, never the journal: without this a long session's memory grows
-	 * with its whole history. Reading a stowed field loads it back. File-backed sessions only.
+	 * Stow bulky messages and replay data outside the active context: off-branch, before a clear,
+	 * or before the latest compaction's kept point. Reading a field brings it back, including on
+	 * rewind to an older compaction. File-backed sessions only.
 	 */
 	#stowColdEntries(): void {
 		const sessionFile = this.#sessionFile;
@@ -5338,19 +5338,23 @@ export class SessionManager {
 		if (this.#cold === null) return;
 		const branch = this.#index.branchView();
 		const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
-		let contextStart = 0;
-		if (compactionAt >= 0) {
+		let contextStart = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+		if (compactionAt >= contextStart) {
 			const compaction = branch[compactionAt] as CompactionEntry;
 			const keptAt = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-			// A kept point off the branch: leave the branch whole rather than guess the context.
-			contextStart = keptAt === -1 ? 0 : Math.min(keptAt, compactionAt);
+			// A missing kept point leaves the entire post-clear conversation active.
+			contextStart = Math.max(contextStart, Math.min(keptAt, compactionAt));
 		}
 		const context = new Set<string>();
 		for (let index = contextStart; index < branch.length; index++) context.add(branch[index].id);
 		for (const entry of this.#entries) {
-			if (entry.type !== "message" || context.has(entry.id)) continue;
+			if ((entry.type !== "message" && entry.type !== "compaction") || context.has(entry.id)) continue;
 			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
 			if (!this.#cold) return;
+			if (entry.type === "compaction") {
+				this.#cold.stow(entry, "preserveData");
+				continue;
+			}
 			const message = entry.message;
 			let stowed = false;
 			switch (message.role) {

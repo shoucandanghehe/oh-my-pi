@@ -107,6 +107,7 @@
 - Tool guidance now describes read and SQLite preview limits, internal URL and SSH searches, Chromium page globals, memory backends, and what happens when closing a workpool or detaching a service ([#15857](https://github.com/can1357/oh-my-pi/issues/15857)).
 - `ast_edit` rejects stale proposals before writing any target, even when the number of replacements stays the same ([#15525](https://github.com/can1357/oh-my-pi/issues/15525)).
 - Idle language servers are released sooner after a checkout disappears. On Linux, the daemon also drops unused language servers under memory pressure.
+- File-backed sessions keep less history in memory after `/clear` and on resume. Earlier messages and old compaction replay data load on demand.
 - In Chromium and Chrome Relay, `check()` and `uncheck()` now aim at the exposed part of a clipped control when its center would click the surrounding container.
 - Workpools now finish even when a worker job fails to start. Summaries count completed, failed and cancelled items and identify tasks that never reached a worker.
 - Persistent BTW threads now distinguish approved summary sharing from steering Main when `btw.inject` is enabled.
