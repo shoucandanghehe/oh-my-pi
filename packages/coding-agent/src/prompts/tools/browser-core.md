@@ -24,7 +24,7 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
     After a click or navigation wait for the expected text, URL or selector instead of a fixed sleep.
   - Frames: `frame(selectorOrNameOrUrl)` (any part of the URL, or a `*` glob) returns a handle with `click`, `fill`, `type`, `press`, `text`, `evaluate`, `waitForSelector`.
   - Dialogs: alerts are accepted automatically; confirms and prompts wait for `handleDialog`.
-  - Downloads: start `waitForDownload()` and the click that downloads in one `tab.run`.
+  - Downloads: cmux lacks download APIs; use `app: "chromium"`. Start `waitForDownload()` and the triggering click in one `tab.run`.
   - Page JavaScript: `tab.evaluate(fnOrExpression)` runs in the page; a string is an expression (no top-level `return`), so pass a function to use `return`.
 {% if act %}
 - Tedious navigation through several known steps (a chain of links, menus, filters): loop `await tab.act(intent)` over them in one cell (the judge picks and clicks the element `intent` describes; throws with candidates when unsure), and check with `await tab.expect(condition)`, instead of an observe per step.

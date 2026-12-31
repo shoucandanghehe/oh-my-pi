@@ -90,6 +90,7 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 - Native dialogs (no `dialogs` policy): `alert`/`beforeunload` auto-accept; `confirm`/`prompt` block page calls until `handleDialog`.
 - In-page modals: `pageDialogs()` lists active dialogs (`selector` scopes clicks inside); inside `tab.run`, `tab.onDialog(fn)` subscribes to newly shown ones and returns unsubscribe (Chromium).
 - Browser popups (macOS visible/relay): `chromeDialogs()` lists OS popups outside the page; `answerChromeDialog(id, button)` clicks a button (case-insensitive) or `"Escape"` to dismiss.
+- cmux lacks `waitForDownload`, `downloads` and `fetchFile`. For downloads, open with `app: "chromium"`.
 - `waitForDownload` blocks the tab until a download ends → MUST start it and the triggering click in ONE `tab.run`:
   `const dl = tab.waitForDownload(); await tab.click(selector); return await dl;`.
   Check `state === "complete"` before reading `path`. `dir` (cwd-relative) and `filename` move/name the file locally.
@@ -106,6 +107,7 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 {{ x11Guidance }}
 {% endif %}
 - Tern: opens a passive WKWebView PiP over your pane (never steals focus; if open reports PiPs hidden, tell the user). `target` adopts an existing user browser block (pass `url` only when asked). Use `app: "own"` for parallel/headless scraping so PiPs don't stack.
+- cmux also lacks request routing (`route`, `unroute`, `routes`), frame and dialog controls, HAR, tracing and profiling. For these operations select `app: "chromium"` at open.
 - Tern & WebKit limits vs Chromium:
   - WebKit omits response bodies (`request(id)` has no `body`, `response.text()` throws — read via `evaluate`); Tern logs `fetch`/XHR + nav responses only.
   - `route` supports `fetch`/`xhr` only; `page` in `tab.run` has no `page.on` listeners (use `tab.requests()`/`tab.waitForResponse`).
