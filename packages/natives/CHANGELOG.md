@@ -11,6 +11,7 @@
 ### Fixed
 
 - Rust macro token-tree searches and rewrites now match `$$$` sequences across nested delimiters in `ast`, `relaxed` and `signature` modes.
+- `diff -q` and `diff -qr` report differences in large text files without computing a full edit script when a direct comparison suffices.
 - Python type parameter defaults now parse in classes, functions and type aliases without triggering unnecessary syntax repairs.
 - On Unix, `ps` uses the system command for unsupported output fields such as `psr`, including when selecting a PID.
 - Terminating a worker now closes its active IPC connections so peers can release their resources.

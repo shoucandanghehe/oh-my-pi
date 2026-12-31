@@ -499,18 +499,33 @@ fn diff_pair(
 ) -> Result<bool, String> {
 	let label_a = display_label(opts.labels.first(), name_a);
 	let label_b = display_label(opts.labels.get(1), name_b);
-	if bytes_a == bytes_b {
-		if opts.report_identical {
+	let mut summary = |differed: bool| -> Result<bool, String> {
+		if differed {
+			wline(out, format_args!("Files {label_a} and {label_b} differ"))?;
+		} else if opts.report_identical {
 			wline(out, format_args!("Files {label_a} and {label_b} are identical"))?;
 		}
-		return Ok(false);
+		Ok(differed)
+	};
+	if bytes_a == bytes_b {
+		return summary(false);
+	}
+	// Plain -q already has its answer. Generating an edit script for two
+	// unrelated large files can take quadratic time.
+	if opts.brief
+		&& !opts.ignore_case
+		&& !opts.ignore_all_space
+		&& !opts.ignore_space_change
+		&& !opts.ignore_blank_lines
+		&& !opts.strip_trailing_cr
+	{
+		return summary(true);
 	}
 	if is_binary(bytes_a) || is_binary(bytes_b) {
 		if opts.brief {
-			wline(out, format_args!("Files {label_a} and {label_b} differ"))?;
-		} else {
-			wline(out, format_args!("Binary files {label_a} and {label_b} differ"))?;
+			return summary(true);
 		}
+		wline(out, format_args!("Binary files {label_a} and {label_b} differ"))?;
 		return Ok(true);
 	}
 	let text_a = String::from_utf8_lossy(bytes_a);
@@ -519,20 +534,23 @@ fn diff_pair(
 	let new = FileLines::split(&text_b);
 	let norm_a = normalize_lines(&old, opts);
 	let norm_b = normalize_lines(&new, opts);
+	if opts.brief {
+		if !opts.ignore_blank_lines {
+			return summary(norm_a != norm_b);
+		}
+		// -B suppresses whole edits. Different nonblank sequences prove a
+		// change, but matching ones can still align differently around blanks.
+		let nonblank = |line: &&Cow<'_, str>| !line.trim().is_empty();
+		if norm_a.iter().filter(nonblank).ne(norm_b.iter().filter(nonblank)) {
+			return summary(true);
+		}
+	}
 	let ops = line_edits(&diff_line_tokens(&norm_a, &norm_b));
 	let suppressed: Vec<bool> =
 		ops.iter().map(|op| is_suppressed(op, &norm_a, &norm_b, opts)).collect();
-	// Bytes differed, but every change is ignorable (-w/-b/-i/-B/CR): the
-	// files count as identical, exit 0.
-	if !ops.iter().zip(&suppressed).any(|(op, &sup)| op.kind != LineChange::Equal && !sup) {
-		if opts.report_identical {
-			wline(out, format_args!("Files {label_a} and {label_b} are identical"))?;
-		}
-		return Ok(false);
-	}
-	if opts.brief {
-		wline(out, format_args!("Files {label_a} and {label_b} differ"))?;
-		return Ok(true);
+	let differed = ops.iter().zip(&suppressed).any(|(op, &sup)| op.kind != LineChange::Equal && !sup);
+	if !differed || opts.brief {
+		return summary(differed);
 	}
 	if let Some(line) = prefix {
 		wline(out, format_args!("{line}"))?;
@@ -1377,6 +1395,54 @@ mod tests {
 		write_pair(dir.path(), "x\n", "y\n");
 		assert_eq!(
 			run_in(dir.path(), "", &["-q", "a.txt", "b.txt"]),
+			(1, "Files a.txt and b.txt differ\n".to_string(), String::new())
+		);
+	}
+
+	// Swapping large blocks keeps byte counts and line frequencies equal,
+	// but makes the shortest edit script prohibitively expensive (#1122).
+	#[test]
+	fn recursive_brief_reports_large_reordered_files_once() {
+		let dir = tempfile::tempdir().unwrap();
+		let left = dir.path().join("left/src");
+		let right = dir.path().join("right/src");
+		fs::create_dir_all(&left).unwrap();
+		fs::create_dir_all(&right).unwrap();
+		let a = "a\n".repeat(100_000);
+		let b = "b\n".repeat(100_000);
+		fs::write(left.join("parser.c"), format!("{a}{b}")).unwrap();
+		fs::write(right.join("parser.c"), format!("{b}{a}")).unwrap();
+		assert_eq!(
+			run_in(dir.path(), "", &["-qr", "left", "right"]),
+			(1, "Files left/src/parser.c and right/src/parser.c differ\n".to_string(), String::new())
+		);
+	}
+
+	#[test]
+	fn brief_compares_normalized_lines_including_final_newline() {
+		let dir = tempfile::tempdir().unwrap();
+		let args = ["-qsib", "--strip-trailing-cr", "a.txt", "b.txt"];
+		write_pair(dir.path(), "É  x\r\n", "é x\n");
+		assert_eq!(
+			run_in(dir.path(), "", &args),
+			(0, "Files a.txt and b.txt are identical\n".to_string(), String::new())
+		);
+		write_pair(dir.path(), "É  x\r\n", "é x");
+		assert_eq!(
+			run_in(dir.path(), "", &args),
+			(1, "Files a.txt and b.txt differ\n".to_string(), String::new())
+		);
+	}
+
+	#[test]
+	fn brief_ignores_blank_edits_but_not_nonblank_lines_moved_across_blanks() {
+		let dir = tempfile::tempdir().unwrap();
+		let args = ["-qB", "a.txt", "b.txt"];
+		write_pair(dir.path(), "x\n\n\n\n", "x\n");
+		assert_eq!(run_in(dir.path(), "", &args), (0, String::new(), String::new()));
+		write_pair(dir.path(), "x\n\n\n\n", "\n\n\nx\n");
+		assert_eq!(
+			run_in(dir.path(), "", &args),
 			(1, "Files a.txt and b.txt differ\n".to_string(), String::new())
 		);
 	}
