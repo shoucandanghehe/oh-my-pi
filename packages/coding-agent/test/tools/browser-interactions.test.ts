@@ -1738,6 +1738,41 @@ return { ...state, nested, shadowed, rightClick };`;
 		});
 	}, 30_000);
 
+	test("checks the exposed part of a clipped checkbox and never presses its non-label wrapper", async () => {
+		const html = `<!doctype html>
+<style>
+span { display: inline-flex; padding: 8px }
+input { width: 32px; height: 32px; margin: 0 }
+#partial { clip-path: inset(0 65% 0 0) }
+#hidden, #labelled { clip-path: inset(100%) }
+</style>
+<dialog><span id="wrap"><input id="partial" type="checkbox"></span>
+<span id="cover"><input id="hidden" type="checkbox"></span>
+<label><span><input id="labelled" type="checkbox"></span></label></dialog>
+<script>
+window.presses = [];
+document.addEventListener("pointerdown", event => { if (event.isTrusted) presses.push(event.target.id); });
+const panel = document.querySelector("dialog");
+panel.addEventListener("focusin", event => { panel.dataset.active = event.target.id; });
+panel.showModal();
+</script>`;
+		const code = `const control = await tab.waitFor("#partial");
+await control.check();
+const checked = await tab.isChecked("#partial");
+await tab.uncheck("#partial");
+const blocked = await tab.check("#hidden").then(() => "", error => error.message);
+const presses = await tab.evaluate(() => window.presses);
+await tab.check("#labelled");
+return { checked, unchecked: !await tab.isChecked("#partial"), blocked, presses, labelled: await tab.isChecked("#labelled") };`;
+		expect(await runInTab(html, code)).toEqual({
+			checked: true,
+			unchecked: true,
+			blocked: expect.stringContaining("covered by <span#cover>"),
+			presses: ["partial", "partial"],
+			labelled: true,
+		});
+	}, 30_000);
+
 	test("verifies a replaced checkbox by selector without sending another click or retargeting a handle", async () => {
 		const html = `<!doctype html>
 <input id="box" type="checkbox" onchange="this.replaceWith(this.cloneNode(true))">

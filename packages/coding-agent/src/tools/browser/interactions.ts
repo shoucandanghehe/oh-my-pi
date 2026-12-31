@@ -397,6 +397,7 @@ function checkClickActionable(
 	contains: typeof composedContains,
 	describe: typeof describeCover,
 	interactiveContent: string,
+	measure: typeof measureBoxInPage,
 ): ActionabilityResult {
 	const element = el as unknown as PageElement;
 	const page = globalThis as unknown as PageGlobals;
@@ -415,12 +416,9 @@ function checkClickActionable(
 	}
 	if (style.pointerEvents === "none") return { ok: false as const, reason: "pointer-events:none" };
 	// A custom checkbox or radio keeps its real control at opacity:0 under the box it draws; the hit test below decides.
-	if (
-		Number(style.opacity) === 0 &&
-		!element.matches(
-			'input[type="checkbox"], input[type="radio"], [role="checkbox" i], [role="radio" i], [role="switch" i]',
-		)
-	) {
+	const checkable =
+		'input[type="checkbox"], input[type="radio"], [role="checkbox" i], [role="radio" i], [role="switch" i]';
+	if (Number(style.opacity) === 0 && !element.matches(checkable)) {
 		return { ok: false as const, reason: "opacity:0" };
 	}
 	const rect = element.getBoundingClientRect();
@@ -460,27 +458,33 @@ function checkClickActionable(
 		}
 		return current === owner;
 	};
-	const onTarget =
-		contains(element, topElement) ||
-		contains(topElement, element) ||
-		(viaLabel && Array.from(element.labels ?? []).some(forwardedBy));
-	if (!onTarget) {
-		const tag = topElement.tagName.toLowerCase();
-		const id = topElement.id ? `#${topElement.id}` : "";
-		const classes = Array.from(topElement.classList)
-			.slice(0, 2)
-			.map(name => `.${name}`)
-			.join("");
-		const { detail, dialog } = describe(topElement);
-		return {
-			ok: false as const,
-			reason: "covered",
-			coveredBy: `<${tag}${id}${classes}>`,
-			coverDetail: detail,
-			coverDialog: dialog,
-		};
+	if (contains(element, hit)) return { ok: true, x: x - rect.left, y: y - rect.top };
+	const ancestor = contains(hit, element);
+	// A closed shadow root reports its host. An ordinary wrapper, unlike a label, won't forward the press.
+	if (
+		(ancestor && (!element.matches(checkable) || element.getRootNode().host === hit)) ||
+		(viaLabel && Array.from(element.labels ?? []).some(forwardedBy))
+	) {
+		return { ok: true, x: x - rect.left, y: y - rect.top };
 	}
-	return { ok: true as const, x: x - rect.left, y: y - rect.top };
+	if (ancestor) {
+		const point = measure(element).point;
+		if (point) return { ok: true, ...point };
+	}
+	const tag = hit.tagName.toLowerCase();
+	const id = hit.id ? `#${hit.id}` : "";
+	const classes = Array.from(hit.classList)
+		.slice(0, 2)
+		.map(name => `.${name}`)
+		.join("");
+	const { detail, dialog } = describe(hit);
+	return {
+		ok: false as const,
+		reason: "covered",
+		coveredBy: `<${tag}${id}${classes}>`,
+		coverDetail: detail,
+		coverDialog: dialog,
+	};
 }
 
 /** Refusals for a control's own style or box, which its label does not share. */
@@ -558,11 +562,12 @@ const clickActionableInPage = new Function(
 const check = ${checkClickActionable.toString()};
 const contains = ${composedContains.toString()};
 const describe = ${describeCover.toString()};
-const result = check(el, flags, contains, describe, interactive);
+const measure = ${measureBoxInPage.toString()};
+const result = check(el, flags, contains, describe, interactive, measure);
 if (flags.labelHint && !result.ok) {
 	try {
 		if (${JSON.stringify(HIDDEN_CONTROL_REASONS)}.includes(result.reason)) {
-			result.label = (${labelToClick.toString()})(el, interactive, label => check(label, { viaLabel: false }, contains, describe, interactive), ${PLAYWRIGHT_ONLY_SELECTOR_RE.toString()});
+			result.label = (${labelToClick.toString()})(el, interactive, label => check(label, { viaLabel: false }, contains, describe, interactive, measure), ${PLAYWRIGHT_ONLY_SELECTOR_RE.toString()});
 		}
 	} catch {}
 }
@@ -1643,7 +1648,8 @@ interface MeasuredBox {
 	x: number;
 	y: number;
 	sized: boolean;
-	onScreen: boolean;
+	/** First interior hit relative to the element's box, suitable for a pointer press. */
+	point?: ClickPoint;
 	/** Missed by every interior probe but hit half a pixel inside an edge, as a strip a scroll container leaves in view is. */
 	edgeOnly: boolean;
 }
@@ -1685,26 +1691,32 @@ function measureBoxInPage(el: unknown): MeasuredBox {
 		return false;
 	};
 	// The resolver still falls back to a match that is not shown, so the click's actionability check says why.
-	const hitAny = (points: (r: { left: number; right: number; top: number; bottom: number }) => number[][]) =>
-		hitTestable && shown.some(r => points(r).some(([x, y]) => hitsElement(x, y)));
+	const firstHit = (points: (r: { left: number; right: number; top: number; bottom: number }) => number[][]) => {
+		if (!hitTestable) return;
+		for (const fragment of shown) {
+			for (const [x, y] of points(fragment)) {
+				if (hitsElement(x, y)) return { x: x - rect.left, y: y - rect.top };
+			}
+		}
+	};
 	const grid = (xs: number[], ys: number[]) => xs.flatMap(x => ys.map(y => [x, y]));
 	const interior = (start: number, end: number) => [0.5, 0.15, 0.85].map(f => start + (end - start) * f);
-	const onScreen = hitAny(r => grid(interior(r.left, r.right), interior(r.top, r.bottom)));
+	const point = firstHit(r => grid(interior(r.left, r.right), interior(r.top, r.bottom)));
 	// Every shown rect is at least 1px on each axis, so half a pixel in stays inside it.
 	const edgeOnly =
-		!onScreen &&
-		hitAny(r => {
+		!point &&
+		firstHit(r => {
 			const xs = interior(r.left, r.right);
 			const ys = interior(r.top, r.bottom);
 			const edgeXs = [r.left + 0.5, r.right - 0.5];
 			const edgeYs = [r.top + 0.5, r.bottom - 0.5];
 			return [...grid(edgeXs, [...ys, ...edgeYs]), ...grid(xs, edgeYs)];
-		});
+		}) !== undefined;
 	return {
 		x: rect.left + page.scrollX,
 		y: rect.top + page.scrollY,
 		sized: rect.width >= 1 && rect.height >= 1,
-		onScreen,
+		point,
 		edgeOnly,
 	};
 }
@@ -1730,7 +1742,7 @@ async function measureQueryCandidate(handle: ElementHandle, signal?: AbortSignal
 		} else await proxy.dispose();
 		const box = await untilAborted(signal, () => candidate.evaluate(measureBoxInPage));
 		if (box.sized) {
-			return { handle: candidate, x: box.x, y: box.y, onScreen: box.onScreen, edgeOnly: box.edgeOnly, owned };
+			return { handle: candidate, x: box.x, y: box.y, onScreen: !!box.point, edgeOnly: box.edgeOnly, owned };
 		}
 	} catch (error) {
 		if (owned) await candidate.dispose().catch(() => undefined);
@@ -1761,7 +1773,7 @@ async function probeOffScreen(
 		const reachable = actionable.ok || actionable.coveredBy !== undefined;
 		if (!actionable.ok) return { shown: false, reachable };
 		const box = await untilAborted(signal, () => handle.evaluate(measureBoxInPage));
-		return { shown: box.onScreen, reachable };
+		return { shown: !!box.point, reachable };
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		return { shown: false, reachable: false };
