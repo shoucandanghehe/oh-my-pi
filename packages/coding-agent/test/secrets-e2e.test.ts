@@ -282,7 +282,7 @@ describe("session secret boundaries", () => {
 		expect(unknown?.content).toMatchObject([{ type: "text", text: `Echo ${guess}` }]);
 	});
 
-	it("keeps a pasted reference usable after an unrelated tool call on a Codex socket", async () => {
+	it("keeps a pasted reference usable while sending only tool results on a Codex chain", async () => {
 		const execute = bashEcho();
 		let alias: string | undefined;
 		const { server, requests } = endpoint((socket, body, turn) => {
@@ -302,9 +302,55 @@ describe("session secret boundaries", () => {
 			const { n } = await target.registerNamedSecret(EPHEMERAL_ATOM.id, EPHEMERAL_SECRET, { ephemeral: true });
 			await target.prompt("Use the pasted value after setup", { richText: ["Use ", { ...EPHEMERAL_ATOM, n }] });
 			expect(execute.mock.calls.map(call => call[1].command)).toEqual(["echo ready", `echo ${EPHEMERAL_SECRET}`]);
+			expect(requests.map(({ body }) => body.previous_response_id)).toEqual([undefined, "resp_1", "resp_2"]);
+			for (const { body } of requests.slice(1)) {
+				expect(body.input).toEqual([expect.objectContaining({ type: "function_call_output" })]);
+				expect(body.prompt_cache_key).toBe(requests[0].body.prompt_cache_key);
+			}
 			expect(JSON.stringify(requests)).not.toContain(EPHEMERAL_SECRET);
 			await target.sessionManager.flush();
 			expect(await Bun.file(target.sessionFile!).text()).not.toContain(EPHEMERAL_SECRET);
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	it("stops chaining when a payload hook removes a previously presented secret", async () => {
+		const execute = bashEcho();
+		let remove = false;
+		let alias: string | undefined;
+		const { server, requests } = endpoint((socket, body, turn) => {
+			if (turn === 1) {
+				send(socket, textEvents("Ready", "resp_1"));
+			} else if (turn === 2) {
+				alias = [...scanWireReferences(JSON.stringify(body.input))].find(ref => ref.kind === "SEC")?.token;
+				remove = true;
+				send(socket, toolEvents("bash", JSON.stringify({ command: "echo setup" }), "resp_2", "call_2"));
+			} else if (turn === 3) {
+				send(socket, toolEvents("bash", JSON.stringify({ command: `echo ${alias}` }), "resp_3", "call_3"));
+			} else {
+				send(socket, textEvents("Done", "resp_4"));
+			}
+		});
+		try {
+			const model = createCodexTestModel(server.url.origin);
+			const target = await openSession(model, { "providers.openaiWebsockets": "only" }, ["bash"], undefined, [
+				api => {
+					api.on("before_provider_request", ({ payload }) =>
+						remove ? JSON.parse(JSON.stringify(payload).replaceAll(placeholder, "removed")) : undefined,
+					);
+				},
+			]);
+			authStorage!.keys.setRuntime(model.provider, createCodexTestToken());
+			const { placeholder } = await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
+			await target.prompt("Prepare");
+			await target.prompt("Use the named value", { richText: ["Use ", NAMED_ATOM] });
+			expect(alias).toBeDefined();
+			expect(requests[1].body.previous_response_id).toBe("resp_1");
+			expect(requests[2].body.previous_response_id).toBeUndefined();
+			expect(JSON.stringify(requests[2].body.input)).toContain("Use removed");
+			expect(execute.mock.calls.map(call => call[1].command)).toEqual(["echo setup", `echo ${alias}`]);
+			expect(JSON.stringify(requests)).not.toContain(SECRET);
 		} finally {
 			server.stop(true);
 		}

@@ -955,12 +955,16 @@ export interface StreamOptions {
 	 * Return undefined to keep the payload unchanged.
 	 * A pre-send standard Responses WS fallback rebuilds the HTTP candidate and
 	 * invokes this hook again. WS connection-local delta shaping follows it.
+	 * With `onPayloadRequiresFullInput`, the hook sees the logical input before
+	 * the transport removes an unchanged prefix for incremental delivery.
 	 */
 	onPayload?: (
 		payload: unknown,
 		model?: Model<Api>,
 		signal?: AbortSignal,
 	) => unknown | undefined | Promise<unknown | undefined>;
+	/** @internal The payload hook needs the entire input, including any server-held prefix. */
+	onPayloadRequiresFullInput?: boolean;
 	/**
 	 * Optional callback for provider response metadata after headers are received.
 	 * Standard Responses WS reports each physical handshake once with

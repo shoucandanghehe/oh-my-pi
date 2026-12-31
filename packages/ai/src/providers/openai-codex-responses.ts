@@ -1976,8 +1976,9 @@ async function openCodexWebSocketTransport(
 }> {
 	const onSseEvent = codexRawEventObserver(options, model);
 	let canAppendBeforeRequest = websocketState.canAppend === true;
+	const fullInputForHook = options?.onPayloadRequiresFullInput;
 	let chainedBody =
-		options?.statefulResponses === false
+		options?.statefulResponses === false || fullInputForHook
 			? requestContext.transformedBody
 			: buildCodexChainedRequestBody(requestContext.transformedBody, websocketState);
 	const websocketHeaders = createCodexHeaders(
@@ -2117,8 +2118,9 @@ async function openCodexWebSocketTransport(
 				? requestContext.transformedBody.input
 				: [...chainCarriedInput, ...(websocketRequest.input ?? [])];
 		}
-		recordCodexTurnRequestDiagnostics(websocketState, websocketRequest, "websocket", canAppendBeforeRequest);
-		const requestBodyForState = cloneJsonTree(requestContext.transformedBody);
+		// A full-input hook can rewrite earlier messages. Compare and remember the
+		// projected prefix, so a changed or removed reference breaks the chain.
+		const requestBodyForState = cloneJsonTree(fullInputForHook ? websocketRequest : requestContext.transformedBody);
 		if (
 			toolDeclarationsBeforeHook !== undefined &&
 			toolDeclarationsBeforeHook !== fingerprintOpenAIToolDeclarations(websocketRequest)
@@ -2141,6 +2143,10 @@ async function openCodexWebSocketTransport(
 		} else {
 			requestBodyForState.service_tier = websocketRequest.service_tier;
 		}
+		if (fullInputForHook && options?.statefulResponses !== false) {
+			websocketRequest = buildCodexChainedRequestBody(websocketRequest, websocketState);
+		}
+		recordCodexTurnRequestDiagnostics(websocketState, websocketRequest, "websocket", canAppendBeforeRequest);
 		requestContext.rawRequestDump.body = websocketRequest;
 		CODEX_DEBUG &&
 			logger.debug("[codex] codex websocket request", {
@@ -4111,6 +4117,8 @@ function recordCodexTurnUsageDiagnostics(
 }
 
 const CODEX_CHAIN_TOP_LEVEL_EXCLUDE_MAP = {
+	// Only the post-hook body already carries the response.create envelope.
+	type: true,
 	service_tier: true,
 };
 

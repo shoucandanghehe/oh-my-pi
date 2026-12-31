@@ -107,6 +107,7 @@ const OPTION_TIERS = {
 	modelLocked: "server",
 	waitForTerminalDrain: "server",
 	onPayload: "server",
+	onPayloadRequiresFullInput: "server",
 	onResponse: "server",
 	onSseEvent: "server",
 	onProviderRetry: "server",

@@ -596,7 +596,8 @@ function isOpenAIResponsesStatefulEnabled(
 	// Chaining forces `store: true`, so a storing host whose storage is off
 	// must never chain — not even when the caller asks for it.
 	if (model.compat.storeResponses === true && !storesResponsesServerSide(model, options)) return false;
-	if (options?.statefulResponses === false) return false;
+	// Stored HTTP continuations trim input before the payload hook. Socket-local ones trim it afterwards.
+	if (options?.statefulResponses === false || options?.onPayloadRequiresFullInput) return false;
 	if (options?.statefulResponses === true) return true;
 	// Default ON only against the official OpenAI API: chaining forces
 	// `store: true`, and third-party /v1/responses proxies routinely ignore or

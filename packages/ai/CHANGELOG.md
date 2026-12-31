@@ -15,6 +15,7 @@
 ### Fixed
 
 - Codex WebSocket requests honor `statefulResponses: false` and send the full input for that request.
+- Codex WebSockets can reuse an unchanged prefix after a payload hook processes the full input.
 - Codex sessions keep recent recordings and omit older audio when repeated reads exceed the combined audio limit ([#7](https://github.com/shoucandanghehe/oh-my-pi/issues/7)).
 - Codex can prepare a summary in the background while the live turn continues over WebSocket with its existing cache key and incremental history.
 - Chat Completions, Gemini and Vertex validate media on the model route used for the request, including remapped reasoning levels and disabled reasoning.

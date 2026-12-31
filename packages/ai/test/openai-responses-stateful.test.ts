@@ -144,6 +144,22 @@ describe("openai-responses stateful chaining", () => {
 		},
 	);
 
+	it("keeps the previous input available to a full-input hook on stored HTTP requests", async () => {
+		const { sent, run, converse } = harness({ preferWebsockets: false });
+		const messages = await converse(["Original input"]);
+		messages.push({ role: "user", content: "Follow up", timestamp: 2000 });
+		const result = await run(
+			{ systemPrompt, messages },
+			{
+				onPayloadRequiresFullInput: true,
+				onPayload: payload => JSON.parse(JSON.stringify(payload).replace("Original input", "Revised input")),
+			},
+		);
+		expect(result.stopReason).toBe("stop");
+		expect(sent[1].previous_response_id).toBeUndefined();
+		expect(JSON.stringify(sent[1].input)).toContain("Revised input");
+	});
+
 	const gpt = getBundledModel<"openai-responses">("openai", "gpt-6.2-sol");
 	const read: Tool = { name: "read", description: "Read", parameters: { type: "object" } as Tool["parameters"] };
 	const search: Tool = { ...read, name: "search", description: "Search" };

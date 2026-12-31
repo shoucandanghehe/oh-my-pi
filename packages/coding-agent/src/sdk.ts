@@ -5874,8 +5874,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const stream = withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
 				settingsBoundStreamFn(streamModel, outbound, {
 					...streamOptions,
-					// Bind references from this request's final payload, never from a previous dispatch.
-					...(!directContext && secretWire?.requiresFullInput ? { statefulResponses: false } : {}),
+					// Authorize against the full projected input before the transport trims a matching prefix.
+					...(!directContext && secretWire?.requiresFullInput ? { onPayloadRequiresFullInput: true } : {}),
 					thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
 					onPayload:
 						secretWire && !directContext

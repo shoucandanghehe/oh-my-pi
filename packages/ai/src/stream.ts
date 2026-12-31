@@ -1764,6 +1764,7 @@ function mapOptionsForApi<TApi extends Api>(
 		beforeDispatch: options?.beforeDispatch,
 		modelLocked: options?.modelLocked,
 		onPayload: options?.onPayload,
+		onPayloadRequiresFullInput: options?.onPayloadRequiresFullInput,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
 		onProviderRetry: options?.onProviderRetry,
