@@ -95,6 +95,7 @@
 - Pruning and shake save branch-local context revisions. Session readers replay those revisions on the selected branch and retain the original history, so rewinding restores earlier content.
 - Tool guidance now describes read and SQLite preview limits, internal URL and SSH searches, Chromium page globals, memory backends, and what happens when closing a workpool or detaching a service ([#15857](https://github.com/can1357/oh-my-pi/issues/15857)).
 - `ast_edit` rejects stale proposals before writing any target, even when the number of replacements stays the same ([#15525](https://github.com/can1357/oh-my-pi/issues/15525)).
+- Workpool summaries count completed, failed and cancelled items and identify tasks that never reached a worker.
 - In Tern, BTW uses the Main composer and working indicator. Thread cards show the newest first; summary approval stays inline with the conversation visible.
 - Rewinding during compaction discards the outdated summary and returns pending input. Extension messages wait for the updated context and stay with their original conversation.
 - Editing a queued compaction restores it and its dependent input together in Main, Agent and BTW panes.
