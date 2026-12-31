@@ -51,6 +51,7 @@ await workpool(agent?, { name?, context?{% if evalTools %}, tools?{% endif %}{% 
   - {% if py %}`fresh_agents`{% else %}`freshAgents`{% endif %}: true = new agent per item, no shared context; false = reuse workers; omitted = `eval.workpool.freshAgents`.
   - Pool name = async job id; results auto-deliver.
   - The first full drain closes the pool: push the whole batch while it is active; next wave → new pool.
+  - `.close()` stops intake and cancels queued items; in-flight turns finish. To keep queued work, let the pool drain.
   - {% if waitTool %}Completely blocked? Leave `eval` and call the `wait` tool (not kernel `wait()`); {% endif %}NEVER poll.
 {% if perCallModel %}
   - `model` selects each worker on its first turn; follow-ups reuse that session.
@@ -71,7 +72,7 @@ Use an available `default` or `slow` identity in `agent()` or `workpool()`. Main
 Acyclic waves of handles:
 - **Name nodes.** `h = {% if py %}agent(…)`{% if js %} (JS: `await agent(…)`){% endif %}{% else %}await agent(…)`{% endif %} returns at once; `h.handle` is `agent://<id>`.
 - **Wire edges.** Put an upstream `.wait()` result or `.handle` in the downstream prompt. Bulk: `write("local://<name>.md", …)`.
-- **Kernel `{% if py %}wait(hs)`{% if js %} (JS: `await wait(hs)`){% endif %}{% else %}await wait(hs)`{% endif %}** = wave barrier. Open-ended item streams → `workpool()`.
+- **Kernel `{% if py %}wait(hs)`{% if js %} (JS: `await wait(hs)`){% endif %}{% else %}await wait(hs)`{% endif %}** = wave barrier. Item streams until first drain → `workpool()`.
 - **Isolate failure.** `{% if py %}wait(hs, raise_errors=False)`{% if js %} (JS: `await wait(hs, { raiseErrors: false })`){% endif %}{% else %}await wait(hs, { raiseErrors: false })`{% endif %} keeps a failure in its slot; only that subtree degrades.
 - **Acyclic only.** Never feed an agent's handle or result back into one of its own upstream agents.
 </dag>

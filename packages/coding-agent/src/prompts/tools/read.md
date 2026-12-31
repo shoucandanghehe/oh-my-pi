@@ -8,19 +8,13 @@ Path suffixes:
 - :50 line 50; :50- from line 50 on; :50-200 inclusive; :50+150 counts lines; :-60 last 60.
 - Commas join ranges (:5-16,960-973) or individual lines (:19,59).
 - A single non-raw range also shows 1 line before and 3 after (:50-80 shows 49-83).
-- Non-raw reads (comma lists too) may add the open/close line of a cut block; only :raw stays exact.
-{% if IS_HL_MODE %}
-- :raw verbatim without anchors/prefixes (skips the display-width limit); combine :2-4:raw or :raw:2-4 for exactly those lines.
-{% elif HAS_LINE_NUMBERS %}
-- :raw verbatim without line prefixes (skips the display-width limit); combine :2-4:raw or :raw:2-4 for exactly those lines.
-{% else %}
-- :raw verbatim (skips the display-width limit); combine :2-4:raw or :raw:2-4 for exactly those lines.
-{% endif %}
+- Non-raw reads (comma lists too) may add the open/close line of a cut block.
+- :raw skips context{% if IS_HL_MODE %}, anchors/prefixes{% elif HAS_LINE_NUMBERS %}, line prefixes{% endif %} and display-width clipping (`:2-4:raw` or `:raw:2-4`). Line and byte budgets still apply; follow continuation hints. Raw comma ranges concatenate without separators.
 
 Sources:
 - Code outlines: re-read needed folds by range (`12-40:` → `file.ts:12-40`). Footer ranges are examples. NEVER guess `..`/`…`.
 {% if IS_HL_MODE %}
-- Selected file: `[foo.ts#1A2B]` snapshot+lines. Copy `[FILENAME#TAG]` for anchored edits; NEVER invent tag.
+- Copy `[FILENAME#TAG]` (e.g. `[foo.ts#1A2B]`) for anchored edits; NEVER invent a tag. Disk files over 4 MiB get a tag without a recovery snapshot; over 64 MiB, no tag even for narrow ranges.
 {% endif %}
 - Directory: complete root; child listings cap at 12 (`… N more`), read child; page via :N-M/:-N.
 - URLs: reader text/markdown, :raw original HTML; bare host:port needs trailing slash.

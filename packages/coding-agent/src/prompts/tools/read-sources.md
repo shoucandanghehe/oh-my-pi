@@ -1,6 +1,7 @@
 `read` selectors (and `write` targets) for sources other than text files, directories and URLs.
 
 - SQLite: file.db tables; :table schema/rows; :table:key by primary key; ?limit=, ?where=, ?q=SELECT.
+  - Display previews: table cells up to 40 columns, lines up to 120, including SELECT and keyed rows. Retrieve long text in short `substr` chunks.
 - Archives: ZIP/JAR/APK/WHL, compressed TAR, RAR/7z/ISO/CAB/DEB/RPM/CPIO/AR/LZH/ARJ/ASAR, compressed streams; member via archive.ext:member/path.
 - JSON/JSONL/NDJSON: file.json?q=<jq filter>; also applies to archive members, located internal files, SSH files, and `git://show` files.
   - &raw=true unquoted strings, &compact=true one-line values, &offset=&limit= page array elements or result values.

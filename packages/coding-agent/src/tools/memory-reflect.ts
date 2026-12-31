@@ -26,7 +26,6 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 	readonly parameters = memoryReflectSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
-	readonly summary = "Synthesize an answer from long-term memory";
 
 	constructor(private readonly session: ToolSession) {}
 
