@@ -2,7 +2,8 @@
 
 Generate and process video files with `media.video`. Async; prints a concise summary unless `silent: true`. Shown for JavaScript; Python uses snake_case keywords (`outputPath` → `output_path`, `firstFrame` → `first_frame`). Every method returns `{ files, model, provider, jobId?, adjustments? }`; each file is `{ path, size, contentType?, field? }` and can be passed straight into another `media.*` call.
 
-File inputs take a local path (`os.PathLike` in Python), a `{ path }` result item, a `data:` URI, or an `https://` URL. Arguments are healed to the target model's schema (units, enums, frame counts, sizes); any snapping or dropped option is listed in `adjustments`.
+File inputs take a local path (`os.PathLike` in Python), a `{ path }` result item, or an `https://` URL.{% if hosted_video %} For Stencil Cloud (`fal/*`), save `data:` URIs to files first.{% endif %}{% if openrouter_video %} OpenRouter `gen` also accepts `data:` URIs.{% endif %}
+Arguments are healed to the target model's schema (units, enums, frame counts, sizes); any snapping or dropped option is listed in `adjustments`.
 
 ## Generate
 
