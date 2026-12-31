@@ -199,6 +199,17 @@ function answerToolCall(context: Context, reply: AssistantMessage, text = "file 
 	return { ...context, messages: [...context.messages, reply, toolResult(call.id, call.name, text)] };
 }
 describe("openai-codex streaming", () => {
+	it("sends full input when statefulResponses is disabled and resumes from that response", async () => {
+		const ws = installScriptedWebSocket();
+		using options = wsSession("per-request-full-input");
+		await runTurns(createCodexTestModel(), options, ["First", "Second", "Third"], turn =>
+			turn === 1 ? { statefulResponses: false } : {},
+		);
+		expect(ws.requests.map(frame => frame.previous_response_id)).toEqual([undefined, undefined, "resp_2"]);
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("First");
+		expect(ws.requests[2]?.input).toHaveLength(1);
+	});
+
 	it("retries a rejected audio delta with history removed and resumes incremental replay after reload", async () => {
 		const ws = installScriptedWebSocket((socket, request, index) => {
 			if (index === 2)
