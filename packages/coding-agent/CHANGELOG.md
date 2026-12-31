@@ -72,6 +72,7 @@
 
 ### Fixed
 
+- Tool commands such as `lsp` already running in a Bash background job now finish normally when the foreground command returns.
 - Pasted and named secret references keep working across tool calls. Codex WebSockets verify references on each request and send only new input when the masked prefix still matches.
 - LSP finds nested Cargo projects and keeps session language servers available across linked worktrees. Symbol positions now respect case.
 - LSP stops unsafe renames before writing when a Python move breaks import syntax, a Rust type conflicts with a local struct, or a Rust macro still calls the old function.

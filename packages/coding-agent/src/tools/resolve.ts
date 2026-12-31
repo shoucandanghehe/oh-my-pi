@@ -14,6 +14,7 @@ import {
 	type ResolveDetails,
 	type ResolveInvocation,
 } from "./details/resolve";
+import { toolApprovalSignal } from "./approval-scope";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import { createReportIssueTool, isAutoQaEnabled } from "./report-tool-issue";
 import { createRoastTool } from "./roast";
@@ -232,8 +233,10 @@ export function specialToolCommands(session: ToolSession): Tool[] {
 		async execute(_toolCallId, params, signal, _onUpdate, context) {
 			// The plan is what this turn produced: everything the model sent before it, its plan write included,
 			// lands first (#22180).
-			const earlier = earlierCalls(context, signal, everyCall);
+			const approvalSignal = toolApprovalSignal(signal);
+			const earlier = earlierCalls(context, approvalSignal, everyCall);
 			if (earlier) await earlier;
+			approvalSignal?.throwIfAborted();
 			const handler = session.peekPlanProposalHandler?.();
 			if (!handler) {
 				throw new ToolError(
@@ -244,7 +247,7 @@ export function specialToolCommands(session: ToolSession): Tool[] {
 			// decides ends the turn undecided, and the agent proposes again (#21296).
 			const release = context?.awaitingVerdict?.();
 			try {
-				return await handler(params.title.trim(), signal);
+				return await handler(params.title.trim(), approvalSignal);
 			} finally {
 				release?.();
 			}

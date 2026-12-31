@@ -58,7 +58,7 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
-import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
+import { type BashExecutorOptions, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { LiveFrames } from "../exec/live-frames";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
@@ -79,6 +79,7 @@ import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
+import { limitToolApprovals } from "./approval-scope";
 import type { BashInteractiveResult } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
@@ -725,32 +726,37 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 	return commands > 0;
 }
 
-/** A run's tool-command lifetime ({@link toolCommandSignal}). */
-interface ToolCommandLifetime {
-	/** Aborts with the run's signal or once the run settled. */
+/** The foreground run owns approvals and card updates, but its surviving jobs still own their commands. */
+class ToolCommandLifetime {
+	readonly #cancel = new AbortController();
+	readonly #ended = new AbortController();
 	readonly signal: AbortSignal;
-	/** The run's own signal: what a background job's commands run under once the run settled. */
-	readonly jobSignal: AbortSignal | undefined;
-	/** Whether the run settled: later dispatches come from the background jobs it left. */
-	readonly settled: () => boolean;
-	readonly end: () => void;
-}
 
-/**
- * The signals a run's tool commands get. Until the run settles they abort with the run's `signal` or
- * once `end` runs as it settles, so an approval a timed-out run left open closes and a late answer runs
- * nothing (#22214). A background job the run left keeps its commands (the shell ends them with the
- * run's last job); those run under `signal` alone and never ask for approval
- * ({@link backgroundJobToolContext}).
- */
-function toolCommandSignal(signal: AbortSignal | undefined): ToolCommandLifetime {
-	const ended = new AbortController();
-	return {
-		signal: signal ? AbortSignal.any([signal, ended.signal]) : ended.signal,
-		jobSignal: signal,
-		settled: () => ended.signal.aborted,
-		end: () => ended.abort(),
-	};
+	constructor(parent: AbortSignal | undefined) {
+		this.signal = parent ? AbortSignal.any([parent, this.#cancel.signal]) : this.#cancel.signal;
+		limitToolApprovals(this.signal, this.#ended.signal);
+	}
+
+	get settled(): boolean {
+		return this.#ended.signal.aborted;
+	}
+
+	async run(command: string, options: BashExecutorOptions): Promise<BashResult> {
+		let result: BashResult | undefined;
+		try {
+			result = await executeBash(command, options);
+			return result;
+		} finally {
+			// Close pending prompts even on a normal handoff: a late answer must run nothing (#22214).
+			this.#ended.abort();
+			// Without a job manager the shell doesn't report survivors. A normal return there can
+			// still leave an in-process command running, even when no external pid is alive.
+			const noSurvivors = options.backgroundJobs && !result?.backgroundJobs?.length;
+			if (!result || result.cancelled || result.timedOut || noSurvivors) {
+				this.#cancel.abort();
+			}
+		}
+	}
 }
 
 /**
@@ -1177,10 +1183,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	/**
 	 * Session tool commands for one embedded shell run and the background jobs it leaves, plus `o2ctl`
 	 * while services can be managed or the session has MCP; undefined when there are none. Every tool
-	 * dispatch runs as a child of `toolCallId` (its `parentToolCallId`). Until the run settles, dispatches
-	 * run under `lifetime.signal`, land in `recorder`, after which `onChange` re-emits the run's frame, and
-	 * may ask for approval. After it, a job's dispatches run under `lifetime.jobSignal`, stay off the
-	 * settled run's card, and a tool needing approval fails instead of prompting.
+	 * dispatch runs as a child of `toolCallId` (its `parentToolCallId`). Once the foreground run settles,
+	 * even commands already in flight stay off its card, and a tool needing approval fails instead of prompting.
 	 */
 	#shellCommands(
 		names: readonly string[],
@@ -1193,41 +1197,34 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		},
 	): ShellCommands | undefined {
 		const { recorder, onChange, lifetime, context, toolCallId } = options;
-		const live = shellCommandsWithO2ctl(
+		const live = createToolCommandHandler({
+			session: this.session,
+			toolCallId,
+			signal: lifetime.signal,
+			context: context && { ...context, parentToolCallId: toolCallId },
+			onDispatch: (dispatch, index) => {
+				if (lifetime.settled) return;
+				recorder.finish(dispatch, index);
+				onChange?.();
+			},
+			onProgress: (dispatch, index) => {
+				if (lifetime.settled) return;
+				recorder.progress(dispatch, index);
+				onChange?.();
+			},
+		});
+		const job = createToolCommandHandler({
+			session: this.session,
+			toolCallId: `${toolCallId}:job`,
+			signal: lifetime.signal,
+			context: backgroundJobToolContext(this.session, context, toolCallId),
+		});
+		return shellCommandsWithO2ctl(
 			this.session,
 			names,
-			createToolCommandHandler({
-				session: this.session,
-				toolCallId,
-				signal: lifetime.signal,
-				context: context && { ...context, parentToolCallId: toolCallId },
-				onDispatch: (dispatch, index) => {
-					recorder.finish(dispatch, index);
-					onChange?.();
-				},
-				onProgress: (dispatch, index) => {
-					recorder.progress(dispatch, index);
-					onChange?.();
-				},
-			}),
+			request => (lifetime.settled ? job : live)(request),
 			lifetime.signal,
 		);
-		const job = shellCommandsWithO2ctl(
-			this.session,
-			names,
-			createToolCommandHandler({
-				session: this.session,
-				toolCallId: `${toolCallId}:job`,
-				signal: lifetime.jobSignal,
-				context: backgroundJobToolContext(this.session, context, toolCallId),
-			}),
-			lifetime.jobSignal,
-		);
-		if (!live || !job) return undefined;
-		return {
-			names: live.names,
-			handler: request => (lifetime.settled() ? job : live).handler(request),
-		};
 	}
 
 	/**
@@ -1787,10 +1784,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						: undefined;
 				// A cancelled job reports nothing more, even while its command is still shutting down.
 				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
-				const commandSignal = toolCommandSignal(runSignal);
+				const lifetime = new ToolCommandLifetime(runSignal);
 				const wallTimeStart = performance.now();
 				try {
-					const result = await executeBash(options.command, {
+					const execution = lifetime.run(options.command, {
 						cwd: options.commandCwd,
 						env: options.sessionEnv,
 						minimize: !nativeShapingOff(this.session),
@@ -1827,7 +1824,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						commands: this.#shellCommands(options.toolCommands, {
 							toolCallId: options.toolCallId,
 							// The job's own signal: the run outlives a call that returned when it was backgrounded.
-							lifetime: commandSignal,
+							lifetime,
 							context: toolContext,
 							recorder: toolCommandRecorder,
 							onChange: () => toolCommandFrames.request(),
@@ -1862,8 +1859,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						onStart: probe => {
 							pids = probe;
 						},
-					}).finally(() => {
-						commandSignal.end();
+					});
+					const result = await execution.finally(() => {
 						toolCommandFrames.stop();
 						pids = NO_PIDS;
 						liveTrace = undefined;
@@ -2367,7 +2364,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const wallTimeStart = performance.now();
 		// The call is the run here: a verdict wait needs no foreground hold, only the deadline paused.
 		const deadline = timeoutMs && !interactiveUi ? new ShellDeadline(timeoutMs) : undefined;
-		const commandSignal = toolCommandSignal(signal);
+		const lifetime = new ToolCommandLifetime(signal);
 		// Each frame of the card repeats the latest preview.
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
@@ -2387,8 +2384,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 			: undefined;
 		const toolCommandFrames = emitFrame && new LiveFrames(emitFrame, TOOL_COMMAND_FRAME_MS);
-		const result: BashResult | BashInteractiveResult = interactiveUi
-			? await this.#runOnTerminal(interactiveUi, {
+		const execution = interactiveUi
+			? this.#runOnTerminal(interactiveUi, {
 					command,
 					hostCwd,
 					urlCwd: virtualCwd,
@@ -2401,7 +2398,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				})
 			: // executeBash runs its OWN direnv preflight internally — pass the RAW
 				// command here so the unset prefix is not applied twice.
-				await executeBash(command, {
+				lifetime.run(command, {
 					cwd: commandCwd,
 					env: sessionEnv,
 					sessionKey: sessionId,
@@ -2436,7 +2433,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					// The call is the run here: a tool command's approval prompt blocks it until answered.
 					commands: this.#shellCommands(toolCommandNameList, {
 						toolCallId,
-						lifetime: commandSignal,
+						lifetime,
 						context: ctx && {
 							...ctx,
 							awaitingVerdict: () => verdictWait(deadline),
@@ -2464,10 +2461,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							: undefined,
 					onMinimizedSave: originalText =>
 						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
-				}).finally(() => {
-					commandSignal.end();
-					toolCommandFrames?.stop();
 				});
+		const result = await execution.finally(() => toolCommandFrames?.stop());
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)

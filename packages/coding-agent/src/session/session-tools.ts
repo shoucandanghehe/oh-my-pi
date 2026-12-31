@@ -77,6 +77,7 @@ import {
 	restrictedFolderReason,
 } from "../tools/approval";
 import { getApprovalGrants } from "../tools/approval-cache";
+import { toolApprovalSignal } from "../tools/approval-scope";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
@@ -1736,7 +1737,7 @@ export class SessionTools {
 					try {
 						const outcome = await requestPermissionWithSteering(
 							this.#host,
-							signal,
+							toolApprovalSignal(signal),
 							ctx,
 							requestSignal =>
 								this.#host.waitForUser(() => {

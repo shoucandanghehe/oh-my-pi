@@ -27,7 +27,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
-import { withToolApprovalScope } from "../../tools/approval-scope";
+import { toolApprovalSignal, withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
@@ -553,6 +553,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		const approvalSignal = approvalCheck.required ? toolApprovalSignal(signal) : undefined;
 		try {
 			checkApprovalContext();
 			if (approvalCheck.required) {
@@ -564,7 +565,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					scheduledCall?.id === toolCallId &&
 					(scheduledCall.name === this.tool.name || scheduledCall.name === this.tool.customWireName)
 				) {
-					await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
+					await untilAborted(approvalSignal, () => this.runner.waitForToolApprovalPreview(toolCallId));
 					checkApprovalContext();
 				}
 			}
@@ -588,6 +589,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			let outcome: ApprovalOutcome;
 			let releaseApprovalWait: (() => void) | undefined;
 			try {
+				approvalSignal?.throwIfAborted();
 				const askBroker = (ui: ApprovalUI | undefined, brokerSignal: AbortSignal | undefined) => {
 					if (acpApprovals) checkApprovalContext();
 					return this.runner.approvalBroker.request(
@@ -647,13 +649,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								replacedInput: replacementInputProvided,
 								sessionGrant: sessionScope !== undefined,
 								sanitizeText: secrets?.sanitizeText,
-								signal,
+								signal: approvalSignal,
 								context,
 								onCardOpened,
 							},
 							askBroker,
 						)
-					: await askBroker(hasUI ? this.runner.getUIContext() : undefined, signal);
+					: await askBroker(hasUI ? this.runner.getUIContext() : undefined, approvalSignal);
+				approvalSignal?.throwIfAborted();
 				if (outcome.answer !== "deny") checkApprovalContext();
 			} catch (err) {
 				cancelPreflight();

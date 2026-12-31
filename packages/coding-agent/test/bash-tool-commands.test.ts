@@ -413,6 +413,100 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		expect(executed).toEqual([{ flag: "v" }]);
 	});
 
+	it.each([
+		{ mode: "direct", command: "gate --flag a > a & gate --flag barrier", count: 1 },
+		{
+			mode: "managed",
+			command: "(gate --flag a > a && fake --flag next >> a) & (gate --flag b > b) & gate --flag barrier",
+			count: 2,
+		},
+	])("keeps in-flight tool commands running after a $mode launcher returns", async ({ mode, command, count }) => {
+		const manager = mode === "managed" ? new AsyncJobManager({}) : undefined;
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let running = 0;
+		let updates = 0;
+		const gate: AgentTool<typeof flagSchema> = {
+			...flagTool("gate"),
+			async execute(_id, { flag }, signal, update) {
+				if (flag === "barrier") await started.promise;
+				else {
+					if (++running === count) started.resolve();
+					await release.promise;
+					signal?.throwIfAborted();
+					update?.({ content: [], details: { flag } });
+				}
+				return { content: [{ type: "text", text: `gate:${flag}` }] };
+			},
+		};
+		const bash = new BashTool(bashSession([gate, flagTool("fake")], { asyncJobManager: manager }));
+		try {
+			const result = await bash.execute("launcher", { command }, new AbortController().signal, () => {
+				updates++;
+			});
+			const atReturn = updates;
+			expect(result.content[0]).toMatchObject({ text: expect.stringContaining("gate:barrier") });
+			release.resolve();
+			if (manager) {
+				const jobs = result.details?.backgroundJobs ?? [];
+				expect(jobs).toHaveLength(2);
+				await manager.waitForAll();
+				expect(jobs.map(job => manager.getJob(job.id)?.status)).toEqual(["completed", "completed"]);
+				expect(await Bun.file(path.join(cwd, "b")).text()).toBe("gate:b\n");
+			} else {
+				await run(bash, "wait");
+			}
+			expect(await Bun.file(path.join(cwd, "a")).text()).toBe(manager ? "gate:a\nfake:next\n" : "gate:a\n");
+			expect(updates).toBe(atReturn);
+		} finally {
+			release.resolve();
+			await manager?.dispose();
+		}
+	});
+
+	it.each(["abort", "timeout", "kill"])("cancels the in-flight tool after %s leaves no job", async cause => {
+		const manager = cause === "kill" ? new AsyncJobManager({}) : undefined;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const parent = new AbortController();
+		let cancelled = false;
+		const gate: AgentTool<typeof flagSchema> = {
+			...flagTool("gate"),
+			async execute(_id, { flag }, signal) {
+				if (flag === "barrier") await entered.promise;
+				else {
+					signal?.addEventListener("abort", () => {
+						cancelled = true;
+					});
+					entered.resolve();
+					await release.promise;
+				}
+				return { content: [] };
+			},
+		};
+		const bash = new BashTool(bashSession([gate], { asyncJobManager: manager }));
+		try {
+			const command =
+				cause === "kill"
+					? "gate --flag job & pid=$!; gate --flag barrier; kill $pid; wait $pid; echo status=$?"
+					: "gate --flag job";
+			const run = bash.execute("cancel", { command, timeout: cause === "timeout" ? 1 : 0 }, parent.signal);
+			if (cause === "abort") {
+				await entered.promise;
+				parent.abort();
+				await expect(run).rejects.toThrow();
+			} else {
+				const result = await run;
+				if (cause === "timeout") expect(result.details?.timedOut).toBe(true);
+				else expect(result.content[0]).toMatchObject({ text: expect.stringContaining("status=143") });
+			}
+			expect(cancelled).toBe(true);
+		} finally {
+			release.resolve();
+			await manager?.dispose();
+		}
+	});
+
 	it("keeps a background job's tool commands after its call returned, where they never prompt", async () => {
 		const prompts: (string | undefined)[] = [];
 		const tool: AgentTool<typeof flagSchema> = {

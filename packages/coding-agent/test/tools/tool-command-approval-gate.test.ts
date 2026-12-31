@@ -4,9 +4,13 @@ import { type } from "@oh-my-pi/omptype";
 import { type AgentTool, type AgentToolContext, type ToolApproval } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import {
+	type ExtensionUIContext,
+	getExtensionUISelectOptionLabel,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -269,6 +273,53 @@ describe("ACP tool-command approval inside a bash run", () => {
 });
 
 describe("tool-command approval inside a bash run", () => {
+	it("closes a pending background approval and ignores a late yes even without an SDK context", async () => {
+		const manager = SessionManager.inMemory(root.path());
+		const opened = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		let prompts = 0;
+		let dialog: AbortSignal | undefined;
+		const runner = runnerWith(manager, async (_title, options, request) => {
+			prompts++;
+			dialog = request?.signal;
+			opened.resolve();
+			await answer.promise; // Simulate a UI that ignores cancellation.
+			return getExtensionUISelectOptionLabel(options[0]);
+		});
+		const executed: unknown[] = [];
+		const state = commandState(runner, mountedTool(COMMENT_TOOL, executed, "exec"));
+		state.mountedNames.add("barrier");
+		state.tools.set("barrier", {
+			...mountedTool("barrier", []),
+			async execute() {
+				await opened.promise;
+				return { content: [{ type: "text", text: "opened" }] };
+			},
+		});
+		const bash = new BashTool(
+			toolSession(root.path(), {
+				getSessionId: () => root.path(),
+				toolCommands: state,
+				isToolActive: name => name === "bash",
+			}),
+		);
+		try {
+			const result = await bash.execute("launcher", {
+				command: `(${COMMENT_TOOL} --body pending; ${COMMENT_TOOL} --body later; echo done > settled) & barrier --body wait`,
+			});
+			expect(resultText(result)).toContain("opened");
+			expect(dialog?.aborted).toBe(true);
+			answer.resolve();
+			await bash.execute("join", { command: "wait" });
+			expect(await Bun.file(root.join("settled")).text()).toBe("done\n");
+			expect(prompts).toBe(1);
+			expect(executed).toEqual([]);
+		} finally {
+			answer.resolve();
+			releaseShellSessions(root.path());
+		}
+	});
+
 	it("pauses the run's deadline while the approval dialog is open (#22214)", async () => {
 		const sessionManager = SessionManager.inMemory(root.path());
 		// The user answers after the run's 1 s timeout would have passed. Real time: the native shell's
