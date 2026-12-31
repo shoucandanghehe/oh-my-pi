@@ -151,6 +151,48 @@ fn valid_python_matches_without_parse_errors() {
 }
 
 #[test]
+fn rust_token_tree_ellipsis_ignores_nested_delimiter_kind_only_in_ast_modes() {
+	let patterns = ["macro_rules! m { ($$$) => { $$$ } }".to_string()];
+	let source = "macro_rules! x { () => { y() } }";
+	let page = Page { offset: 0, limit: usize::MAX };
+	let cancel = CancellationToken::new();
+	let matches = |strictness| {
+		let query = Query {
+			patterns: &patterns,
+			lang: None,
+			selector: Some("token_tree"),
+			strictness,
+			captures: false,
+		};
+		find_source(source, SupportLang::Rust, &query, page, &cancel)
+			.expect("token trees match")
+			.matches
+			.into_iter()
+			.map(|m| m.text)
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(matches(MatchStrictness::Smart), ["{ y() }"]);
+	assert_eq!(matches(MatchStrictness::Ast), ["{ y() }", "()"]);
+}
+
+#[test]
+fn rust_macro_rewrite_captures_sequences_without_their_delimiters() {
+	let pattern = "macro_rules! m { ($$$ARGS) => { $$$BODY } }";
+	let rules = rules(&[(pattern, "($$$ARGS) => { $$$BODY }")]);
+	let source = "macro_rules! x { [a, b] => (y[1]); () => [1] }";
+	for strictness in [MatchStrictness::Ast, MatchStrictness::Relaxed, MatchStrictness::Signature] {
+		let spec = Rewrite {
+			selector: Some("macro_rule"),
+			strictness,
+			..rewrite_spec(&rules, None, Mode::Render)
+		};
+		let edit = rewrite_source(source, SupportLang::Rust, &spec, &CancellationToken::new())
+			.expect("macro rewrite succeeds");
+		assert_eq!(edit.content, "macro_rules! x { (a, b) => { y[1] }; () => { 1 } }");
+	}
+}
+
+#[test]
 fn detects_existing_typescript_error_nodes() {
 	let ast = SupportLang::TypeScript.ast_grep("export function broken( { return 1; }");
 	assert!(ast.root().dfs().any(|node| node.is_error()));

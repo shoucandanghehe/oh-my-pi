@@ -5,8 +5,9 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow};
 use ast_grep_core::{
-	MatchStrictness,
-	matcher::{Pattern, PatternError},
+	Language, MatchStrictness,
+	matcher::{Pattern, PatternError, PatternNode},
+	meta_var::MetaVariable,
 	source::Edit,
 };
 
@@ -77,8 +78,36 @@ pub fn compile_pattern(
 			Err(err) => return Err(anyhow!("Invalid pattern: {err}")),
 		}
 	};
+	if lang == SupportLang::Rust
+		&& matches!(
+			strictness,
+			MatchStrictness::Ast | MatchStrictness::Relaxed | MatchStrictness::Signature
+		) {
+		let kinds = [lang.kind_to_id("token_tree"), lang.kind_to_id("token_tree_pattern")];
+		normalize_token_tree_ellipsis(&mut compiled.node, kinds);
+	}
 	compiled.strictness = strictness.clone();
 	Ok(compiled)
+}
+
+/// Rust token trees always start with one delimiter. In AST modes its kind
+/// doesn't matter, but ast-grep skipping a mismatched opener dispatches the
+/// following ellipsis as a single node (ast-grep/ast-grep#3257). Consume the
+/// opener without binding it so the parent matches the full sequence.
+fn normalize_token_tree_ellipsis(node: &mut PatternNode, kinds: [u16; 2]) {
+	let PatternNode::Internal { kind_id, children } = node else {
+		return;
+	};
+	if kinds.contains(kind_id)
+		&& let [open, PatternNode::MetaVar { meta_var }, ..] = children.as_mut_slice()
+		&& open.is_trivial()
+		&& matches!(meta_var, MetaVariable::Multiple | MetaVariable::MultiCapture(_))
+	{
+		*open = PatternNode::MetaVar { meta_var: MetaVariable::Dropped(false) };
+	}
+	for child in children {
+		normalize_token_tree_ellipsis(child, kinds);
+	}
 }
 
 /// Language-specific wrapper template used to turn a multi-node fragment into a
