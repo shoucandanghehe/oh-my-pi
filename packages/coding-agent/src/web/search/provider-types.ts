@@ -83,6 +83,8 @@ export interface SearchUsage {
 /** Unified response across providers */
 export interface SearchResponse {
 	provider: SearchProviderId | "none";
+	/** Provider limitations to show alongside the results. */
+	warnings?: string[];
 	/** Synthesized answer text (LLM-mediated providers) */
 	answer?: string;
 	/** Search result sources */

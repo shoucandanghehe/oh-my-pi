@@ -13,6 +13,7 @@ import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settin
 import { runSearchQuery, type SearchQueryParams } from "@oh-my-pi/pi-coding-agent/web/search";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
+import { ExaProvider } from "@oh-my-pi/pi-coding-agent/web/search/providers/exa";
 import {
 	type SearchProviderId,
 	SearchProviderError,
@@ -105,6 +106,18 @@ describe("web search directive pipeline", () => {
 		expect(result.content[0]?.text).toStartWith(
 			"Note: answered by exa after parallel failed (no results inside `site:openai.com/index`)",
 		);
+	});
+
+	it("identifies the keyword exclusions Exa dropped while still applying domain exclusions", async () => {
+		const exa = new ExaProvider();
+		const context = await roleChain(
+			fake("exa", params => exa.search({ ...params, fetch: async () => Response.json({ results: SOURCES }) })),
+		);
+		context.authStorage.keys.setRuntime("exa", "test-key");
+		const result = await runSearchQuery({ query: "guide -conda -site:blog.other.com" }, context);
+		expect(result.details.response.sources.map(source => source.url)).toEqual([SOURCES[0].url]);
+		expect(result.content[0]?.text).toMatch(/^Note: .*Exa.*-conda/);
+		expect(result.content[0]?.text).not.toContain("-site:blog.other.com");
 	});
 
 	it("relaxes a non-scope constraint that matches nothing and leads the LLM text with a note", async () => {

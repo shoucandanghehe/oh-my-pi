@@ -463,9 +463,9 @@ export class ExaProvider extends SearchProvider {
 		return authStorage.keys.source("exa") === undefined;
 	}
 
-	search(params: SearchParams): Promise<SearchResponse> {
+	async search(params: SearchParams): Promise<SearchResponse> {
 		const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
-		return searchExa({
+		const response = await searchExa({
 			...directiveParams(parsed),
 			num_results: params.numSearchResults ?? params.limit,
 			mode: cfgExaSearchMode.get(settings),
@@ -475,6 +475,12 @@ export class ExaProvider extends SearchProvider {
 			sessionId: params.sessionId,
 			fetch: params.fetch,
 		});
+		const exclusions = parsed.terms.filter(term => term.negated);
+		if (exclusions.length) {
+			const terms = exclusions.map(term => `-${term.phrase ? JSON.stringify(term.text) : term.text}`);
+			response.warnings = [`Exa did not apply keyword exclusions: ${terms.join(" ")}. Check the sources directly.`];
+		}
+		return response;
 	}
 }
 

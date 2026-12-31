@@ -573,7 +573,7 @@ async function executeSearch(
 			}
 
 			const failed = failureDetails(failures);
-			const notes = [...fallbackNotes(failed, provider), ...constraintNotes];
+			const notes = [...fallbackNotes(failed, provider), ...(finalResponse.warnings ?? []), ...constraintNotes];
 			const render = (snippets?: readonly (string | undefined)[]) => formatForLLM(finalResponse, notes, snippets);
 			const ranked = await rankSnippets(
 				options.spotlight,
