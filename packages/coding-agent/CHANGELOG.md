@@ -107,7 +107,8 @@
 - `ast_edit` rejects stale proposals before writing any target, even when the number of replacements stays the same ([#15525](https://github.com/can1357/oh-my-pi/issues/15525)).
 - Workpools now finish even when a worker job fails to start. Summaries count completed, failed and cancelled items and identify tasks that never reached a worker.
 - Persistent BTW threads now distinguish approved summary sharing from steering Main when `btw.inject` is enabled.
-- GitHub searches preserve minute and hour offsets, Exa reports skipped keyword exclusions, and silent archive searches still warn when the transcript index lags.
+- GitHub searches preserve minute and hour offsets, and Exa reports skipped keyword exclusions.
+- Silent archive searches still warn when the transcript index lags. JavaScript and Python clients keep accepting values such as `null`, `1` and `None` for `silent`.
 - Tool help clarifies video input formats by provider, audio requirements for portrait lip-sync, and browser features unavailable on cmux.
 - In Tern, BTW uses the Main composer and working indicator. Thread cards show the newest first; summary approval stays inline with the conversation visible.
 - Rewinding during compaction discards the outdated summary and returns pending input. Extension messages wait for the updated context and stay with their original conversation.
