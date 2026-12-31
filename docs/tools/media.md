@@ -33,7 +33,7 @@ print(transcript["text"])
 - File-producing actions return `files` (each with `path`, byte `size`, and optionally `contentType` and `field`), `model`, and, where applicable, `provider`, `jobId`, `text`, `adjustments` and `raw`. Text-only results can have an empty `files` list.
 - In Tern, saved audio, video, 3D models and other supported files appear under the eval cell, even with `silent`. A scheduled job shows its previews when you collect its files with `media.job.get`. Images already shown inline are not repeated.
 - Inputs accept local paths relative to the session directory, Python `Path` objects, HTTPS URLs and file records from earlier results. Remote providers receive the selected inputs. Stencil uploads local files directly to private storage, using read links valid for a day; the upload cap is 512 MiB per file.
-- Video: OpenRouter `gen` accepts `data:` URIs. Save them to files first for Stencil Cloud.
+- Video: OpenRouter `gen` accepts `data:` URIs. Save them to files first for Stencil Cloud. For `lipsync`, supply audio for still portraits; existing videos can also use `text` and `voice`.
 - `outputPath` can be a file, an existing directory, or a new directory ending in `/`. Omit it for a temporary location. A named file can be replaced. Additional files are numbered; when a provider returns a different format, use the path in `files` rather than guessing the extension.
 - The action translates common options to the model's own fields. For example `duration: "5s"` may become a number, a supported duration like `"6s"`, a millisecond count, or a frame count. Check `adjustments` for changes. Missing essential inputs such as a mask for inpainting are errors. For hosted actions, pass model-specific options in `extra`.
 

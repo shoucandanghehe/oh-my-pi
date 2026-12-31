@@ -28,7 +28,7 @@ Arguments are healed to the target model's schema (units, enums, frame counts, s
 - `media.video.extend(video, prompt?, options?)`: append (or prepend) new footage in time.
   - Options: `duration`, `direction` (`"forward"` | `"backward"`), `lastFrame`, `resolution`, `aspectRatio`, `audio`, `negativePrompt`, `seed`.
   - Defaults to `fal/veo3.1/fast/extend-video` (7s, 720p); `direction: "backward"` → `fal/ltx-2.3/extend-video`; `fal/vidu/q2/video-extension/pro` and `fal/pixverse/v6/extend` take 1080p or custom lengths.
-- `media.video.lipsync(target, audio?, options?)`: sync a video or still portrait image to spoken `audio` (or `text` + `voice`).
+- `media.video.lipsync(target, audio?, options?)`: sync a video or still portrait to spoken `audio`. Video also accepts `text` + `voice` instead of audio. A still portrait requires an audio file; supply or generate speech first.
   - Options: `video`, `image`, `text`, `voice`, `syncMode` (`"cut_off"` | `"loop"` | `"bounce"` | `"silence"` | `"remap"`), `prompt`, `resolution`, `emotion`, `seed`.
   - Defaults to `fal/sync-lipsync/v2` for video; still image → `fal/sync-lipsync/v3/image-to-video` (`fal/bytedance/omnihuman/v1.5` with `prompt`/`resolution`); `text` → `fal/pixverse/lipsync`; video + `emotion` → `fal/sync-lipsync/react-1`.
 - `media.video.upscale(video, options?)`: super-resolve by `scale` (`2`, `4`) or target `resolution` (`"1080p"`, `"2K"`, `"4K"`, `"8K"`).
