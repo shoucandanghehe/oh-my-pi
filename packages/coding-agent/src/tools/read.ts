@@ -2704,15 +2704,36 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const urlSel = parsedUrlTarget.sel;
 			const urlRaw = isRawSelector(urlSel);
 			if (urlSel.kind === "lines" || urlSel.kind === "tail") {
+				const range = urlSel.kind === "lines" ? urlSel.ranges[0] : undefined;
 				// `…/A8:A1:59` or `?pid=diva2:2075459` names a resource, not line 59 of what precedes the colon.
 				// The whole string is tried as a URL only when the selector-free fetch yields no usable
 				// document, and its result is kept only when it fetched one: a failed literal fetch reports
 				// the selector-free failure (or the range error), never the selector-suffixed URL's 404.
 				// A kept literal result leads with a note naming the URL read and why, so a page the
 				// site serves for any path is not mistaken for the requested selection.
-				const literal = async (reason: string) => {
+				const literal = async (cause: "failed" | "empty" | { lineCount: number }) => {
 					const literalEntry = await fetchReadUrl(this.session, { path: readPath, raw: false }, signal);
-					if (isFailedReadUrlMethod(literalEntry.details.method)) throw new ToolError("literal URL fetch failed");
+					const { method, url, finalUrl, contentType } = literalEntry.details;
+					if (isFailedReadUrlMethod(method)) throw new ToolError("literal URL fetch failed");
+					// A redirect from `file.pdf:10-20` to an HTML landing page doesn't recover a failed
+					// document fetch. A single number, query or fragment can still carry a literal ID.
+					if (
+						cause === "failed" &&
+						range &&
+						range.startLine !== range.endLine &&
+						url !== finalUrl &&
+						contentType === "text/html" &&
+						!/[?#]/.test(parsedUrlTarget.path) &&
+						CONVERTIBLE_EXTENSIONS.has(path.extname(parsedUrlTarget.path).toLowerCase())
+					) {
+						throw new ToolError("literal document URL redirected to HTML");
+					}
+					const reason =
+						cause === "failed"
+							? "could not be fetched"
+							: cause === "empty"
+								? "returned no content"
+								: `has only ${cause.lineCount} lines`;
 					const note = `Read the literal URL ${readPath} (selector included) because ${parsedUrlTarget.path} ${reason}`;
 					return readUrlEntryResult(
 						this.session,
@@ -2732,23 +2753,20 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					});
 				} catch (error) {
 					if (error instanceof ToolAbortError || signal?.aborted) throw error;
-					return await literal("could not be fetched").catch(() => {
+					return await literal("failed").catch(() => {
 						throw error;
 					});
 				}
 				if (entry.media) {
 					// A URL without a file extension, such as a signed link: the range is seconds after all.
-					const range = urlSel.kind === "lines" ? urlSel.ranges[0] : undefined;
 					const end = range?.endLine === range?.startLine ? "" : `-${range?.endLine ?? ""}`;
 					const clip = range && `${range.startLine}${end}`;
 					return this.#readFetchedMedia(entry, entry.media, clip, signal);
 				}
 				if (isFailedReadUrlMethod(entry.details.method) || entry.content === "") {
 					// No document to select from: show the response header with its status and notes.
-					const reason = isFailedReadUrlMethod(entry.details.method)
-						? "could not be fetched"
-						: "returned no content";
-					return await literal(reason).catch(() => readUrlEntryResult(this.session, entry, { programmatic }));
+					const cause = isFailedReadUrlMethod(entry.details.method) ? "failed" : "empty";
+					return await literal(cause).catch(() => readUrlEntryResult(this.session, entry, { programmatic }));
 				}
 				const selected = () =>
 					buildInMemorySelectorResult(this.session, entry.content, urlSel, {
@@ -2761,7 +2779,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					});
 				const lineCount = entry.content.split("\n").length;
 				if (urlSel.kind === "lines" && urlSel.ranges[0].startLine > lineCount) {
-					return await literal(`has only ${lineCount} lines`).catch(selected);
+					return await literal({ lineCount }).catch(selected);
 				}
 				return selected();
 			}

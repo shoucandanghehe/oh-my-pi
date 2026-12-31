@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import { pathToFileURL } from "node:url";
@@ -433,6 +433,46 @@ describe("TernTab", () => {
 		expect(events).toContainEqual(expect.objectContaining({ type: "key", action: "up", key: "Enter" }));
 	});
 
+	it("focuses the page facade's selector without pressing the button", async () => {
+		let focused: unknown;
+		const fake = await startPage({
+			kit: {
+				target: () => ({ ok: true, x: 5, y: 5, width: 100, height: 20, count: 1 }),
+				focus: ([selector]) => {
+					focused = selector;
+				},
+			},
+		});
+		const tab = await openTab(fake);
+		await tab.page.focus("#submit");
+		expect(focused).toEqual({ engine: "css", query: "#submit" });
+		expect(opsOf(fake)).not.toContain("input");
+	});
+
+	it("reports the selector wait, not the last millisecond left for the page evaluation", async () => {
+		const start = Date.now();
+		daemon = await startFakeDaemon(op => {
+			if (op.op !== "eval") return empty;
+			if (Date.now() === start) {
+				clock.mockReturnValue(start + 23_999);
+				return { ok: { value: { value: 0 } } };
+			}
+			clock.mockReturnValue(start + 24_000);
+			return null;
+		});
+		client = new TernSocketClient({ socketPath: daemon.socketPath });
+		const tab = new TernTab({ client, block: 7, name: "main", viewport: VIEWPORT });
+		const clock = spyOn(Date, "now").mockReturnValue(start);
+		try {
+			beginRun(tab, 25_000);
+			await expect(tab.waitForSelector("#done")).rejects.toThrow(
+				'tab.waitForSelector("#done") timed out after 24000ms',
+			);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
 	it("sends one key press to an uncovered element and none to an element a dialog covers", async () => {
 		let covered = false;
 		const fake = await startPage({
@@ -674,6 +714,18 @@ describe("TernTab", () => {
 		expect(fake.requests).toHaveLength(before);
 	});
 
+	it("reports the actual PiP size if an acknowledged resize never takes effect", async () => {
+		const fake = await startPage({
+			kit: { geometry: () => ({ innerWidth: 390, innerHeight: 225 }) },
+		});
+		const tab = await openTab(fake);
+		beginRun(tab, 1_200);
+		await expect(tab.page.setViewport({ width: 1280, height: 800, deviceScaleFactor: 2 })).rejects.toThrow(
+			/1280x800.*390x225/,
+		);
+		expect(tab.page.viewport()).toEqual({ width: 390, height: 225 });
+	});
+
 	it("says how to get a fixed viewport when the block was docked", async () => {
 		daemon = await startFakeDaemon((op): FakeAnswer => {
 			switch (op.op) {
@@ -903,6 +955,7 @@ describe("TernTab screenshots", () => {
 	it("sizes the screenshot by the scale the capture was taken at, not one set while it ran", async () => {
 		const captureAsked = Promise.withResolvers<number>();
 		daemon = await startFakeDaemon((op, id) => {
+			if (op.op === "eval") return { ok: { value: { value: { innerWidth: 1200, innerHeight: 700 } } } };
 			if (op.op !== "capture") return { ok: {} };
 			captureAsked.resolve(id);
 			return null;
@@ -933,7 +986,10 @@ describe("TernTab screenshots", () => {
 	it("reads clickAt positions on a scaled screenshot, and page.mouse positions as CSS pixels", async () => {
 		// A 4000x400 viewport reaches the model at half size, 2000x200.
 		const png = encodeRawPng(new Uint8Array(4000 * 400 * 3), 4000, 400, 3).toBase64();
-		daemon = await startFakeDaemon(op => (op.op === "capture" ? { ok: { data: png } } : { ok: {} }));
+		daemon = await startFakeDaemon(op => {
+			if (op.op === "eval") return { ok: { value: { value: { innerWidth: 1000, innerHeight: 600 } } } };
+			return op.op === "capture" ? { ok: { data: png } } : { ok: {} };
+		});
 		client = new TernSocketClient({ socketPath: daemon.socketPath });
 		const tab = new TernTab({
 			client,

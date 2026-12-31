@@ -247,6 +247,32 @@ addEventListener("keyup", event => log.push("keyup:" + event.key), true);
 		});
 	}, 40_000);
 
+	test("a timed-out captured drag stops at the interrupted move, without a click or late movement", async () => {
+		await withGestureTab(async run => {
+			await run(`await tab.evaluate(() => {
+				const source = document.querySelector("#from");
+				source.onpointerdown = e => source.setPointerCapture(e.pointerId);
+				let interrupted;
+				addEventListener("pointermove", e => {
+					if (!interrupted && e.buttons) {
+						interrupted = e;
+						window.blockMs = ${BLOCK_MS};
+						block();
+					}
+					if (interrupted) log.push("move");
+				});
+				addEventListener("pointerup", e => {
+					log.push(e.clientX === interrupted.clientX && e.clientY === interrupted.clientY ? "released in place" : "moved on release");
+				});
+			});`);
+			expect(await run(attempt(`tab.drag("#from", "#to")`), BLOCKED_CELL_S)).toMatch(
+				/^tab\.drag\(\) timed out after \d+ms/,
+			);
+			expect(await run(readLog)).toEqual(["down", "move", "released in place", "up"]);
+			expect(await run(attempt(`tab.click("#target")`))).toBe("done");
+		});
+	}, 40_000);
+
 	test("an already-dispatched release can click after timeout, but no later click in the sequence is sent", async () => {
 		await withGestureTab(async run => {
 			await run(`await tab.evaluate(() => { window.blockUpMs = ${BLOCK_MS}; });`);
@@ -1709,6 +1735,35 @@ return { ...state, nested, shadowed, rightClick };`;
 			nested: expect.stringContaining("covered by <button.box>"),
 			shadowed: expect.stringContaining("covered by"),
 			rightClick: expect.stringContaining("covered by <span.box>"),
+		});
+	}, 30_000);
+
+	test("verifies a replaced checkbox by selector without sending another click or retargeting a handle", async () => {
+		const html = `<!doctype html>
+<input id="box" type="checkbox" onchange="this.replaceWith(this.cloneNode(true))">
+<input id="reset" type="checkbox" onchange="const next = this.cloneNode(); next.checked = false; this.replaceWith(next)">
+<input id="gone" type="checkbox" onchange="this.remove()">
+<script>window.clicks = []; document.addEventListener("click", e => clicks.push(e.target.id));</script>`;
+		const code = `const refusal = op => op().then(() => "", error => error.message);
+await tab.check("#box");
+const checked = await tab.isChecked("#box");
+await tab.uncheck("#box");
+const unchecked = await tab.isChecked("#box");
+const handle = await tab.waitFor("#box");
+return {
+	checked, unchecked,
+	handle: await refusal(() => handle.check()),
+	reset: await refusal(() => tab.check("#reset")),
+	gone: await refusal(() => tab.check("#gone")),
+	clicks: await tab.evaluate(() => window.clicks),
+};`;
+		expect(await runInTab(html, code)).toEqual({
+			checked: true,
+			unchecked: false,
+			handle: expect.stringContaining("could not verify"),
+			reset: expect.stringContaining("did not become checked"),
+			gone: expect.stringContaining("could not verify"),
+			clicks: ["box", "box", "box", "reset", "gone"],
 		});
 	}, 30_000);
 

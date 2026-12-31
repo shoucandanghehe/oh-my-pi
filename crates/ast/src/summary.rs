@@ -1014,6 +1014,21 @@ mod tests {
 	}
 
 	#[test]
+	fn python_type_defaults_are_allowed_in_declarations_only() {
+		for code in [
+			"def f[**P = [int, str]](*args: P.args): pass",
+			"type Row[*Ts = *tuple[int, str]] = tuple[*Ts]",
+		] {
+			assert_eq!(
+				parse_code_status(code, None, Some("types.py")).unwrap(),
+				Some(SupportLang::Python),
+				"{code}"
+			);
+		}
+		assert_eq!(parse_code_status("x: list[T = int]", None, Some("types.py")).unwrap(), None);
+	}
+
+	#[test]
 	fn summarizes_fortran_program() {
 		let result = summarize("program hello\n  print *, 'hi'\nend program hello\n", "fixture.f90");
 

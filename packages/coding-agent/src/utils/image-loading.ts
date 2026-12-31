@@ -10,11 +10,11 @@ import {
 import * as path from "node:path";
 import type { Context, ImageContent, Message, Model, ProviderPayload, TextContent } from "@oh-my-pi/pi-ai";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
-import { $which, isRecord, logger, readImageMetadata } from "@oh-my-pi/pi-utils";
+import { $which, decodeBase64ImageData, isRecord, logger, readImageMetadata } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { noteBlobSourceFile } from "../session/blob-store";
 import { resolveReadPath } from "../tools/path-utils";
-import { formatDimensionNote, type ImageResizeOptions, resizeImage } from "./image-resize";
+import { formatDimensionNote, type ImageResizeOptions, isAnimatedWebP, resizeImage } from "./image-resize";
 import { decodeStillImageJpeg, VideoError } from "./video";
 
 /** Largest edge rasterized from SVG before it enters the image pipeline. */
@@ -176,6 +176,7 @@ export interface LoadedImageInput {
 	/** The picture's bytes before `data` was shrunk or re-encoded from them; absent when it was not. */
 	original?: Uint8Array;
 	textNote: string;
+	previewNote?: string;
 	dimensionNote?: string;
 	bytes: number;
 }
@@ -193,32 +194,89 @@ interface LoadInMemoryImageInputOptions {
 	excludeWebP: boolean | undefined;
 }
 
+/**
+ * Bun.Image decodes static WebP but not the animation container. ANMF embeds the
+ * same image chunks (including optional ALPH) after its 16-byte frame header.
+ * Reuse them losslessly, without allocating a potentially huge animation canvas.
+ */
+function firstWebPFrame(bytes: Uint8Array): { frame: Buffer; note: string } | undefined {
+	const source = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const end = source.readUInt32LE(4) + 8;
+	if (end > source.length || source.readUInt32LE(16) !== 10) return;
+	let animation = false;
+	for (let offset = 30; offset + 8 <= end;) {
+		const type = source.toString("latin1", offset, offset + 4);
+		const size = source.readUInt32LE(offset + 4);
+		const start = offset + 8;
+		offset = start + size + (size & 1);
+		if (offset > end) return;
+		if (type === "ANIM") animation = size === 6;
+		if (type !== "ANMF") continue;
+		if (!animation || size < 24) return;
+		const x = source.readUIntLE(start, 3) * 2;
+		const y = source.readUIntLE(start + 3, 3) * 2;
+		const width = source.readUIntLE(start + 6, 3) + 1;
+		const height = source.readUIntLE(start + 9, 3) + 1;
+		const canvasWidth = source.readUIntLE(24, 3) + 1;
+		const canvasHeight = source.readUIntLE(27, 3) + 1;
+		if (x + width > canvasWidth || y + height > canvasHeight) return;
+
+		const frame = Buffer.concat([source.subarray(0, 30), source.subarray(start + 16, start + size)]);
+		frame.writeUInt32LE(frame.length - 8, 4);
+		frame[20] &= 0x10; // Keep only the alpha flag; no animation or metadata chunks.
+		source.copy(frame, 24, start + 6, start + 12);
+		let note = "Animated WebP: first frame only.";
+		if (width !== canvasWidth || height !== canvasHeight) {
+			note += ` Showing the ${width}×${height} frame region at (${x}, ${y}) on the ${canvasWidth}×${canvasHeight} canvas.`;
+		}
+		return { frame, note };
+	}
+}
+
 async function loadInMemoryImageInput(options: LoadInMemoryImageInputOptions): Promise<LoadedImageInput> {
 	const inputBytes = Buffer.byteLength(options.image.data, "base64");
 	if (inputBytes > options.maxBytes) {
 		throw new ImageInputTooLargeError(inputBytes, options.maxBytes);
 	}
 
-	// Decode before anything else: a payload that cannot be decoded is rejected
+	const { image } = options;
+	let bytes = options.bytes;
+	if (!bytes) {
+		const decoded = decodeBase64ImageData(image.data);
+		if (decoded.reason !== undefined) {
+			throw new InvalidImageDataError(options.resolvedPath, image.mimeType, decoded.reason);
+		}
+		bytes = decoded.bytes;
+	}
+	const original = bytes;
+	let previewNote: string | undefined;
+	if (image.mimeType === "image/webp" && isAnimatedWebP(bytes)) {
+		const preview = firstWebPFrame(bytes);
+		if (!preview) {
+			throw new InvalidImageDataError(options.resolvedPath, image.mimeType, "invalid animated WebP frame");
+		}
+		bytes = preview.frame;
+		previewNote = preview.note;
+	}
+
+	// Decode the display image: a payload that cannot be decoded is rejected
 	// by the provider for the whole request, so it must fail here — where the
 	// caller still has a path to act on — instead of entering the transcript.
-	const decodeFailure = await imageDecodeFailureReason(options.image);
+	const decodeFailure = await imageDecodeFailureReason({ bytes, mimeType: image.mimeType });
 	if (decodeFailure !== null) {
 		throw new InvalidImageDataError(options.resolvedPath, options.image.mimeType, decodeFailure);
 	}
 
-	let outputData = options.image.data;
-	let outputMimeType = options.image.mimeType;
-	let outputBytes = inputBytes;
+	let outputData = bytes === original ? image.data : bytes.toBase64();
+	let outputMimeType = image.mimeType;
+	let outputBytes = bytes.byteLength;
 	let dimensionNote: string | undefined;
 
-	const shouldReencodeWebP = options.excludeWebP === true && options.image.mimeType === "image/webp";
+	const shouldReencodeWebP = options.excludeWebP === true && image.mimeType === "image/webp";
 	if (options.autoResize || shouldReencodeWebP) {
 		try {
 			const resized = await resizeImage(
-				options.bytes
-					? { bytes: options.bytes, mimeType: options.image.mimeType, data: options.image.data }
-					: options.image,
+				{ bytes, mimeType: image.mimeType, data: outputData },
 				{ excludeWebP: options.excludeWebP },
 			);
 			outputData = resized.data;
@@ -235,6 +293,7 @@ async function loadInMemoryImageInput(options: LoadInMemoryImageInputOptions): P
 	if (outputMimeType !== sourceMimeType) {
 		textNote += ` (displayed as ${outputMimeType})`;
 	}
+	if (previewNote) textNote += `\n${previewNote}`;
 	if (dimensionNote) {
 		textNote += `\n${dimensionNote}`;
 	}
@@ -243,10 +302,9 @@ async function loadInMemoryImageInput(options: LoadInMemoryImageInputOptions): P
 		resolvedPath: options.resolvedPath,
 		mimeType: outputMimeType,
 		data: outputData,
-		...(outputData === options.image.data
-			? {}
-			: { original: options.bytes ?? Buffer.from(options.image.data, "base64") }),
+		...(outputData === image.data ? {} : { original }),
 		textNote,
+		previewNote,
 		dimensionNote,
 		bytes: outputBytes,
 	};

@@ -23,6 +23,7 @@ members = [
    "crates/vendor/jaq-std",
    "crates/vendor/napi",
    "crates/vendor/tree-sitter-go",
+   "crates/vendor/tree-sitter-python",
 ]
 resolver = "3"
 
@@ -55,6 +56,9 @@ napi = { path = "crates/vendor/napi" }
 # tree-sitter-go 0.25.0 (latest release) rejects Go 1.26 `new(expr)`; the
 # vendored copy carries the upstream grammar fix (see its README.md).
 tree-sitter-go = { path = "crates/vendor/tree-sitter-go" }
+# tree-sitter-python 0.25.0 rejects PEP 696 type parameter defaults.
+# The vendored copy carries upstream PR #366 (see its README.md).
+tree-sitter-python = { path = "crates/vendor/tree-sitter-python" }
 
 [profile.release]
 opt-level = 3

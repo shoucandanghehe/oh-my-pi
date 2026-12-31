@@ -738,7 +738,7 @@ fn parse_ps_format(
 			"nlwp" | "thcount" => PsField::Threads,
 			"comm" | "ucomm" | "fname" => PsField::Command,
 			"args" | "command" | "cmd" => PsField::Args,
-			_ => return Err((1, format!("unknown output format specifier '{name}'"))),
+			_ => return Err(unsupported_option(&format!("unknown output format specifier '{name}'"))),
 		};
 		let mut column = PsColumn::new(field);
 		if let Some(header) = header {
@@ -1419,7 +1419,8 @@ mod tests {
 	fn rejects_unknown_output_field() {
 		let error = parse_ps_format("pid,definitely_not_a_field", &mut Vec::new())
 			.expect_err("unknown fields must fail");
-		assert_eq!(error, (1, "unknown output format specifier 'definitely_not_a_field'".to_string()));
+		assert_eq!(error.0, 1);
+		assert!(error.1.starts_with("unknown output format specifier 'definitely_not_a_field'"));
 	}
 
 	#[test]

@@ -1,10 +1,17 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { InvalidImageDataError } from "@oh-my-pi/pi-coding-agent/utils/image-input";
+import { ImageInputTooLargeError, InvalidImageDataError } from "@oh-my-pi/pi-coding-agent/utils/image-input";
+import { decodePixels } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { readImageMetadata, TempDir } from "@oh-my-pi/pi-utils";
 import { loadImageAttachmentInput, loadImageInput } from "../src/utils/image-loading";
 
 const GRAY_1X1_PNG = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+	"base64",
+);
+
+// Pillow, two lossless 4×4 frames: translucent red, then opaque blue.
+const ANIMATED_WEBP = Buffer.from(
+	"UklGRoQAAABXRUJQVlA4WAoAAAASAAAAAwAAAwAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAAMAAAMAAGQAAAJWUDhMDwAAAC8DwAAQBxD9jwIGIqL/AQBBTk1GKAAAAAAAAAAAAAMAAAMAAGQAAABWUDhMDwAAAC8DwAAABxDR//4HIqL/AQA=",
 	"base64",
 );
 
@@ -46,6 +53,26 @@ describe("readImageMetadata", () => {
 });
 
 describe("loadImageInput", () => {
+	it("shows only the first frame of animated WebP and budgets the whole source", async () => {
+		const file = await fixture("animation.webp", ANIMATED_WEBP);
+		const options = { ...file, autoResize: false };
+		await expect(loadImageInput({ ...options, maxBytes: ANIMATED_WEBP.length - 1 })).rejects.toBeInstanceOf(
+			ImageInputTooLargeError,
+		);
+		const result = await loadImageInput(options);
+		expect(result?.textNote).toMatch(/animated WebP.*first frame only/i);
+		const frame = await decodePixels(Buffer.from(result!.data, "base64"), 4);
+		expect(frame).toMatchObject({ width: 4, height: 4 });
+		expect(Array.from(frame!.pixels.slice(0, 4))).toEqual([255, 0, 0, 128]);
+	});
+
+	it("rejects an animated WebP with a damaged first frame even when its container is intact", async () => {
+		const broken = Buffer.from(ANIMATED_WEBP);
+		broken.fill(0, 81, 91);
+		const file = await fixture("broken.webp", broken);
+		await expect(loadImageInput({ ...file, autoResize: false })).rejects.toBeInstanceOf(InvalidImageDataError);
+	});
+
 	it.each([
 		[
 			"a PNG whose compressed stream is missing bytes",
@@ -81,6 +108,22 @@ describe("loadImageAttachmentInput", () => {
 			uri: "fixture",
 			autoResize: false,
 		});
+
+	it("converts the first WebP frame for a model without WebP support and reports a cropped region", async () => {
+		const animation = Buffer.from(ANIMATED_WEBP);
+		animation.writeUIntLE(7, 24, 3); // Eight-pixel canvas, first frame at x=2.
+		animation.writeUIntLE(1, 52, 3);
+		const result = await loadImageAttachmentInput({
+			image: { type: "image", data: animation.toBase64(), mimeType: "image/webp" },
+			label: "cropped.webp",
+			uri: "attachment://1",
+			autoResize: true,
+			excludeWebP: true,
+		});
+		expect(result?.textNote).toMatch(/4×4.*\(2, 0\).*8×4/);
+		expect(result?.mimeType).toBe("image/png");
+		expect((await new Bun.Image(Buffer.from(result!.data, "base64")).metadata()).format).toBe("png");
+	});
 
 	it("fully decodes real PNG attachments with padded and unpadded base64", async () => {
 		for (const data of [paddedPng, paddedPng.slice(0, -2)]) {

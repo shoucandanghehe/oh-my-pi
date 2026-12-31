@@ -3450,6 +3450,19 @@ export class WorkerCore {
 				(label, fn) => op(label, actionOpMs, fn),
 				text => this.#notice(text),
 			);
+		const setChecked = (selector: string, checked: boolean): Promise<void> => {
+			const label = `tab.${checked ? "check" : "uncheck"}(${JSON.stringify(selector)})`;
+			return act(
+				label,
+				actionOpMs,
+				sig =>
+					this.#clickSelector(selector, actionOpMs, sig, handle => {
+						const lookup = parseAriaRefSelector(selector) === null ? normalizeSelector(selector) : undefined;
+						return setElementChecked(handle, checked, label, sig, lookup);
+					}),
+				{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
+			);
+		};
 		// A fill's warning (nothing the form submits changed) prints at once, and resolves the call for code to check.
 		const reportFill = (warning: string | undefined): string | undefined => {
 			if (warning) this.#notice(warning);
@@ -3652,7 +3665,10 @@ export class WorkerCore {
 					}
 				});
 			},
-			drag: (from, to) => act("tab.drag()", actionOpMs, sig => this.#drag(from, to, sig)),
+			drag: (from, to) =>
+				act("tab.drag()", actionOpMs, sig => this.#drag(from, to, sig), {
+					timeoutNote: () => "moves already sent may have taken effect; check the position before retrying",
+				}),
 			waitFor: (selector, opts) => {
 				const w = waitMs(opts?.timeout);
 				return documentOp(
@@ -4120,28 +4136,8 @@ export class WorkerCore {
 					},
 					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
 				),
-			check: selector =>
-				act(
-					`tab.check(${JSON.stringify(selector)})`,
-					actionOpMs,
-					async sig => {
-						await this.#clickSelector(selector, actionOpMs, sig, handle =>
-							setElementChecked(handle, true, `tab.check(${JSON.stringify(selector)})`, sig),
-						);
-					},
-					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
-				),
-			uncheck: selector =>
-				act(
-					`tab.uncheck(${JSON.stringify(selector)})`,
-					actionOpMs,
-					async sig => {
-						await this.#clickSelector(selector, actionOpMs, sig, handle =>
-							setElementChecked(handle, false, `tab.uncheck(${JSON.stringify(selector)})`, sig),
-						);
-					},
-					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
-				),
+			check: selector => setChecked(selector, true),
+			uncheck: selector => setChecked(selector, false),
 			// A press is held from when it lands; one cut off on its way is released by the helper itself.
 			keyDown: key =>
 				input(`tab.keyDown(${JSON.stringify(key)})`, actionOpMs, async sig => {

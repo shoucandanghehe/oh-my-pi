@@ -111,7 +111,8 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 				autoloadBunfig: false,
 				autoloadDotenv: false,
 				autoloadTsconfig: false,
-				autoloadPackageJson: false,
+				// Bun also needs this to honor main and exports in on-disk packages imported by JS eval.
+				autoloadPackageJson: true,
 			},
 			throw: false,
 		});

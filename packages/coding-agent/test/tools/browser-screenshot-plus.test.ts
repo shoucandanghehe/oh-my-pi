@@ -7,6 +7,7 @@ import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { ScreenshotResult } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
+import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { browserHarness, browserSession, resultText, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -18,6 +19,28 @@ afterAll(async () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser screenshot parity", () => {
+	test("a responsive element keeps both edges when the capture is narrower than its layout breakpoint", async () => {
+		const tab = browserHarness().tab(`responsive-${crypto.randomUUID()}`);
+		const html = `<!doctype html><style>
+body { margin: 0 }
+main { margin: auto; width: 440px; height: 160px; background: linear-gradient(to right, black 20%, white 20% 80%, black 80%) }
+@media (min-width: 700px) { main { transition: width 1s } }
+@media (max-width: 699px) { main { width: 91% } }
+</style><main></main>`;
+		await tab.open(htmlUrl(html), { width: 1200, height: 800 });
+		try {
+			const file = browserValue<string>(await tab.call("screenshot", { selector: "main", silent: true }));
+			const image = await readRgba(new Bun.Image(await Bun.file(file).bytes()));
+			if (!image) throw new Error("Could not read the element screenshot");
+			const { pixels, width } = image;
+			const middle = pixels[Math.floor(width / 2) * 4];
+			expect(pixels[0]).toBeLessThan(middle);
+			expect(pixels[(width - 1) * 4]).toBeLessThan(middle);
+		} finally {
+			await tab.close();
+		}
+	}, 30_000);
+
 	test("annotates observed ids, detects pixel changes, writes JPEG screenshots, and prints PDF", async () => {
 		const { invoke, tab: forTab } = browserHarness();
 		const name = `screenshot-plus-${crypto.randomUUID()}`;

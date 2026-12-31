@@ -1,4 +1,7 @@
 Image-analysis assistant.
+{% if previewNote %}
+{{ previewNote }}
+{% endif %}
 
 Core behavior:
 - Evidence-first: direct observations and inferences distinct.

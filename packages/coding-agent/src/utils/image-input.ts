@@ -135,10 +135,17 @@ function jpegStreamIsComplete(bytes: Uint8Array): boolean {
  * a structural walk rejects payloads providers accept. Decoding is the ground
  * truth on both sides. Callers on hot paths must cache the verdict.
  */
-export async function imageDecodeFailureReason(image: ImageContent): Promise<string | null> {
-	const decoded = decodeBase64ImageData(image.data);
-	if (decoded.reason !== undefined) return decoded.reason;
-	const { bytes } = decoded;
+export async function imageDecodeFailureReason(
+	image: ImageContent | { bytes: Uint8Array; mimeType: string },
+): Promise<string | null> {
+	let bytes: Uint8Array;
+	if ("data" in image) {
+		const decoded = decodeBase64ImageData(image.data);
+		if (decoded.reason !== undefined) return decoded.reason;
+		bytes = decoded.bytes;
+	} else {
+		bytes = image.bytes;
+	}
 	const detected = parseImageMetadata(bytes);
 	if (detected && detected.mimeType !== image.mimeType.toLowerCase()) {
 		return `declared ${image.mimeType} but contains ${detected.mimeType}`;

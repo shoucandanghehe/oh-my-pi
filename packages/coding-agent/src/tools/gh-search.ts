@@ -6,6 +6,7 @@ import {
 	buildTextResult,
 	formatAuthor,
 	formatLabels,
+	ghApiHostArgs,
 	normalizeOptionalString,
 	normalizeText,
 	parseRepoRef,
@@ -537,10 +538,27 @@ export async function executeSearchCommits(
 ): Promise<AgentToolResult<GhToolDetails>> {
 	const { limit, displayQuery, repo, scope } = await resolveDatedSearch(session, params, "commits", signal);
 	const apiQuery = composeSearchQuery([displayQuery, scope.qualifier]);
-	const args = buildGhApiSearchArgs("commits", apiQuery, limit, { host: scope.host });
-
-	const response = await github.json<GhApiSearchResponse<GhApiSearchCommitItem>>(session.cwd, args, signal);
-	const items = (response.items ?? []).map(apiCommitToSearchResult);
+	// GitHub rejects a lone repo: scope on /search/commits. Its commits endpoint
+	// lists the same default branch and returns an array without repository metadata.
+	const slug = /^repo:([\w.-]+\/[\w.-]+)$/i.exec(apiQuery)?.[1];
+	let items: GhSearchCommitResult[];
+	if (slug) {
+		const args = [
+			"api",
+			...ghApiHostArgs({ slug, host: scope.host }),
+			"-X",
+			"GET",
+			`/repos/${slug}/commits`,
+			"-F",
+			`per_page=${limit}`,
+		];
+		const commits = await github.json<GhApiSearchCommitItem[]>(session.cwd, args, signal);
+		items = commits.map(commit => apiCommitToSearchResult({ ...commit, repository: { full_name: slug } }));
+	} else {
+		const args = buildGhApiSearchArgs("commits", apiQuery, limit, { host: scope.host });
+		const response = await github.json<GhApiSearchResponse<GhApiSearchCommitItem>>(session.cwd, args, signal);
+		items = (response.items ?? []).map(apiCommitToSearchResult);
+	}
 	return buildTextResult(formatSearchCommitsResults(displayQuery, repo, items), undefined, undefined, {
 		useless: items.length === 0,
 	});

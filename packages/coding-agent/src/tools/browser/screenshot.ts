@@ -614,20 +614,36 @@ export async function captureScreenshotBuffers(
 	const handle = opts.selector ? await resolveSelector(opts.selector) : null;
 	if (opts.selector && !handle) throw new ToolError("Screenshot selector did not resolve to an element");
 	try {
+		let captureBeyondViewport = true;
 		if (handle) {
-			await untilAborted(signal, () =>
+			// Chromium can resize the layout viewport for a beyond-viewport clip, triggering
+			// media queries and transitions after the element's bounds have been measured.
+			captureBeyondViewport = await untilAborted(signal, () =>
 				handle.evaluate(el => {
-					const target = el as unknown as {
-						scrollIntoView: (options: { behavior: string; block: string; inline: string }) => void;
+					const target = el as Element & {
+						scrollIntoView(options: { behavior: string; block: string; inline: string }): void;
 					};
 					target.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+					const { top, visualViewport: viewport } = globalThis as typeof globalThis & {
+						top: unknown;
+						visualViewport?: { offsetLeft: number; offsetTop: number; width: number; height: number };
+					};
+					if (top !== globalThis || !viewport) return true;
+					const { offsetLeft, offsetTop, width, height } = viewport;
+					const rect = target.getBoundingClientRect();
+					return (
+						rect.left < offsetLeft ||
+						rect.top < offsetTop ||
+						rect.right > offsetLeft + width ||
+						rect.bottom > offsetTop + height
+					);
 				}),
-			).catch(() => undefined);
+			).catch(() => true);
 		}
 		const capture = (type: ScreenshotFormat, quality?: number) =>
 			captureAfterFrame(page, signal, type, quality, () => {
 				if (!handle) return page.screenshot({ type, quality, fullPage: opts.fullPage ?? false });
-				const shot: ElementScreenshotOptions = { type, quality, scrollIntoView: false };
+				const shot: ElementScreenshotOptions = { type, quality, scrollIntoView: false, captureBeyondViewport };
 				return handle.screenshot(shot);
 			});
 		const png = compare && format !== "png" ? await capture("png") : undefined;

@@ -28,6 +28,8 @@ interface WindowOptions {
 	closed?: Set<number>;
 	/** Whether a `goto` commits its page; none ever finishes loading. */
 	arrives?: boolean;
+	/** Hold the input reply until the confirmation is answered. */
+	confirmOnInput?: boolean;
 }
 
 let daemon: FakeDaemon | undefined;
@@ -48,7 +50,9 @@ async function startWindow(opts: WindowOptions): Promise<FakeDaemon> {
 	let seq = 0;
 	let pip = false;
 	let going: string | undefined;
-	daemon = await startFakeDaemon((op): FakeAnswer => {
+	let heldInput: number | undefined;
+	let confirmSeq = 0;
+	daemon = await startFakeDaemon((op, id): FakeAnswer => {
 		if (typeof op.block === "number" && opts.closed?.has(op.block)) {
 			return { error: { kind: "not_found", message: `no browser block ${op.block} in this window` } };
 		}
@@ -64,7 +68,20 @@ async function startWindow(opts: WindowOptions): Promise<FakeDaemon> {
 			case "goto":
 				going = String(op.url);
 				return { ok: {} };
+			case "input":
+				if (!opts.confirmOnInput) return { ok: {} };
+				heldInput = id;
+				confirmSeq = ++seq;
+				return null;
+			case "dialog":
+				if (heldInput !== undefined) daemon?.answer(heldInput, { ok: {} });
+				heldInput = undefined;
+				return { ok: {} };
 			case "events": {
+				if (heldInput !== undefined && Number(op.after) < confirmSeq) {
+					const dialog = { seq: confirmSeq, type: "dialog", kind: "confirm", message: "Continue?", handled: null };
+					return { ok: { events: [dialog], next: seq, dropped: 0 } };
+				}
 				if (going !== undefined) {
 					const committed = opts.arrives ? [{ seq: ++seq + 40, type: "committed", url: going }] : [];
 					opts.arrives = false;
@@ -134,6 +151,24 @@ describe("pickTernBlock", () => {
 		expect(pickTernBlock(blocks, "x.example", new Map([[1, "docs"]]))?.block).toBe(2);
 		expect(pickTernBlock(blocks, "1", new Map([[1, "docs"]]))).toBeUndefined();
 	});
+});
+
+it("releases a Tern click for the next call to inspect and answer the confirm holding its input", async () => {
+	const { browser, fake } = await ternBrowser({ shown: true, confirmOnInput: true });
+	const name = "confirm";
+	opened.push(name);
+	await acquireTab(name, browser, { timeoutMs: 5_000 });
+	const session = ternSession();
+	const run = (code: string) => runInTab(name, { code, timeoutMs: 2_000, session });
+	await run("await tab.clickAt(10, 20);");
+	expect((await run("return await tab.dialog();")).returnValue).toEqual({
+		open: true,
+		type: "confirm",
+		message: "Continue?",
+	});
+	await run("await tab.handleDialog({ accept: true });");
+	expect(fake.requests.find(({ op }) => op.op === "dialog")?.op.accept).toBe(true);
+	expect((await run("return await tab.dialog();")).returnValue).toEqual({ open: false });
 });
 
 describe("Tern block adoption", () => {

@@ -10,7 +10,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import { structuredPatchHunks } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { isEnoent, isFsError, logger, prompt, ptree, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEnoent, isFsError, logger, prompt, ptree, resolveEquivalentPath, untilAborted } from "@oh-my-pi/pi-utils";
 import { earlierCalls, OBSERVED_BY } from "../tools/earlier-calls";
 import { findRepoRoot } from "../capability/fs";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
@@ -53,7 +53,14 @@ import {
 } from "./client";
 import { getLinterClient } from "./clients";
 import { missingOccurrencesNote } from "./completeness";
-import { describeMissingServers, getConfig, getServersForFile, refreshConfig, resolvedServerConfigs } from "./config";
+import {
+	describeMissingServers,
+	getConfig,
+	getServersForFile,
+	type LspConfig,
+	refreshConfig,
+	resolvedServerConfigs,
+} from "./config";
 import {
 	formatLocationsWithContext,
 	hasRustWorkspaceAncestor,
@@ -77,6 +84,7 @@ import {
 	sortAndValidateTextEdits,
 } from "./edits";
 import { detectLspmux } from "./lspmux";
+import { checkRustRename } from "./rust-rename";
 import {
 	getLspServerForFile,
 	getLspServers,
@@ -342,7 +350,8 @@ function filesInCheckout(root: string): (file: string) => boolean {
 		const dir = path.dirname(file);
 		let matches = directories.get(dir);
 		if (matches === undefined) {
-			matches = vcs.gitInfo(dir)?.repoRoot === root;
+			// gitInfo preserves aliases; compare against the same real checkout as the query.
+			matches = vcs.gitInfo(resolveEquivalentPath(dir))?.repoRoot === root;
 			directories.set(dir, matches);
 		}
 		return matches;
@@ -350,6 +359,7 @@ function filesInCheckout(root: string): (file: string) => boolean {
 }
 
 async function referencesInWorktree(
+	sessionConfig: LspConfig,
 	root: string,
 	relativeFile: string,
 	source: string,
@@ -361,7 +371,7 @@ async function referencesInWorktree(
 	if (!includeFile(file)) throw new Error("the source file lies outside this checkout");
 	const mapped = projectReferencePosition(source, await readTextFromDisk(file), position);
 	if (!mapped) throw new Error("the queried source line changed in this checkout");
-	const candidates = getLspServersForFile(getConfig(root), file);
+	const candidates = getLspServersForFile(sessionConfig, file);
 	if (candidates.length === 0) throw new Error("no configured language server for this file");
 	const selected = await selectClientForAction(candidates, "references", root, file, signal);
 	if ("unsupported" in selected) throw new Error(selected.unsupported.join("; "));
@@ -1568,8 +1578,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			checkout && vcs.gitInfo(await realPathOf(this.session.cwd))?.repoRoot !== checkout.repoRoot
 				? checkout.repoRoot
 				: this.session.cwd;
-		const fileConfig = serverCwd === this.session.cwd ? config : getConfig(serverCwd);
-		const candidates = resolvedFile ? getLspServersForFile(fileConfig, resolvedFile) : [];
+		// Each checkout gets its own index, not its own source of executable configuration.
+		const routedFile = checkout ? referenceFile : resolvedFile;
+		const candidates = routedFile ? getLspServersForFile(config, routedFile) : [];
 		let stopped: string[] | undefined;
 		if (action === "reload") {
 			reconcileIdleChecker();
@@ -1625,8 +1636,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				content: [
 					{
 						type: "text",
-						text: resolvedFile
-							? describeMissingServers(fileConfig, resolvedFile)
+						text: routedFile
+							? describeMissingServers(config, routedFile)
 							: "No language server found for this action",
 					},
 				],
@@ -1641,7 +1652,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		if (action === "reload") clearInitializationFailure(serverConfig, this.session.cwd);
 
 		try {
-			const selected = await selectClientForAction(candidates, action, serverCwd, resolvedFile!, signal);
+			const selected = await selectClientForAction(candidates, action, serverCwd, routedFile!, signal);
 			if ("unsupported" in selected) {
 				const ext = path.extname(resolvedFile!) || path.basename(resolvedFile!);
 				const notes = selected.unsupported.map(note => `  ${note}`).join("\n");
@@ -1841,6 +1852,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 											const name = formatPathRelativeToCwd(worktree.repoRoot, this.session.cwd);
 											try {
 												const { locations, indexing } = await referencesInWorktree(
+													config,
 													worktree.repoRoot,
 													relativeFile,
 													source,
@@ -2130,6 +2142,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						answer = result;
 						const shouldApply = apply !== false;
 						if (shouldApply) {
+							if (targetFile?.endsWith(".rs") && symbolName) {
+								await checkRustRename(result, symbolName, new_name, this.session.cwd, signal);
+							}
 							const applied = await applyWorkspaceEditWithLsp(result, this.session.cwd, {
 								signal,
 								recordFileChange: this.session.recordFileChange,

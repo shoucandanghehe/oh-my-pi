@@ -354,6 +354,8 @@ mod tests {
 	#[test]
 	fn lacks_option_flags_only_options_the_extra_does_not_implement() {
 		assert!(lacks_option("ps", argv(&["ps", "-eo", "pid,args", "--forest"])));
+		assert!(lacks_option("ps", argv(&["ps", "-p", "1", "-o", "pid,psr"])));
+		assert!(lacks_option("ps", argv(&["ps", "-eo", "pid,psr"])));
 		assert!(!lacks_option("ps", argv(&["ps", "-ef"])));
 		assert!(lacks_option("cat", argv(&["cat", "--no-such-option", "file"])));
 		assert!(!lacks_option("cat", argv(&["cat", "-n", "file"])));

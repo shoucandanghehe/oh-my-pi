@@ -72,6 +72,15 @@
 
 ### Fixed
 
+- LSP finds nested Cargo projects and keeps session language servers available across linked worktrees. Symbol positions now respect case.
+- LSP stops unsafe renames before writing when a Python move breaks import syntax, a Rust type conflicts with a local struct, or a Rust macro still calls the old function.
+- `read` previews the first frame of animated WebP files and keeps document fetch errors when a range redirects to an unrelated HTML page.
+- Compiled JS eval honors package entry points and export restrictions, including packages with a nested `main`.
+- Chromium verifies re-rendered checkboxes without clicking twice and releases interrupted drags in place so captured objects stay on the page.
+- Element screenshots in Chromium and Relay preserve responsive layouts when the whole element fits in the viewport.
+- Tern verifies viewport changes, supports `page.focus`, handles dialogs during blocked input and reports the full selector wait on timeout.
+- `github search_commits` lists recent default-branch commits for a lone `repo:owner/repo` query.
+- Worktree creation reports the actual checkout method, including when a requested clone falls back to a plain checkout.
 - On narrow Tern phone screens, the running status truncates before the voice controls and Stop stays round and aligned ([#10](https://github.com/shoucandanghehe/oh-my-pi/issues/10)).
 - Sessions reclaim their write locks after a connection loss. A competing writer now affects only the contested transcript, keeping other sessions, `/btw` and subagents available ([#22868](https://github.com/can1357/oh-my-pi/issues/22868)).
 - File sessions save a private recovery journal while waiting to reclaim a write lock and catch up automatically. If recovery storage also fails, the UI warns before closing.

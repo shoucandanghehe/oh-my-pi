@@ -18,7 +18,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { isRecord, logger, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, sleepLong, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../../tool-errors";
 import { JsRuntime } from "../../../eval/js/shared/runtime";
 import { resolveToCwd } from "../../path-utils";
@@ -298,6 +298,10 @@ const PAGE_OP_DIALOG: Record<string, "blocks" | "answers"> = {
 
 /** Bound on one waiting `events` call that watches for a dialog; the watch sends the next when it runs out. */
 const DIALOG_WATCH_TIMEOUT_MS = 60_000;
+/** A Tern socket answers `events` immediately. Give ordinary page operations time to finish without a poll. */
+const DIALOG_POLL_MS = 100;
+/** Tern can acknowledge a PiP resize before the web view has applied it. */
+const VIEWPORT_SETTLE_MS = 1_000;
 
 interface PendingDialog {
 	type: string;
@@ -584,7 +588,7 @@ export class TernTab implements InProcessRunTab {
 	#pendingDialog: PendingDialog | undefined;
 	/** Page calls in flight that a held confirm or prompt would stop ({@link #whenDialog}). */
 	readonly #dialogWaiters = new Set<(dialog: DialogState) => void>();
-	/** Ends the held `events` call that watches for a dialog once no page call waits on one. */
+	/** Stops the dialog watch once no page call waits on it. */
 	#dialogWatch: AbortController | undefined;
 	readonly #frameUrls = new Map<string, string>();
 	readonly #downloads = new Map<number, { url: string; path?: string; state: string; error?: string }>();
@@ -1037,8 +1041,7 @@ export class TernTab implements InProcessRunTab {
 
 	/**
 	 * Resolve with the held dialog once one is: at once when it already is, else from the events read while `signal`
-	 * is live. A server that holds a waiting `events` call (omp's WebKit host) is asked with one; on the others, only
-	 * the events other calls read show it. Stays pending once `signal` aborts.
+	 * is live. Stays pending once `signal` aborts.
 	 */
 	#whenDialog(signal: AbortSignal): Promise<DialogState> {
 		const held = this.#dialogState();
@@ -1056,26 +1059,25 @@ export class TernTab implements InProcessRunTab {
 		};
 		this.#dialogWaiters.add(notify);
 		signal.addEventListener("abort", forget, { once: true });
-		if (this.#client.waitsForEvents && (!this.#dialogWatch || this.#dialogWatch.signal.aborted)) {
-			void this.#watchEvents();
-		}
+		if (!this.#dialogWatch || this.#dialogWatch.signal.aborted) void this.#watchEvents();
 		return promise;
 	}
 
 	/**
-	 * Read the block's events with a waiting `events` call, one at a time, while a page call waits on a dialog. The
-	 * host answers a waiting call when there is an event, or early when another `events` call (a {@link #pull})
-	 * arrives; either way the next one is sent. Ended by {@link #whenDialog} once no call waits.
+	 * Watch while any page call could be blocked by a dialog. WebKit holds `events` until an event arrives;
+	 * poll Tern independently of the page call, since it can hold the input reply until the dialog is answered.
 	 */
 	async #watchEvents(): Promise<void> {
 		const watch = new AbortController();
 		this.#dialogWatch = watch;
+		const wait = this.#client.waitsForEvents;
 		try {
 			while (!watch.signal.aborted && this.#dialogWaiters.size > 0) {
+				if (!wait) await sleepLong(DIALOG_POLL_MS, watch.signal);
 				let answer: unknown;
 				try {
 					answer = await this.#client.request(
-						{ op: "events", block: this.block, after: this.#cursor, wait: true },
+						{ op: "events", block: this.block, after: this.#cursor, ...(wait ? { wait } : {}) },
 						{ timeoutMs: DIALOG_WATCH_TIMEOUT_MS, signal: watch.signal },
 					);
 				} catch (error) {
@@ -1408,19 +1410,28 @@ export class TernTab implements InProcessRunTab {
 			pull: false,
 		},
 	): Promise<T> {
-		const deadline = Date.now() + timeoutMs;
+		const deadline = Math.min(Date.now() + timeoutMs, this.#readScope.getStore()?.deadline ?? Infinity);
 		const waitForEvents = opts.pull === "wait" && this.#client.waitsForEvents;
 		let delay = 25;
 		if (opts.pull) await this.#pull();
 		for (;;) {
-			const value = await check();
-			if (value !== undefined) return value;
-			const left = deadline - Date.now();
-			if (left <= 0) {
-				const note = opts.timeoutNote ? `: ${opts.timeoutNote()}` : "";
-				const message = `${label} timed out after ${timeoutMs}ms${note}`;
-				throw opts.timeoutError?.(message) ?? new ToolError(message);
+			try {
+				const value = await check();
+				if (value !== undefined) return value;
+			} catch (error) {
+				// A final page read may have only milliseconds left. Attribute its deadline to the whole wait.
+				if (
+					error instanceof TernError &&
+					error.kind === "timeout" &&
+					!this.#signal?.aborted &&
+					Date.now() >= deadline
+				) {
+					break;
+				}
+				throw error;
 			}
+			const left = deadline - Date.now();
+			if (left <= 0) break;
 			const interval = Math.min(delay, left);
 			if (waitForEvents) {
 				try {
@@ -1439,10 +1450,14 @@ export class TernTab implements InProcessRunTab {
 				}
 			} else {
 				await untilAborted(this.#signal, () => Bun.sleep(interval));
+				if (Date.now() >= deadline) break;
 				if (opts.pull) await this.#pull();
 			}
 			delay = Math.min(100, Math.round(delay * 1.5));
 		}
+		const note = opts.timeoutNote ? `: ${opts.timeoutNote()}` : "";
+		const message = `${label} timed out after ${timeoutMs}ms${note}`;
+		throw opts.timeoutError?.(message) ?? new ToolError(message);
 	}
 
 	/** Refresh url/title (and the known viewport) from Tern's `state`. */
@@ -1926,7 +1941,27 @@ export class TernTab implements InProcessRunTab {
 		} catch (error) {
 			throw await this.#viewportFailure(error, width, height);
 		}
-		this.#viewport = { ...viewport };
+		if (this.product === "Tern") {
+			// Measure the page itself, not just the host's requested block size.
+			const timeoutMs = Math.min(VIEWPORT_SETTLE_MS, resolveOpTimeouts(this.#cellMs).budgetBound);
+			let note = "the page did not report a size";
+			await this.#readScope.run({ deadline: Date.now() + timeoutMs }, () =>
+				this.#poll(
+					`Tern viewport resize to ${width}x${height}`,
+					timeoutMs,
+					async () => {
+						const actual = await this.#viewportSize();
+						if (actual.width === width && actual.height === height) return true;
+						this.#viewport = { ...this.#viewport, ...actual };
+						this.#pointerSpace.resized(actual);
+						note = `the page is ${actual.width}x${actual.height}`;
+						return undefined;
+					},
+					{ pull: false, timeoutNote: () => note },
+				),
+			);
+		}
+		this.#viewport = { ...viewport, width, height };
 		this.#pointerSpace.resized({ width, height });
 	}
 
@@ -5089,6 +5124,10 @@ export class TernPageFacade {
 
 	async click(selector: string, options?: { button?: MouseButtonName; count?: number }): Promise<void> {
 		await this.#tab.click(selector, options);
+	}
+
+	async focus(selector: string): Promise<void> {
+		await this.#tab.focus(selector);
 	}
 
 	async type(selector: string, text: string): Promise<void> {

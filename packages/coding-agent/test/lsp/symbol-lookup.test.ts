@@ -31,6 +31,7 @@ test("without declarations, repeated names need an explicit occurrence and a sin
 	expect(await findSymbolInFile(file, "target#2")).toEqual({ line: 3, character: 0 });
 	await expect(findSymbolInFile(file, "missing")).rejects.toThrow('Symbol "missing" not found');
 	await expect(findSymbolInFile(file, "targetVal")).rejects.toThrow('only part of "targetValue" on line 1');
+	await expect(findSymbolInFile(file, "TargetValue")).rejects.toThrow('different case: "targetValue" on line 1');
 });
 
 test("a bare name resolves a private declaration after a call but cannot choose between public and private members", async () => {

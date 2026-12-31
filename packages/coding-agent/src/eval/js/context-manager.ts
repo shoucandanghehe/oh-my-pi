@@ -12,7 +12,7 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { isRecord, logger, raiseOomScore, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, raiseOomScore, Snowflake, TempDir, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
 	createWorkerHandle,
 	createWorkerSubprocess,
@@ -422,12 +422,17 @@ export async function disposeVmContextsByOwner(ownerId: string, options?: Dispos
  * `omp --smoke-test` so binary / source / tarball installs all exercise it.
  */
 export async function smokeTestJsEvalWorker(): Promise<void> {
+	await using workspace = await TempDir.create("omp-js-smoke-");
+	// Without package.json loading a standalone Bun executable only looks for index.js.
+	const pkg = workspace.join("node_modules", "omp-smoke-package");
+	await Bun.write(path.join(pkg, "package.json"), JSON.stringify({ main: "lib/index.js" }));
+	await Bun.write(path.join(pkg, "lib/index.js"), "module.exports = n => n * 2;");
 	const worker = spawnJsWorker();
 	const session: JsSession = {
 		sessionKey: "smoke",
 		sessionId: "smoke",
 		kernelId: `js-${Snowflake.next()}`,
-		cwd: process.cwd(),
+		cwd: workspace.path(),
 		worker,
 		state: "alive",
 		stateSessions: new Set(),
@@ -436,7 +441,7 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 		hasFallbackOwner: false,
 	};
 	try {
-		await initWorker(session, { cwd: process.cwd(), sessionId: "smoke" }, WORKER_INIT_TIMEOUT_MS);
+		await initWorker(session, { cwd: session.cwd, sessionId: "smoke" }, WORKER_INIT_TIMEOUT_MS);
 		if (worker.mode !== "process") {
 			throw new Error("JS eval worker smoke fell back from the isolated subprocess");
 		}
@@ -464,6 +469,11 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 				`JS eval worker smoke: \`bun --version\` in the kernel reached neither bun nor the bun stub: ${JSON.stringify(probe)}`,
 			);
 		}
+		const imported = await smokeRun(session, {
+			runId: "smoke-package",
+			code: 'import double from "omp-smoke-package"; console.log(double(21));',
+		});
+		if (imported.trim() !== "42") throw new Error(`JS eval worker smoke: unexpected package result ${imported}`);
 		await smokeTrackedWrite(session);
 	} finally {
 		await worker.terminate().catch(() => undefined);

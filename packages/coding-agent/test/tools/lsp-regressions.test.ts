@@ -1278,6 +1278,36 @@ describe("lsp regressions", () => {
 		}
 	});
 
+	it.each([false, true])("roots rust-analyzer at the Cargo project (workspace at cwd: %s)", async workspace => {
+		const crate = path.join(cwd, "crates", "ponder-engine");
+		const file = path.join(crate, "src", "main.rs");
+		await Bun.write(path.join(crate, "Cargo.toml"), '[package]\nname = "ponder-engine"\nversion = "0.1.0"\n');
+		if (workspace) await Bun.write(path.join(cwd, "Cargo.toml"), '[workspace]\nmembers = ["crates/ponder-engine"]\n');
+		await Bun.write(file, "fn play() {}\nfn main() { play(); }\n");
+		const server = fakeServer({ referencesProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/references") srv.reply(message, []);
+			if (message.method === "rust-analyzer/analyzerStatus") srv.reply(message, "No workspaces");
+		});
+		useServers({
+			"rust-analyzer": {
+				command: "rust-analyzer",
+				resolvedCommand: process.execPath,
+				fileTypes: ["rs"],
+				rootMarkers: ["Cargo.toml"],
+				isLinter: true,
+			},
+		});
+
+		await runLsp({ action: "references", file, symbol: "play", line: 1 });
+		const root = workspace ? cwd : crate;
+		expect(server.messages("initialize").map(message => message.params)).toMatchObject([
+			{ rootUri: fileToUri(root), rootPath: root, workspaceFolders: [{ uri: fileToUri(root) }] },
+		]);
+		expect(server.messages("textDocument/references").map(message => documentUri(message.params))).toEqual([
+			fileToUri(file),
+		]);
+	});
+
 	it("skips rust-analyzer workspace polling for standalone Rust files", async () => {
 		const sourcePath = path.join(cwd, "foo.rs");
 		await Bun.write(sourcePath, 'fn greet() -> &\'static str { "hi" }\n');
@@ -1332,6 +1362,20 @@ describe("lsp regressions", () => {
 
 	it.each<[string, string, number, string, string]>([
 		["an off-by-one line", "run();\nstop();\n", 2, "run", 'Symbol "run" not found on line 2; nearest: line 1'],
+		[
+			"a type differing only in case on the requested line",
+			"fn plan(\n    output: Plan,\n) {}\n",
+			2,
+			"plan",
+			'Symbol "plan" not found on line 2; nearest: line 1',
+		],
+		[
+			"only a differently cased name on the requested line",
+			"let output: Plan;\n",
+			1,
+			"plan",
+			'Symbol "plan" not found on line 1; different case: "Plan" on line 1',
+		],
 		[
 			"more than three matching lines, with a tie and repeated matches on one line",
 			["run();", "", "run();", "", "run(); run();", "", "run();", "run();"].join("\n"),
@@ -2473,9 +2517,9 @@ describe("lsp regressions", () => {
 		}
 	});
 
-	/** Route `.ts` files to a fake server answering `workspace/willRenameFiles` with `answer` (a result or an error). */
-	function renameServer(answer: Omit<RpcMessage, "id">): FakeLspServer {
-		useServers({ "fake-lsp": { ...FAKE_TS, isLinter: true } });
+	/** Route files to a fake server answering `workspace/willRenameFiles` with `answer` (a result or an error). */
+	function renameServer(answer: Omit<RpcMessage, "id">, fileTypes = FAKE_TS.fileTypes): FakeLspServer {
+		useServers({ "fake-lsp": { ...FAKE_TS, fileTypes, isLinter: true } });
 		return fakeServer({}, (message, server) => {
 			if (message.method !== "workspace/willRenameFiles") return false;
 			server.send({ id: message.id, ...answer });
@@ -2511,6 +2555,37 @@ describe("lsp regressions", () => {
 		expect(await Bun.file(consumer).text()).toBe("import { value } from './new';\nconsole.log(value);\n");
 		expect((await server.waitFor("workspace/didRenameFiles")).params).toEqual({ files });
 		expect(output).toContain("Renamed");
+	});
+
+	it("rejects a Python import syntax regression before moving the module or rewriting any consumer", async () => {
+		const source = path.join(cwd, "scarab", "models.py");
+		const dest = path.join(cwd, "packages", "scarab_server", "schemas.py");
+		const first = path.join(cwd, "consumer.py");
+		const second = path.join(cwd, "tests", "test_scarab.py");
+		const original = "from scarab.models import Cell, Line\n";
+		await Bun.write(source, "class Cell: pass\nclass Line: pass\n");
+		await Bun.write(first, original);
+		await Bun.write(second, original);
+		const replace = (start: number, newText: string) => ({
+			range: { start: { line: 0, character: start }, end: { line: 0, character: 18 } },
+			newText,
+		});
+		const changes = {
+			[fileToUri(first)]: [replace(5, "scarab_server.schemas")],
+			[fileToUri(second)]: [replace(12, "")],
+		};
+		const server = renameServer({ result: { changes } }, [".py"]);
+		await expect(renameFile(source, dest)).rejects.toThrow(/syntax.*test_scarab\.py/);
+		expect(await Bun.file(first).text()).toBe(original);
+		expect(await Bun.file(second).text()).toBe(original);
+		expect(await Bun.file(source).exists()).toBe(true);
+		expect(await Bun.file(dest).exists()).toBe(false);
+		expect(server.messages("workspace/didRenameFiles")).toHaveLength(0);
+
+		changes[fileToUri(second)] = [replace(5, "scarab_server.schemas")];
+		await renameFile(source, dest);
+		expect(await Bun.file(second).text()).toBe("from scarab_server.schemas import Cell, Line\n");
+		expect(await Bun.file(dest).exists()).toBe(true);
 	});
 
 	it("rename_file journals the import edits and the move of every file as the calling session's changes", async () => {
@@ -2770,6 +2845,92 @@ describe("lsp regressions", () => {
 			return true;
 		});
 	}
+
+	it("refuses a Rust rename that leaves a call in a macro transcriber, but not unrelated occurrences", async () => {
+		const file = path.join(cwd, "lib.rs");
+		const header = [
+			"fn kick_sources<T: Column, const WIDTH: usize>(valid: &[T; WIDTH], x: usize, mut origins: T, earlier: impl Iterator<Item = (i8, i8)>) -> T { origins }",
+			"fn invoke() {",
+			"    macro_rules! run { () => {{ shift(kick_sources(valid, sx, origins, earlier), dy) }} }",
+			"    kick_sources(valid, sx, origins, earlier); run!();",
+			"}",
+			"",
+		].join("\n");
+		const unrelated = [
+			"impl PieceState { pub(crate) fn kick_sources(&self) -> impl Iterator<Item=(PieceState,u8)> { todo!() } }",
+			"mod other { fn kick_sources() {} macro_rules! local { () => { kick_sources() } } }",
+			'// kick_sources()\nmacro_rules! log { (kick_sources()) => { println!("kick_sources()"); other::kick_sources(); } }',
+		].join("\n");
+		const source = header + unrelated;
+		await Bun.write(file, source);
+		useServers({ "test-rs": { ...FAKE_TS, fileTypes: [".rs"], isLinter: true } });
+		const edit = (line: number, character: number): TextEdit => ({
+			range: { start: { line, character }, end: { line, character: character + 12 } },
+			newText: "start_sources",
+		});
+		let edits = [edit(0, 3), edit(3, 4)];
+		overlayServer({ renameProvider: true }, new Map(), message =>
+			message.method === "textDocument/rename"
+				? { documentChanges: [{ textDocument: { uri: fileToUri(file) }, edits }] }
+				: null,
+		);
+		const args = { action: "rename", file, line: 1, symbol: "kick_sources", new_name: "start_sources" } as const;
+		await expect(runLsp(args)).rejects.toThrow(/macro_rules!.*kick_sources/);
+		expect(await Bun.file(file).text()).toBe(source);
+
+		// The method shares the free function's name, but is not the macro's callee.
+		const method = unrelated.split("\n")[0];
+		edits = [edit(5, method.indexOf("kick_sources"))];
+		await runLsp({ ...args, line: 6 });
+		const renamedMethod = unrelated.replace("kick_sources(&self)", "start_sources(&self)");
+		expect(await Bun.file(file).text()).toBe(header + renamedMethod);
+
+		edits = [edit(0, 3), edit(2, source.split("\n")[2].indexOf("kick_sources")), edit(3, 4)];
+		await runLsp(args);
+		expect(await Bun.file(file).text()).toBe(header.replaceAll("kick_sources", "start_sources") + renamedMethod);
+	});
+
+	it("blocks an imported Rust type colliding with a local struct before either file is changed", async () => {
+		const file = path.join(cwd, "api.rs");
+		const consumer = path.join(cwd, "omp.rs");
+		const declaration = "pub struct SubscriptionWindow;\n";
+		const original = [
+			"use crate::{gateway::GatewayError, quota::{Source, Subscription, SubscriptionWindow, WindowStatus},};",
+			"struct Window { resets_at: Option<f64> }",
+			"mod other { struct QuotaWindow; }",
+			"fn get() -> SubscriptionWindow { SubscriptionWindow }",
+			"mod alias { use crate::quota::SubscriptionWindow as Alias; struct QuotaWindow; }",
+		].join("\n");
+		await Bun.write(file, declaration);
+		await Bun.write(consumer, original);
+		useServers({ "test-rs": { ...FAKE_TS, fileTypes: [".rs"], isLinter: true } });
+		overlayServer({ renameProvider: true }, new Map(), message => {
+			if (message.method !== "textDocument/rename") return null;
+			const { newName } = message.params as { newName: string };
+			const edit = (line: number, character: number) => ({
+				range: { start: { line, character }, end: { line, character: character + 18 } },
+				newText: newName,
+			});
+			return {
+				changes: {
+					[fileToUri(file)]: [edit(0, 11)],
+					[fileToUri(consumer)]: [
+						edit(0, original.indexOf("SubscriptionWindow")),
+						edit(3, 12),
+						edit(3, 33),
+						edit(4, original.split("\n")[4].indexOf("SubscriptionWindow")),
+					],
+				},
+			};
+		});
+		const args = { action: "rename", file, line: 1, symbol: "SubscriptionWindow" } as const;
+		await expect(runLsp({ ...args, new_name: "Window" })).rejects.toThrow(/Window.*omp\.rs/);
+		expect(await Bun.file(file).text()).toBe(declaration);
+		expect(await Bun.file(consumer).text()).toBe(original);
+		await runLsp({ ...args, new_name: "QuotaWindow" });
+		expect(await Bun.file(file).text()).toBe("pub struct QuotaWindow;\n");
+		expect(await Bun.file(consumer).text()).toBe(original.replaceAll("SubscriptionWindow", "QuotaWindow"));
+	});
 
 	it("synchronizes open document overlays after applying a rename workspace edit", async () => {
 		const file = path.join(cwd, "main.go");

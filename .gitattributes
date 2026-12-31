@@ -58,6 +58,7 @@ packages/catalog/src/models.json binary
 packages/catalog/src/compat/rules.json binary
 packages/tui/src/theme/defaults.json binary
 
-# Generated tree-sitter parser: regenerate from grammar.js (see its README.md).
+# Generated tree-sitter parsers: regenerate from grammar.js (see each README.md).
 crates/vendor/tree-sitter-go/src/parser.c linguist-generated
+crates/vendor/tree-sitter-python/src/parser.c linguist-generated
 

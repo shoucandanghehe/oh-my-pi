@@ -96,7 +96,7 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 		console.log(`HEAD is now at ${shortSha} ${subject}`);
 		if (result.clonedWith != null) {
 			console.log(
-				`Cloned from ${repository.info().repoRoot} via ${formatIsolationBackend(result.clonedWith)}, leaving out .git, other worktrees, and untracked .env files`,
+				`Linked worktree populated from ${repository.info().repoRoot} via ${formatIsolationBackend(result.clonedWith)}, excluding the source .git, other worktrees, and untracked .env files`,
 			);
 		}
 	}

@@ -154,6 +154,20 @@ describe("TernTab on native DOM reads", () => {
 		expect(trace(fake)).not.toContain("eval");
 	});
 
+	it("waits for the rendered viewport to resize before returning from page.setViewport", async () => {
+		let resizing = true;
+		const { tab } = await nativeTab(() => {
+			if (resizing) {
+				resizing = false;
+				return SNAPSHOT;
+			}
+			return { ...SNAPSHOT, viewport: { width: 390, height: 844, scale: 1 } };
+		});
+		await tab.page.setViewport({ width: 390, height: 844, deviceScaleFactor: 2 });
+		expect(tab.page.viewport()).toEqual({ width: 390, height: 844, deviceScaleFactor: 2 });
+		expect((await tab.observe()).viewport.width).toBe(390);
+	});
+
 	it("refuses an id the last observe did not list, and one whose element left the page", async () => {
 		const { tab } = await nativeTab(request =>
 			request.read === "snapshot" ? SNAPSHOT : { nodes: request.value === "e1-2" ? [] : [BUTTON], total: 0 },

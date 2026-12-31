@@ -1876,6 +1876,7 @@ export async function setElementChecked(
 	checked: boolean,
 	label: string,
 	signal?: AbortSignal,
+	selector?: string,
 ): Promise<void> {
 	const state = await readCheckedState(handle, signal);
 	if (state === null) throw new ElementDetachedError(label);
@@ -1899,8 +1900,18 @@ export async function setElementChecked(
 		await clickElement(handle, label, signal);
 	}
 	// No fallback write: it would mask a cancelled click or a controlled widget restoring its state.
-	// Detachment after dispatch is not retryable: a second click could undo the page's own update.
-	const actual = await readCheckedState(handle, signal);
+	// After dispatch a selector can follow a re-render for verification only. Never click the replacement.
+	let actual = await readCheckedState(handle, signal);
+	if (!actual && selector) {
+		const replacement = await untilAbortedOrReleased(signal, handle.frame.$(selector), async late => late?.dispose());
+		if (replacement) {
+			try {
+				actual = await readCheckedState(replacement, signal);
+			} finally {
+				void replacement.dispose().catch(() => undefined);
+			}
+		}
+	}
 	if (!actual || actual.kind !== state.kind) {
 		throw new ToolError(`${label}: could not verify the checked state; the control changed or was removed`);
 	}
@@ -2796,7 +2807,11 @@ async function clickPoint(
 	await untilAborted(signal, () => moved);
 }
 
-/** Drag with the left button from `start` to `end`; cancellation before the final release drops off-page. */
+// Chromium decides whether to synthesize a click from the press count, not the release count. A drag
+// must be releasable in place even when interrupted before the first move.
+const DRAG_CLICK_COUNT = 0;
+
+/** Drag with the left button from `start` to `end`, stopping at the last dispatched move on cancellation. */
 export async function dragBetween(
 	page: Page,
 	start: { x: number; y: number },
@@ -2804,33 +2819,47 @@ export async function dragBetween(
 	signal?: AbortSignal,
 ): Promise<void> {
 	await untilAborted(signal, () => page.mouse.move(start.x, start.y));
-	await withButtonDown(page, {}, signal, () =>
-		untilAborted(signal, () => page.mouse.move(end.x, end.y, { steps: 12 })),
-	);
+	await withButtonDown(page, { clickCount: DRAG_CLICK_COUNT }, signal, async () => {
+		// Puppeteer's multi-step move keeps dispatching after the caller stops waiting for it.
+		const steps = 12;
+		for (let i = 1; i <= steps; i++) {
+			const x = start.x + (end.x - start.x) * (i / steps);
+			const y = start.y + (end.y - start.y) * (i / steps);
+			await untilAborted(signal, () => page.mouse.move(x, y));
+		}
+	});
 }
 
 /**
- * Press a button, run `gesture` (if any) while it is held, then release it where the pointer is. Cancellation
- * before that release sends it off-page instead (see {@link releaseButtonOffPage}). Once a target release has
- * been dispatched, Chrome owns it: aborting its wait cannot recall the release or prevent a late click/drop.
+ * Press a button, run `gesture` (if any) while it is held, then release it where the pointer is. Once a release
+ * has been dispatched, Chrome owns it: aborting its wait cannot recall it or prevent a late click/drop.
  */
 async function withButtonDown(
 	page: Page,
-	options: MouseButtonOptions & { clickCount?: number },
+	options: MouseButtonOptions & { clickCount: number },
 	signal?: AbortSignal,
 	gesture?: () => Promise<unknown>,
 ): Promise<void> {
 	throwIfAborted(signal);
 	const pressed = trackPress(page.mouse.down(options));
-	let done = false;
 	try {
 		await untilAborted(signal, () => pressed.press);
 		await gesture?.();
-		done = true;
-	} finally {
-		if (done) await untilAborted(signal, () => page.mouse.up(options));
-		else if (!pressed.refused) releaseButtonOffPage(page, options);
+		throwIfAborted(signal);
+	} catch (error) {
+		if (pressed.refused) throw error;
+		if (options.clickCount === DRAG_CLICK_COUNT) {
+			// Cancel native drag-and-drop before releasing. A JS drag with pointer capture would
+			// follow an off-page release, so send only the up at the last dispatched position.
+			void page
+				.mainFrame()
+				.client.send("Input.cancelDragging")
+				.catch(() => {});
+			void page.mouse.up(options).catch(() => {});
+		} else releaseButtonOffPage(page, options);
+		throw error;
 	}
+	await untilAborted(signal, () => page.mouse.up(options));
 }
 
 /** Queue one raw mouse-wheel event without waiting for scroll settlement. */

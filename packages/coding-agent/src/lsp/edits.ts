@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
@@ -196,18 +197,38 @@ export async function applyEditsThenRename(
 	dest: string,
 	recordFileChange?: RecordFileChange,
 ): Promise<void> {
-	const backups: Array<{ filePath: string; original: string }> = [];
-	const edited: FileChangeReport[] = [];
+	// Stage every final edit first. A server can return valid ranges that leave
+	// invalid Python (e.g. deleting only `models` from `from scarab.models import Cell`).
+	const staged: Array<{ filePath: string; before: string; after: string }> = [];
 	for (const { filePath, edits } of references) {
-		backups.push({ filePath, original: await readTextFromDisk(filePath) });
-		await applyJournaledTextEdits(filePath, edits, recordFileChange && (change => edited.push(change)));
+		const before = await readTextFromDisk(filePath);
+		const after = applyTextEditsToString(before, edits);
+		if (
+			(filePath.endsWith(".py") || filePath.endsWith(".pyi")) &&
+			!parseCodeStatus({ path: filePath, code: after || "\n" }).parsed &&
+			parseCodeStatus({ path: filePath, code: before || "\n" }).parsed
+		) {
+			throw new ToolError(
+				`Aborted rename: workspace/willRenameFiles introduces a syntax error in ${filePath}. No files changed.`,
+			);
+		}
+		staged.push({ filePath, before, after });
 	}
-	const moved = recordFileChange ? await snapshotFiles(source) : [];
+	const edited: FileChangeReport[] = [];
+	let written = 0;
+	let moved: FileContents[] = [];
 	try {
+		for (const { filePath, after } of staged) {
+			const snapshot = recordFileChange && (await readSnapshot(filePath));
+			await Bun.write(filePath, after);
+			written++;
+			if (snapshot) edited.push({ path: filePath, tool: "lsp", before: snapshot.text, after });
+		}
+		if (recordFileChange) moved = await snapshotFiles(source);
 		await fs.mkdir(path.dirname(dest), { recursive: true });
 		await fs.rename(source, dest);
 	} catch (err) {
-		await Promise.all(backups.map(({ filePath, original }) => Bun.write(filePath, original)));
+		await Promise.all(staged.slice(0, written).map(({ filePath, before }) => Bun.write(filePath, before)));
 		throw err;
 	}
 	if (recordFileChange) {

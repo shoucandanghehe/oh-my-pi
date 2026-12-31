@@ -696,6 +696,30 @@ describe("github tool", () => {
 			expect(args).toContain("q=findThing repo:owner/repo");
 		});
 
+		it("lists default-branch commits for a lone repo: qualifier, retaining the enterprise host", async () => {
+			const spy = mockJson([{ sha: "0123456789abcdef", commit: { message: "Latest change" } }]);
+			const text = textOf(
+				await executeValidated(ghTool(), "search", {
+					op: "search_commits",
+					query: "repo:owner/repo",
+					repo: "git.example.com/owner/repo",
+					limit: 2,
+				}),
+			);
+			expect(argsOf(spy)).toEqual([
+				"api",
+				"--hostname",
+				"git.example.com",
+				"-X",
+				"GET",
+				"/repos/owner/repo/commits",
+				"-F",
+				"per_page=2",
+			]);
+			expect(text).toContain("0123456789ab Latest change");
+			expect(text).toContain("Repo: owner/repo");
+		});
+
 		it("formats commit results with short sha and message subject", async () => {
 			mockJson({
 				items: [
@@ -828,6 +852,12 @@ describe("github tool", () => {
 			},
 			"issues",
 			"q=updated:2026-05-01..2026-05-09 repo:owner/repo is:pr",
+		],
+		[
+			"commits, scoped by repo and date",
+			{ op: "search_commits", query: "repo:owner/repo", since: "2026-05-01" },
+			"commits",
+			"q=repo:owner/repo committer-date:>=2026-05-01",
 		],
 		[
 			"commits, committer-date regardless of `dateField`",

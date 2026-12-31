@@ -23,6 +23,7 @@ rust_library(
         "//crates/xfs",
         "//crates/vfs",
         "//crates/vendor/tree-sitter-go",
+        "//crates/vendor/tree-sitter-python",
     ],
 )
 

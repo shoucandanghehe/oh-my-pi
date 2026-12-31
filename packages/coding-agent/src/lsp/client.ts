@@ -17,7 +17,7 @@ import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-frami
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { getIdleTimeoutMs } from "./config";
+import { getIdleTimeoutMs, hasRootMarkers } from "./config";
 import {
 	applyWorkspaceEdit,
 	type ExecutedWorkspaceChange,
@@ -1043,10 +1043,22 @@ async function siblingCheckoutRoot(client: LspClient, filePath: string): Promise
 	return isPathInsideWorkspace(await realPathOf(filePath), mirrored) ? mirrored : checkout;
 }
 
+const RUST_PROJECT_MARKERS = ["Cargo.toml", "rust-project.json"];
+
+/** rust-analyzer does not recursively discover Cargo projects. Keep workspace members on one client. */
+function fileClientRoot(config: ServerConfig, cwd: string, filePath: string): string {
+	if (!isRustAnalyzerConfig(config) || !isPathInsideWorkspace(filePath, cwd)) return cwd;
+	let dir = cwd;
+	for (const part of path.relative(cwd, filePath).split(path.sep)) {
+		if (hasRootMarkers(dir, RUST_PROJECT_MARKERS)) return dir;
+		dir = path.join(dir, part);
+	}
+	return cwd;
+}
+
 /**
- * The client for `config` to serve `filePath` with: the one rooted at `cwd`, or one rooted at the
- * file's checkout when that is another checkout of the same repository the server cannot load
- * ({@link siblingCheckoutRoot}). The checkout's client is idle-reaped like any other.
+ * Serve the file from `cwd` or its sibling checkout when the server cannot load it
+ * ({@link siblingCheckoutRoot}). Within either root, start rust-analyzer at the Cargo project.
  */
 export async function getClientForFile(
 	config: ServerConfig,
@@ -1054,9 +1066,9 @@ export async function getClientForFile(
 	filePath: string,
 	signal?: AbortSignal,
 ): Promise<LspClient> {
-	const client = await getOrCreateClient(config, cwd, undefined, signal);
+	const client = await getOrCreateClient(config, fileClientRoot(config, cwd, filePath), undefined, signal);
 	const root = await siblingCheckoutRoot(client, filePath);
-	return root ? getOrCreateClient(config, root, undefined, signal) : client;
+	return root ? getOrCreateClient(config, fileClientRoot(config, root, filePath), undefined, signal) : client;
 }
 
 /** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
@@ -1520,12 +1532,6 @@ function commandBasename(command: string): string {
 }
 
 /**
- * True when this client speaks the rust-analyzer protocol, detected by the
- * command basename (`rust-analyzer[.exe]`) of the configured or resolved
- * binary. Callers use it to gate rust-analyzer-only requests such as
- * `rust-analyzer/reloadWorkspace` (see {@link reloadServer}).
- */
-/**
  * The `Cargo.toml` files rust-analyzer can discover under `root`, sorted and joined, so a reload
  * can tell whether the crate set changed since initialize (gitignored dirs such as `target/` skipped).
  */
@@ -1537,11 +1543,16 @@ export async function listCargoManifests(root: string, signal?: AbortSignal): Pr
 		.join("\n");
 }
 
-export function isRustAnalyzerClient(client: LspClient): boolean {
+function isRustAnalyzerConfig(config: ServerConfig): boolean {
 	return (
-		commandBasename(client.config.command) === "rust-analyzer" ||
-		(client.config.resolvedCommand ? commandBasename(client.config.resolvedCommand) === "rust-analyzer" : false)
+		commandBasename(config.command) === "rust-analyzer" ||
+		(config.resolvedCommand !== undefined && commandBasename(config.resolvedCommand) === "rust-analyzer")
 	);
+}
+
+/** Gate rust-analyzer-only requests such as `rust-analyzer/reloadWorkspace` on the actual binary. */
+export function isRustAnalyzerClient(client: LspClient): boolean {
+	return isRustAnalyzerConfig(client.config);
 }
 
 const TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE = /^typescript-language-server(?:\.cmd|\.exe)?$/i;

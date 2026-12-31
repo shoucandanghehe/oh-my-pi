@@ -96,6 +96,15 @@ describe("read URL selectors against a live server", () => {
 				const { pathname, search } = new URL(request.url);
 				requested.push(decodeURIComponent(pathname) + search);
 				if (pathname === "/redirect") return Response.redirect(new URL(`/doc${search}`, request.url).href);
+				if (pathname === "/report.pdf") return new Response("unavailable", { status: 503 });
+				if (pathname === "/report.pdf:932-969" || pathname === "/report.pdf:2075459") {
+					return Response.redirect(new URL("/landing", request.url).href);
+				}
+				if (pathname === "/landing") {
+					return new Response("<html><body><p>Landing page</p></body></html>", {
+						headers: { "content-type": "text/html" },
+					});
+				}
 				if (pathname === "/doc") {
 					const body = Array.from({ length: 20 }, (_, i) => `L${i + 1}`).join("\n");
 					return new Response(body, { headers: { "content-type": "text/plain" } });
@@ -159,6 +168,21 @@ describe("read URL selectors against a live server", () => {
 			expect(text).toContain("404");
 		},
 	);
+
+	it("keeps a PDF range's fetch error when the selector-suffixed URL redirects to HTML", async () => {
+		const { origin, read } = serve();
+		const text = await read(`${origin}/report.pdf:932-969`);
+		expect(text).toContain(`URL: ${origin}/report.pdf\n`);
+		expect(text).toContain("503");
+		expect(text).not.toContain("Landing page");
+	});
+
+	it("follows a literal resource ID's redirect to HTML when the URL without it fails", async () => {
+		const { origin, read } = serve();
+		const text = await read(`${origin}/report.pdf:2075459`);
+		expect(text).toContain(`literal URL ${origin}/report.pdf:2075459`);
+		expect(text).toContain("Landing page");
+	});
 
 	it("names the literal URL when a site's catch-all page answers it", async () => {
 		const { origin, read } = serve(true);

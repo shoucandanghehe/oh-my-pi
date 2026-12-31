@@ -10,6 +10,8 @@
 
 ### Fixed
 
+- Python type parameter defaults now parse in classes, functions and type aliases without triggering unnecessary syntax repairs.
+- On Unix, `ps` uses the system command for unsupported output fields such as `psr`, including when selecting a PID.
 - Terminating a worker now closes its active IPC connections so peers can release their resources.
 - Fixed in-project worktrees recursively copying their own storage directory.
 - Read the requested page content from Read the Docs and preserve its documentation structure.

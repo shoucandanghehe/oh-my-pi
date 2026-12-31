@@ -640,18 +640,16 @@ function findSymbolMatchIndex(haystack: string, needle: string, requireWordBound
 	return matchIndex;
 }
 
-function findSymbolMatchIndexes(lineText: string, symbol: string, caseInsensitive = false): number[] {
+function findSymbolMatchIndexes(lineText: string, symbol: string): number[] {
 	if (symbol.length === 0) return [];
-	const haystack = caseInsensitive ? lineText.toLowerCase() : lineText;
-	const needle = caseInsensitive ? symbol.toLowerCase() : symbol;
 	const requireWordBoundary = BARE_IDENTIFIER_RE.test(symbol);
 	const indexes: number[] = [];
 	let fromIndex = 0;
-	while (fromIndex <= haystack.length - needle.length) {
-		const matchIndex = findSymbolMatchIndex(haystack, needle, requireWordBoundary, fromIndex);
+	while (fromIndex <= lineText.length - symbol.length) {
+		const matchIndex = findSymbolMatchIndex(lineText, symbol, requireWordBoundary, fromIndex);
 		if (matchIndex === -1) break;
 		indexes.push(matchIndex);
-		fromIndex = matchIndex + needle.length;
+		fromIndex = matchIndex + symbol.length;
 	}
 	return indexes;
 }
@@ -679,7 +677,7 @@ function findNearestSymbolLines(lines: readonly string[], line: number, symbol: 
 /** Longer words are data (a hash, minified code), not names to suggest. */
 const MAX_SUGGESTED_NAME_LENGTH = 100;
 
-/** For a name the file has only inside longer ones: the longer one nearest to `line`. */
+/** Suggest a differently cased or longer name without using it as a position. */
 function describePartialName(lines: readonly string[], symbol: string, line = 1): string | undefined {
 	const part = symbol.toLowerCase();
 	let nearest: { name: string; line: number } | undefined;
@@ -691,7 +689,9 @@ function describePartialName(lines: readonly string[], symbol: string, line = 1)
 			?.find(word => word.length <= MAX_SUGGESTED_NAME_LENGTH && word.toLowerCase().includes(part));
 		if (name) nearest = { name, line: index + 1 };
 	}
-	return nearest && `only part of "${nearest.name}" on line ${nearest.line}`;
+	if (!nearest) return undefined;
+	const reason = nearest.name.toLowerCase() === part ? "different case:" : "only part of";
+	return `${reason} "${nearest.name}" on line ${nearest.line}`;
 }
 
 /**
@@ -716,15 +716,10 @@ interface SymbolMatch {
 }
 
 function* symbolOccurrences(lines: string[], symbol: string): Generator<SymbolMatch, void> {
-	for (const caseInsensitive of [false, true]) {
-		let found = false;
-		for (const [index, line] of lines.entries()) {
-			for (const character of findSymbolMatchIndexes(line, symbol, caseInsensitive)) {
-				found = true;
-				yield { line: index + 1, character };
-			}
+	for (const [index, line] of lines.entries()) {
+		for (const character of findSymbolMatchIndexes(line, symbol)) {
+			yield { line: index + 1, character };
 		}
-		if (found) return;
 	}
 }
 
@@ -757,9 +752,8 @@ export async function resolveSymbolColumn(
 		}
 
 		const { symbol, occurrence } = parseSymbolSpec(symbolSpec);
-		const exactIndexes = findSymbolMatchIndexes(targetLine, symbol);
-		const fallbackIndexes = exactIndexes.length > 0 ? exactIndexes : findSymbolMatchIndexes(targetLine, symbol, true);
-		if (fallbackIndexes.length === 0) {
+		const indexes = findSymbolMatchIndexes(targetLine, symbol);
+		if (indexes.length === 0) {
 			const nearest = findNearestSymbolLines(lines, lineNumber, symbol);
 			const hint =
 				nearest.length === 0
@@ -767,17 +761,17 @@ export async function resolveSymbolColumn(
 					: `nearest: ${nearest.length === 1 ? "line" : "lines"} ${nearest.join(", ")}`;
 			throw new Error(`Symbol "${symbol}" not found on line ${lineNumber}; ${hint}`);
 		}
-		if (requireUnique && symbolSpec === symbol && fallbackIndexes.length > 1) {
+		if (requireUnique && symbolSpec === symbol && indexes.length > 1) {
 			throw new Error(
 				`Symbol "${symbol}" is ambiguous on line ${lineNumber}; use ${symbol}#N to select an occurrence`,
 			);
 		}
-		if (occurrence > fallbackIndexes.length) {
+		if (occurrence > indexes.length) {
 			throw new Error(
-				`Symbol "${symbol}" occurrence ${occurrence} is out of bounds on line ${lineNumber} (found ${fallbackIndexes.length})`,
+				`Symbol "${symbol}" occurrence ${occurrence} is out of bounds on line ${lineNumber} (found ${indexes.length})`,
 			);
 		}
-		return fallbackIndexes[occurrence - 1];
+		return indexes[occurrence - 1];
 	} catch (error) {
 		if (isEnoent(error)) {
 			throw new Error(`File not found: ${filePath}`);

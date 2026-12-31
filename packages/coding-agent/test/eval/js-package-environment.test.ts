@@ -122,6 +122,22 @@ describe("persistent JavaScript package environments", () => {
 		expect(JSON.parse(retained.output.trim())).toEqual([13, await fs.realpath(workspace.path()), 2]);
 	});
 
+	it("rejects private package files without claiming the package was installed after worker startup", async () => {
+		using workspace = TempDir.createSync("omp-js-private-export-");
+		const pkg = workspace.join("node_modules", "private-export");
+		await Bun.write(path.join(pkg, "package.json"), JSON.stringify({ exports: "./public.js" }));
+		await Bun.write(path.join(pkg, "public.js"), "export default 1;");
+		await Bun.write(path.join(pkg, "private.js"), "export default 2;");
+		const options = evalOptions(workspace.path(), "js-private-export");
+		const exposed = await executeJs('import visible from "private-export"; visible', options);
+		expect(exposed.output.trim()).toBe("1");
+		const result = await executeJs('import value from "private-export/private.js"; value', options);
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toContain("private-export");
+		expect(result.output).not.toContain("installed after");
+		expect(result.output).not.toContain("reset: true");
+	});
+
 	it("does not resolve a missing project package from OMP's own dependencies", async () => {
 		// Dynamic import is the behavior under test: a static import would be
 		// resolved by this test module's own dependency graph.

@@ -194,7 +194,7 @@ export async function askImageQuestion(
 		{
 			kind: IMAGE_QUESTION,
 			media: { type: "image", data: image.data, mimeType: image.mimeType },
-			systemPrompt: prompt.render(imageQuestionSystemPromptTemplate),
+			systemPrompt: prompt.render(imageQuestionSystemPromptTemplate, { previewNote: image.previewNote }),
 			question,
 			journal: { purpose: "image-question", prompt: question },
 			oneshotKind: "image_question",
@@ -209,7 +209,7 @@ export async function askImageQuestion(
 	}
 
 	return {
-		text,
+		text: image.previewNote ? `${image.previewNote}\n${text}` : text,
 		model: `${resolved.model.provider}/${resolved.model.id}`,
 		usage: response.usage,
 	};

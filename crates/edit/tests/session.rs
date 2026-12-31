@@ -140,6 +140,28 @@ async fn apply_rereads_files_changed_after_preview() {
 }
 
 #[tokio::test]
+async fn python_type_parameter_defaults_do_not_trigger_syntax_repair() {
+	let ws = Workspace::new(EditMode::Replace);
+	let writer = DiskWriter::default();
+	ws.write("types.py", "class Revision[M]: pass\nclass Client[T: Base]: pass\n");
+
+	for (old, new, regressed) in [
+		("[M]", "[M = Metadata]", false),
+		("[T: Base]", "[T: Base = Model]", false),
+		("[T: Base = Model]", "[T: Base = ]", true),
+	] {
+		let outcome = ws
+			.apply_json(
+				&serde_json::json!({ "path": "types.py", "old_string": old, "new_string": new }),
+				&writer,
+			)
+			.await
+			.expect("apply");
+		assert_eq!(outcome.files[0].parse_regressed, regressed, "{old} -> {new}");
+	}
+}
+
+#[tokio::test]
 async fn invalid_utf8_is_rejected_without_rewriting_unrelated_bytes() {
 	let ws = Workspace::new(EditMode::Replace);
 	let path = ws.cwd().join("legacy.txt");

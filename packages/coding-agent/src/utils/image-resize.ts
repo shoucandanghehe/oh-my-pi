@@ -242,6 +242,15 @@ function isLossy(bytes: Uint8Array): boolean {
 	return false;
 }
 
+export function isAnimatedWebP(bytes: Uint8Array): boolean {
+	return (
+		fourcc(bytes, 0) === "RIFF" &&
+		fourcc(bytes, 8) === "WEBP" &&
+		fourcc(bytes, 12) === "VP8X" &&
+		(bytes[20] & 0x02) !== 0
+	);
+}
+
 /** Whether `bytes` hold more than one frame: an APNG, an animated WebP, or a GIF with several images. */
 function isAnimated(bytes: Uint8Array): boolean {
 	if (readPngHeaderDimensions(bytes)) {
@@ -253,8 +262,7 @@ function isAnimated(bytes: Uint8Array): boolean {
 		}
 		return false;
 	}
-	if (fourcc(bytes, 0) === "RIFF" && fourcc(bytes, 8) === "WEBP")
-		return fourcc(bytes, 12) === "VP8X" && (bytes[20] & 0x02) !== 0;
+	if (isAnimatedWebP(bytes)) return true;
 	if (fourcc(bytes, 0, 6) !== "GIF87a" && fourcc(bytes, 0, 6) !== "GIF89a") return false;
 	// Walk the GIF's blocks, counting image descriptors; a block no decoder reads ends the walk unsure.
 	let offset = 13;
