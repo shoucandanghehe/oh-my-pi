@@ -2088,13 +2088,25 @@ async fn segmented_chain_carries_changes_to_run_variables() {
 	}));
 	let long = format!("printf '{}'", "hello\\n".repeat(200));
 	let hello = "hello\n".repeat(200);
-	let run = HashMap::from([("CI".to_owned(), "true".to_owned())]);
+	let run = HashMap::from([("OMP_TEST_CHAIN".to_owned(), "true".to_owned())]);
 	for (env, command, expected) in [
-		(Some(&run), format!("unset CI && {long}; echo \"${{CI-unset}}\""), "unset\n"),
-		(Some(&run), format!("read -r CI </dev/null; {long}; echo \"[$CI]\""), "[]\n"),
-		(Some(&run), format!("export CI=no; {long}; /bin/sh -c 'echo $CI'"), "no\n"),
+		(
+			Some(&run),
+			format!("unset OMP_TEST_CHAIN && {long}; echo \"${{OMP_TEST_CHAIN-unset}}\""),
+			"unset\n",
+		),
+		(
+			Some(&run),
+			format!("read -r OMP_TEST_CHAIN </dev/null; {long}; echo \"[$OMP_TEST_CHAIN]\""),
+			"[]\n",
+		),
+		(
+			Some(&run),
+			format!("export OMP_TEST_CHAIN=no; {long}; /bin/sh -c 'echo $OMP_TEST_CHAIN'"),
+			"no\n",
+		),
 		// The session never had the variable.
-		(None, format!("{long}; echo \"${{CI-unset}}\""), "unset\n"),
+		(None, format!("{long}; echo \"${{OMP_TEST_CHAIN-unset}}\""), "unset\n"),
 	] {
 		let (tx, rx) = flume::unbounded::<String>();
 		let options =
