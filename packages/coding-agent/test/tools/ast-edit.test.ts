@@ -111,19 +111,28 @@ describe("ast_edit tool", () => {
 		expect(await read(second)).toBe("modernWrap(c, d)\n");
 	});
 
-	it("fails stale pending apply when preview no longer matches", async () => {
-		const filePath = path.join(tempDir, "legacy.ts");
-		await Bun.write(filePath, "legacyWrap(x, value)\n");
+	it.each([
+		["lost match", "otherWrap(x, value)\n"],
+		["changed capture", "legacyWrap(y, value)\n"],
+		["extra match", "legacyWrap(x, value)\nlegacyWrap(y, value)\n"],
+		["changed file with identical match", "legacyWrap(x, value)\n// new context\n"],
+	])("rejects a stale preview before writing any target: %s", async (_reason, updated) => {
+		const first = path.join(tempDir, "first.ts");
+		const filePath = path.join(tempDir, "other", "legacy.ts");
+		const original = "legacyWrap(x, value)\n";
+		await Bun.write(first, original);
+		await Bun.write(filePath, original);
 		const { preview, apply } = await astEdit();
-		expect((await preview([filePath])).details.totalReplacements).toBe(1);
-		await Bun.write(filePath, "otherWrap(x, value)\n");
+		expect((await preview([first, path.dirname(filePath)])).details.totalReplacements).toBe(2);
+		await Bun.write(filePath, updated);
 
 		const result = await apply();
 		expect(result.isError).toBe(true);
 		expect(textOf(result)).toContain("Preview is stale / no longer matches");
 		expect(textOf(result)).toContain("no replacements were applied");
 		expect(sourceTotal(result)).toBe(0);
-		expect(await read(filePath)).toBe("otherWrap(x, value)\n");
+		expect(await read(first)).toBe(original);
+		expect(await read(filePath)).toBe(updated);
 	});
 
 	it("combines globbing from path and glob parameters", async () => {

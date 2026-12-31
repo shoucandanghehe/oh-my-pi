@@ -4,6 +4,7 @@
 
 ### Added
 
+- `astEdit` can check an approved `previewId` across multiple roots before writing any files.
 - `EditFileOutcome.status` identifies partially applied edits. Transcript scans expose recorded edit outcomes and separate partial counts.
 - Receive a remote WebRTC microphone as 16 kHz mono `Float32Array` samples with `WebRtcAudioReceiver`, without opening local audio devices.
 

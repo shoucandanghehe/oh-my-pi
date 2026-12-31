@@ -1935,6 +1935,16 @@ export interface AstReplaceOptions {
   strictness?: AstMatchStrictness
   /** When true (default), compute changes without writing files. */
   dryRun?: boolean
+  /**
+   * Scan these roots together instead of `path`/`glob`; return absolute
+   * paths.
+   */
+  targets?: Array<AstRewriteTarget>
+  /**
+   * Write only if all matched files and replacements still match this
+   * preview.
+   */
+  expectedPreview?: string
   /** Cap on replacement applications across all files. */
   maxReplacements?: number
   /** Cap on distinct files that may be modified. */
@@ -1964,8 +1974,10 @@ export interface AstReplaceResult {
   filesTouched: number
   /** Files considered for rewriting. */
   filesSearched: number
-  /** False when `dryRun` prevented writing. */
+  /** False for a dry run or when the expected preview no longer matches. */
   applied: boolean
+  /** Identity of the matched files, their source bytes and the staged changes. */
+  previewId: string
   /** True when limits stopped further replacements. */
   limitReached: boolean
   /** Parse or pattern errors when not failing the whole operation. */
@@ -1975,6 +1987,12 @@ export interface AstReplaceResult {
    * skipped (see `wasmGrammarFor`).
    */
   missingGrammars?: Array<string>
+}
+
+/** One root in a multi-root rewrite. */
+export interface AstRewriteTarget {
+  basePath: string
+  glob?: string
 }
 
 /** Options for `AudioCapture.open`. */

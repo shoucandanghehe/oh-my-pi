@@ -3,6 +3,7 @@
 
 use std::{
 	collections::{BTreeSet, HashMap},
+	hash::Hash,
 	path::{Path, PathBuf},
 };
 
@@ -14,6 +15,7 @@ use omp_ast::{
 };
 use omp_vfs::Fs;
 use omp_xfs::{glob::Selector, walk::WalkError};
+use xxhash_rust::xxh64::Xxh64;
 
 use crate::{shell::vfs::ShellFilesystem, task};
 
@@ -175,6 +177,13 @@ pub struct AstMatchResult {
 	pub parse_errors:  Option<Vec<String>>,
 }
 
+/// One root in a multi-root rewrite.
+#[napi(object, object_to_js = false)]
+pub struct AstRewriteTarget {
+	pub base_path: String,
+	pub glob:      Option<String>,
+}
+
 /// Options for `astEdit`: rewrite rules, scan scope, safety limits, and
 /// dry-run.
 #[napi(object, object_to_js = false)]
@@ -195,6 +204,12 @@ pub struct AstReplaceOptions<'env> {
 	pub strictness:          Option<AstMatchStrictness>,
 	/// When true (default), compute changes without writing files.
 	pub dry_run:             Option<bool>,
+	/// Scan these roots together instead of `path`/`glob`; return absolute
+	/// paths.
+	pub targets:             Option<Vec<AstRewriteTarget>>,
+	/// Write only if all matched files and replacements still match this
+	/// preview.
+	pub expected_preview:    Option<String>,
 	/// Cap on replacement applications across all files.
 	pub max_replacements:    Option<u32>,
 	/// Cap on distinct files that may be modified.
@@ -259,8 +274,10 @@ pub struct AstReplaceResult {
 	pub files_touched:      u32,
 	/// Files considered for rewriting.
 	pub files_searched:     u32,
-	/// False when `dryRun` prevented writing.
+	/// False for a dry run or when the expected preview no longer matches.
 	pub applied:            bool,
+	/// Identity of the matched files, their source bytes and the staged changes.
+	pub preview_id:         String,
 	/// True when limits stopped further replacements.
 	pub limit_reached:      bool,
 	/// Parse or pattern errors when not failing the whole operation.
@@ -574,6 +591,8 @@ pub fn ast_edit<'env>(
 		selector,
 		strictness,
 		dry_run,
+		targets,
+		expected_preview,
 		max_replacements,
 		max_files,
 		fail_on_parse_error,
@@ -588,16 +607,11 @@ pub fn ast_edit<'env>(
 	task::filesystem_future(env, "ast_edit", ct, fs, move |fs| async move {
 		let rules = normalize_rewrite_map(rewrites)?;
 		let dry_run = dry_run.unwrap_or(true);
-		let candidates =
-			discover(&fs, path, glob.as_deref(), explicit_lang(lang.as_deref()), &cancel).await?;
 		let lang = explicit_lang(lang.as_deref());
-		if let Some(lang) = lang {
-			ops::resolve_supported_lang(lang).map_err(|err| Error::from_reason(err.to_string()))?;
-		} else if candidates.is_empty() {
-			return Err(Error::from_reason(
-				"ast_edit found no supported source files for the given path/glob".to_string(),
-			));
-		}
+		let multi = targets.is_some();
+		let targets = targets.unwrap_or_else(|| {
+			vec![AstRewriteTarget { base_path: path.unwrap_or_else(|| ".".to_string()), glob }]
+		});
 
 		let rewrite = search::Rewrite {
 			rules: &rules,
@@ -611,16 +625,60 @@ pub fn ast_edit<'env>(
 			mode: if dry_run {
 				search::Mode::Preview
 			} else {
-				search::Mode::Write
+				search::Mode::Render
 			},
 		};
-		let edited = search::rewrite(&fs, candidates, &rewrite)
-			.await
-			.map_err(|err| failure(&cancel, err))?;
-		let missing_grammars = missing_grammars(&edited.report);
+		let mut files = Vec::new();
+		let mut files_searched = 0;
+		let mut limit_reached = false;
+		let mut warnings = Vec::new();
+		let mut missing = BTreeSet::new();
+		let mut seen = BTreeSet::new();
+		let mut preview = Xxh64::new(0);
+		for target in targets {
+			let mut candidates =
+				discover(&fs, Some(target.base_path), target.glob.as_deref(), lang, &cancel).await?;
+			if lang.is_none() && candidates.is_empty() && expected_preview.is_none() {
+				return Err(Error::from_reason(
+					"ast_edit found no supported source files for the given path/glob".to_string(),
+				));
+			}
+			if multi {
+				candidates.retain(|candidate| seen.insert(candidate.path.clone()));
+			}
+			let edited = search::rewrite(&fs, candidates, &rewrite)
+				.await
+				.map_err(|err| failure(&cancel, err))?;
+			files_searched += edited.report.files_searched;
+			limit_reached |= edited.limit_reached;
+			missing.extend(edited.report.missing_grammars);
+			warnings.extend(edited.report.warnings);
+			for mut file in edited.files {
+				if multi {
+					file.display = file.path.to_string_lossy().into_owned();
+				}
+				file.path.hash(&mut preview);
+				file.source.hash(&mut preview);
+				file.changes.len().hash(&mut preview);
+				for change in &file.changes {
+					change.span.hash(&mut preview);
+					change.deleted_length.hash(&mut preview);
+					change.after.hash(&mut preview);
+				}
+				files.push(file);
+			}
+		}
+		let preview_id = format!("{:016x}", preview.digest());
+		let applied = !dry_run && expected_preview.is_none_or(|expected| expected == preview_id);
+		if applied {
+			cancel.heartbeat()?;
+			search::write_rendered(&fs, &files)
+				.await
+				.map_err(|err| failure(&cancel, err))?;
+		}
 		let mut changes = Vec::new();
-		let mut file_changes = Vec::with_capacity(edited.files.len());
-		for file in edited.files {
+		let mut file_changes = Vec::with_capacity(files.len());
+		for file in files {
 			file_changes.push(AstReplaceFileChange {
 				path:  file.display.clone(),
 				count: to_u32(file.changes.len()),
@@ -635,11 +693,12 @@ pub fn ast_edit<'env>(
 		Ok(AstReplaceResult {
 			total_replacements: to_u32(changes.len()),
 			files_touched: to_u32(file_changes.len()),
-			files_searched: to_u32(edited.report.files_searched),
-			applied: !dry_run,
-			limit_reached: edited.limit_reached,
-			parse_errors: non_empty(edited.report.warnings),
-			missing_grammars,
+			files_searched: to_u32(files_searched),
+			applied,
+			preview_id,
+			limit_reached,
+			parse_errors: non_empty(warnings),
+			missing_grammars: non_empty(missing.into_iter().map(str::to_owned).collect()),
 			changes,
 			file_changes,
 		})

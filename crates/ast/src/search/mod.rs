@@ -884,17 +884,26 @@ pub async fn rewrite(
 	}
 
 	if rewrite.mode == Mode::Write {
-		for file in &files {
-			if let Some(content) = &file.content
-				&& *content != file.source
-			{
-				fs.write(&file.path, content).await.map_err(|err| {
-					Error::Invalid(format!("Failed to write {}: {err}", file.path.display()))
-				})?;
-			}
-		}
+		write_rendered(fs, &files).await?;
 	}
 	Ok(Edited { files, limit_reached, report })
+}
+
+/// Commit already rendered files without discovering or matching again.
+///
+/// # Errors
+/// Returns the first write error. Earlier files may already have been written.
+pub async fn write_rendered(fs: &Fs, files: &[FileEdit]) -> Result<(), Error> {
+	for file in files {
+		if let Some(content) = &file.content
+			&& *content != file.source
+		{
+			fs.write(&file.path, content).await.map_err(|err| {
+				Error::Invalid(format!("Failed to write {}: {err}", file.path.display()))
+			})?;
+		}
+	}
+	Ok(())
 }
 
 /// What every task of one [`rewrite`] pass shares.

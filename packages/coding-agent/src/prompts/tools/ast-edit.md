@@ -8,4 +8,5 @@ Structural AST-aware rewrites via ast-grep. Use for codemods where text replace 
 - TS: tolerate annotations — `async function $NAME($$$ARGS): $_ { $$$BODY }`. Delete with empty `out`: `{"pat":"console.log($$$)","out":""}`.
 - 1:1 substitution — no splitting/merging captures.
 - Matches are STAGED as a proposal, not applied: finalize with `resolve <one-sentence reason>` (apply) or `reject <reason>` (discard).
+- Stale preview? Nothing was written. Run `ast_edit` again and review the new proposal.
 - Parse issues may identify malformed patterns, incompatible file languages, or invalid source syntax. Syntax-error files are skipped; other files continue. Inspect diagnostics before changing the pattern. For one-off text edits, prefer the Edit tool.

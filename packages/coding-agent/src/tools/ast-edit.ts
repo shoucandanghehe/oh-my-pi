@@ -9,7 +9,7 @@ import type {
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 import type { ToolExample } from "@oh-my-pi/pi-ai";
-import { type AstReplaceChange, type AstReplaceFileChange, astEdit, type ShellFilesystem } from "@oh-my-pi/pi-natives";
+import { type AstReplaceChange, astEdit } from "@oh-my-pi/pi-natives";
 
 import { $envpos, isRecord, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { getEditStore } from "../edit/store";
@@ -29,12 +29,7 @@ import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
 
-import {
-	expandDelimitedPathEntries,
-	relativeSearchResultPath,
-	resolveTargetResultPath,
-	resolveToolSearchScope,
-} from "./path-utils";
+import { expandDelimitedPathEntries, formatPathRelativeToCwd, resolveToolSearchScope } from "./path-utils";
 import { capParseErrors, formatCodeFrameLine, formatParseErrors } from "../utils/render-utils";
 import { formatCount } from "@oh-my-pi/pi-utils";
 import { PREVIEW_PENDING_NOTICE, queueResolveHandler } from "./resolve";
@@ -54,121 +49,6 @@ const astEditSchema = type({
 		.atLeastLength(1)
 		.describe("files, directories, globs, or internal URLs to rewrite"),
 });
-
-interface AstEditCallOptions {
-	rewrites: Record<string, string>;
-	dryRun: boolean;
-	maxFiles: number;
-	failOnParseError: boolean;
-	signal?: AbortSignal;
-	filesystem: ShellFilesystem;
-}
-
-interface AstEditAggregatedResult {
-	changes: AstReplaceChange[];
-	fileChanges: AstReplaceFileChange[];
-	totalReplacements: number;
-	filesTouched: number;
-	filesSearched: number;
-	applied: boolean;
-	limitReached: boolean;
-	parseErrors?: string[];
-	missingGrammars?: string[];
-}
-
-async function runAstEditTargets(
-	targets: Array<{ basePath: string; glob?: string; isDirectory: boolean }>,
-	commonBasePath: string,
-	options: AstEditCallOptions,
-): Promise<AstEditAggregatedResult> {
-	const aggregatedChanges: AstReplaceChange[] = [];
-	const fileCounts = new Map<string, number>();
-	const parseErrors: string[] = [];
-	const missingGrammars = new Set<string>();
-	let totalReplacements = 0;
-	let filesSearched = 0;
-	let limitReached = false;
-	let applied = !options.dryRun;
-	// Stage every target before writing any: a target whose rewrite fails
-	// (an ambiguous overlap) must not leave the targets before it written.
-	if (!options.dryRun && targets.length > 1) {
-		for (const target of targets) {
-			await astEdit({
-				rewrites: options.rewrites,
-				path: target.basePath,
-				glob: target.glob,
-				dryRun: true,
-				maxFiles: options.maxFiles,
-				failOnParseError: options.failOnParseError,
-				signal: options.signal,
-				filesystem: options.filesystem,
-			});
-		}
-	}
-	for (const target of targets) {
-		const targetResult = await astEdit({
-			rewrites: options.rewrites,
-			path: target.basePath,
-			glob: target.glob,
-			dryRun: options.dryRun,
-			maxFiles: options.maxFiles,
-			failOnParseError: options.failOnParseError,
-			signal: options.signal,
-			filesystem: options.filesystem,
-		});
-		totalReplacements += targetResult.totalReplacements;
-		filesSearched += targetResult.filesSearched;
-		limitReached = limitReached || targetResult.limitReached;
-		applied = applied && targetResult.applied;
-		if (targetResult.parseErrors) parseErrors.push(...targetResult.parseErrors);
-		for (const language of targetResult.missingGrammars ?? []) missingGrammars.add(language);
-		for (const change of targetResult.changes) {
-			const absolute = resolveTargetResultPath(target, change.path);
-			aggregatedChanges.push({ ...change, path: relativeSearchResultPath(commonBasePath, absolute) });
-		}
-		for (const fileChange of targetResult.fileChanges) {
-			const absolute = resolveTargetResultPath(target, fileChange.path);
-			const rebased = relativeSearchResultPath(commonBasePath, absolute);
-			fileCounts.set(rebased, (fileCounts.get(rebased) ?? 0) + fileChange.count);
-		}
-	}
-	const fileChanges: AstReplaceFileChange[] = Array.from(fileCounts, ([changePath, count]) => ({
-		path: changePath,
-		count,
-	}));
-	return {
-		changes: aggregatedChanges,
-		fileChanges,
-		totalReplacements,
-		filesTouched: fileChanges.length,
-		filesSearched,
-		applied,
-		limitReached,
-		parseErrors: parseErrors.length > 0 ? parseErrors : undefined,
-		missingGrammars: missingGrammars.size > 0 ? [...missingGrammars] : undefined,
-	};
-}
-
-function runAstEditOnce(
-	targets: Array<{ basePath: string; glob?: string; isDirectory: boolean }> | undefined,
-	resolvedSearchPath: string,
-	globFilter: string | undefined,
-	options: AstEditCallOptions,
-): Promise<AstEditAggregatedResult> {
-	if (targets) {
-		return runAstEditTargets(targets, resolvedSearchPath, options);
-	}
-	return astEdit({
-		rewrites: options.rewrites,
-		path: resolvedSearchPath,
-		glob: globFilter,
-		dryRun: options.dryRun,
-		maxFiles: options.maxFiles,
-		failOnParseError: options.failOnParseError,
-		signal: options.signal,
-		filesystem: options.filesystem,
-	});
-}
 
 type AstEditSchemaInfer = typeof astEditSchema.infer;
 
@@ -310,22 +190,24 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 			});
 			const { searchPath: resolvedSearchPath, scopePath, isDirectory, multiTargets, globFilter } = scope;
 
+			const rewrite = {
+				rewrites: normalizedRewrites,
+				path: resolvedSearchPath,
+				glob: globFilter,
+				targets: multiTargets,
+				maxFiles,
+			};
 			// Dry run, so a re-run after installing missing grammars cannot double-apply.
 			const result = await rerunWithGrammars(() =>
-				runAstEditOnce(multiTargets, resolvedSearchPath, globFilter, {
-					rewrites: normalizedRewrites,
-					dryRun: true,
-					maxFiles,
-					failOnParseError: false,
-					signal,
-					filesystem: urlFilesystem.shellFilesystem(),
-				}),
+				astEdit({ ...rewrite, dryRun: true, signal, filesystem: urlFilesystem.shellFilesystem() }),
 			);
 			const grammarNote = result.missingGrammars?.length ? missingGrammarsNote(result.missingGrammars) : undefined;
 
 			const { errors: cappedParseErrors, total: parseErrorsTotal } = capParseErrors(result.parseErrors);
 			const formatPath = (filePath: string): string =>
-				formatResultPath(filePath, isDirectory, resolvedSearchPath, this.session.cwd);
+				multiTargets
+					? formatPathRelativeToCwd(filePath, this.session.cwd)
+					: formatResultPath(filePath, isDirectory, resolvedSearchPath, this.session.cwd);
 
 			const { record: recordFile, list: fileList } = createFileRecorder();
 			const fileReplacementCounts = new Map<string, number>();
@@ -456,124 +338,100 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 				outputLines.push("", grammarNote);
 			}
 
-			// Register pending action so `resolve` can apply or discard these previewed changes
-			if (!result.applied && result.totalReplacements > 0) {
-				const previewReplacementPlural = result.totalReplacements !== 1 ? "s" : "";
-				const previewFilePlural = result.filesTouched !== 1 ? "s" : "";
-				queueResolveHandler(this.session, {
-					label: `AST Edit: ${result.totalReplacements} replacement${previewReplacementPlural} in ${result.filesTouched} file${previewFilePlural}`,
-					sourceToolName: this.name,
-					apply: async (_reason: string) => {
-						// The apply outlives the preview call: its filesystem carries no signal.
-						const applyContext = sessionResolveContext(this.session);
-						// Snapshot the previewed files so each rewrite is journaled with its before/after.
-						const journaled: Array<{ path: string; before: FileSnapshot }> = [];
-						if (this.session.recordFileChange) {
-							for (const relativePath of fileList) {
-								const absolute = await resultSnapshotPath(relativePath, this.session.cwd, applyContext);
-								const before = absolute === undefined ? undefined : await readSnapshot(absolute);
-								if (absolute !== undefined && before) journaled.push({ path: absolute, before });
-							}
+			const { previewId, totalReplacements, filesTouched } = result;
+			// An older addon ignores both targets and expectedPreview, so it could write outside the proposal.
+			if (!previewId) throw new ToolError("Rebuild pi-natives to use checked AST previews.");
+			const counts = `${formatCount("replacement", totalReplacements)} in ${formatCount("file", filesTouched)}`;
+			queueResolveHandler(this.session, {
+				label: `AST Edit: ${counts}`,
+				sourceToolName: this.name,
+				apply: async (_reason: string) => {
+					// The apply outlives the preview call: its filesystem carries no signal.
+					const applyContext = sessionResolveContext(this.session);
+					// Snapshot the previewed files so each rewrite is journaled with its before/after.
+					const journaled: Array<{ path: string; before: FileSnapshot }> = [];
+					if (this.session.recordFileChange) {
+						for (const relativePath of fileList) {
+							const absolute = await resultSnapshotPath(relativePath, this.session.cwd, applyContext);
+							const before = absolute === undefined ? undefined : await readSnapshot(absolute);
+							if (absolute !== undefined && before) journaled.push({ path: absolute, before });
 						}
-						const applyResult = await runAstEditOnce(multiTargets, resolvedSearchPath, globFilter, {
-							rewrites: normalizedRewrites,
-							dryRun: false,
-							maxFiles,
-							failOnParseError: false,
-							filesystem: new InternalUrlFilesystem({ context: applyContext, tier }).shellFilesystem(),
-						});
-						for (const { path: file, before } of journaled) {
-							const after = await readSnapshot(file);
-							if (!after || after.text === before.text) continue;
-							this.session.recordFileChange?.({
-								path: file,
-								tool: "ast_edit",
-								before: before.text,
-								after: after.text,
-							});
-						}
-						const { errors: cappedApplyParseErrors, total: applyParseErrorsTotal } = capParseErrors(
-							applyResult.parseErrors,
-						);
-						const { record: recordAppliedFile, list: appliedFileList } = createFileRecorder();
-						const appliedFileReplacementCounts = new Map<string, number>();
-						for (const fileChange of applyResult.fileChanges) {
-							const relativePath = formatPath(fileChange.path);
-							recordAppliedFile(relativePath);
-							appliedFileReplacementCounts.set(
-								relativePath,
-								(appliedFileReplacementCounts.get(relativePath) ?? 0) + fileChange.count,
-							);
-						}
-						for (const change of applyResult.changes) {
-							recordAppliedFile(formatPath(change.path));
-						}
-						// The preview minted tags from pre-apply content; the rewrite just
-						// invalidated them. Re-record post-apply snapshots (canonical keys)
-						// so the model's next hashline edit anchors against fresh tags.
-						const freshTagLines: string[] = [];
-						if (useHashLines) {
-							const snapshotStore = getEditStore(this.session);
-							for (const relativePath of appliedFileList) {
-								const appliedPath = await resultSnapshotPath(relativePath, this.session.cwd, applyContext);
-								if (appliedPath === undefined) continue;
-								try {
-									const fullText = normalizeToLF(await Bun.file(appliedPath).text());
-									const freshTag = snapshotStore.recordSnapshot(appliedPath, fullText);
-									freshTagLines.push(formatHashlineHeader(relativePath, freshTag));
-								} catch {
-									// File disappeared between apply and re-read; skip its tag.
-								}
-							}
-						}
-						const appliedFileReplacements = appliedFileList.map(filePath => ({
-							path: filePath,
-							count: appliedFileReplacementCounts.get(filePath) ?? 0,
-						}));
-						const appliedDetails: AstEditToolDetails = {
-							totalReplacements: applyResult.totalReplacements,
-							filesTouched: applyResult.filesTouched,
+					}
+					const applyResult = await astEdit({
+						...rewrite,
+						dryRun: false,
+						expectedPreview: previewId,
+						filesystem: new InternalUrlFilesystem({ context: applyContext, tier }).shellFilesystem(),
+					});
+					if (!applyResult.applied) {
+						const stale = toolResult<AstEditToolDetails>({
+							totalReplacements: 0,
+							filesTouched: 0,
 							filesSearched: applyResult.filesSearched,
-							applied: applyResult.applied,
+							applied: false,
 							limitReached: applyResult.limitReached,
-							...(cappedApplyParseErrors.length > 0
-								? { parseErrors: cappedApplyParseErrors, parseErrorsTotal: applyParseErrorsTotal }
-								: {}),
 							scopePath,
-							files: appliedFileList,
-							fileReplacements: appliedFileReplacements,
-						};
-						const stalePreview =
-							applyResult.totalReplacements !== result.totalReplacements ||
-							applyResult.filesTouched !== result.filesTouched ||
-							fileList.some(
-								filePath => appliedFileReplacementCounts.get(filePath) !== fileReplacementCounts.get(filePath),
-							) ||
-							appliedFileList.some(
-								filePath => fileReplacementCounts.get(filePath) !== appliedFileReplacementCounts.get(filePath),
-							);
-						if (stalePreview) {
-							const staleText =
-								applyResult.totalReplacements === 0
-									? `Preview is stale / no longer matches; no replacements were applied. Preview expected ${result.totalReplacements} replacement${previewReplacementPlural} in ${result.filesTouched} file${previewFilePlural}.`
-									: applyResult.totalReplacements < result.totalReplacements
-										? `Preview is stale / no longer matches; only ${applyResult.totalReplacements} of ${result.totalReplacements} replacements were applied in ${applyResult.filesTouched} of ${result.filesTouched} files.`
-										: `Preview is stale / no longer matches; applied ${applyResult.totalReplacements} replacements but preview expected ${result.totalReplacements}.`;
-							const staleWithTags =
-								freshTagLines.length > 0 ? `${staleText}\n${freshTagLines.join("\n")}` : staleText;
-							return { ...toolResult(appliedDetails).text(staleWithTags).done(), isError: true };
+							files: [],
+							fileReplacements: [],
+						})
+							.text(
+								"Preview is stale / no longer matches; no replacements were applied. Run ast_edit again to preview the current files.",
+							)
+							.done();
+						return { ...stale, isError: true };
+					}
+					for (const { path: file, before } of journaled) {
+						const after = await readSnapshot(file);
+						if (!after || after.text === before.text) continue;
+						this.session.recordFileChange?.({
+							path: file,
+							tool: "ast_edit",
+							before: before.text,
+							after: after.text,
+						});
+					}
+					const { errors: cappedApplyParseErrors, total: applyParseErrorsTotal } = capParseErrors(
+						applyResult.parseErrors,
+					);
+					// The preview minted tags from pre-apply content; the rewrite just
+					// invalidated them. Re-record post-apply snapshots (canonical keys)
+					// so the model's next hashline edit anchors against fresh tags.
+					const freshTagLines: string[] = [];
+					if (useHashLines) {
+						const snapshotStore = getEditStore(this.session);
+						for (const relativePath of fileList) {
+							const appliedPath = await resultSnapshotPath(relativePath, this.session.cwd, applyContext);
+							if (appliedPath === undefined) continue;
+							try {
+								const fullText = normalizeToLF(await Bun.file(appliedPath).text());
+								const freshTag = snapshotStore.recordSnapshot(appliedPath, fullText);
+								freshTagLines.push(formatHashlineHeader(relativePath, freshTag));
+							} catch {
+								// File disappeared between apply and re-read; skip its tag.
+							}
 						}
-						const appliedReplacementPlural = applyResult.totalReplacements !== 1 ? "s" : "";
-						const appliedFilePlural = applyResult.filesTouched !== 1 ? "s" : "";
-						const appliedText = `Applied ${applyResult.totalReplacements} replacement${appliedReplacementPlural} in ${applyResult.filesTouched} file${appliedFilePlural}.`;
-						const text = freshTagLines.length > 0 ? `${appliedText}\n${freshTagLines.join("\n")}` : appliedText;
-						return toolResult(appliedDetails).text(text).done();
-					},
-				});
-				// The renderer's ⟨proposed⟩ badge is TUI-only; this line is the model's
-				// in-result signal that the diff above is staged, not applied.
-				outputLines.unshift(PREVIEW_PENDING_NOTICE, "");
-			}
+					}
+					const appliedDetails: AstEditToolDetails = {
+						totalReplacements: applyResult.totalReplacements,
+						filesTouched: applyResult.filesTouched,
+						filesSearched: applyResult.filesSearched,
+						applied: applyResult.applied,
+						limitReached: applyResult.limitReached,
+						...(cappedApplyParseErrors.length > 0
+							? { parseErrors: cappedApplyParseErrors, parseErrorsTotal: applyParseErrorsTotal }
+							: {}),
+						scopePath,
+						files: fileList,
+						fileReplacements,
+					};
+					const appliedText = `Applied ${counts}.`;
+					const text = freshTagLines.length > 0 ? `${appliedText}\n${freshTagLines.join("\n")}` : appliedText;
+					return toolResult(appliedDetails).text(text).done();
+				},
+			});
+			// The renderer's ⟨proposed⟩ badge is TUI-only; this line is the model's
+			// in-result signal that the diff above is staged, not applied.
+			outputLines.unshift(PREVIEW_PENDING_NOTICE, "");
 
 			const details: AstEditToolDetails = {
 				...baseDetails,

@@ -59,7 +59,7 @@ Shared AST pattern grammar and language catalog: see [`ast_grep`](./ast-grep.md#
 2. The wrapper reads `PI_MAX_AST_FILES` via `$envpos(..., 1000)` and uses that as the native `maxFiles` cap for both preview and apply.
 3. Path normalization, internal URL handling, missing-path partitioning, and multi-path resolution follow the same `path-utils.ts` flow as `ast_grep`, with `fileWritableOnly` rejecting URLs whose scheme tools may not write (`router.fileWritable()`) before any filesystem access. The call's `InternalUrlFilesystem` carries its approval tier (the strictest `router.writeTier()` over `paths`), so native writes into a URL are refused above that tier.
 4. The scope's `isDirectory` flag (set by a stat through the URL filesystem in `resolveToolSearchScope`) decides whether to render grouped directory output.
-5. `runAstEditOnce(...)` always runs native `astEdit(...)` with `dryRun: true` and `failOnParseError: false` on the first pass.
+5. The wrapper calls native `astEdit(...)` with `dryRun: true` and keeps its `previewId` for approval.
 6. Native `ast_edit` in `crates/natives/src/ast.rs`:
    - normalizes the rewrite map and sorts rules by pattern string,
    - resolves strictness (`smart` by default),
@@ -69,14 +69,14 @@ Shared AST pattern grammar and language catalog: see [`ast_grep`](./ast-grep.md#
    - parses each file, skips files with syntax-error trees, collects `replace_by(...)` edits for every match, enforces replacement and file caps, and returns textual before/after slices plus source ranges.
 7. The TS wrapper deduplicates and caps parse errors, groups changes by file, and renders preview diff lines.
 8. If preview found replacements and `applied` is false, `queueResolveHandler(...)` registers a non-forcing pending resolve invoker. While it is pending the session surfaces a `SoftToolRequirement` carrying the resolve reminder: its `toolName` is `bash` while tool commands are mounted and `resolve` otherwise, and its `satisfies` predicate is `isPreviewResolutionToolCall` (a bash command line starting with `resolve`/`reject`, or a direct `resolve`/`reject` call). The agent runtime injects the reminder and escalates to a forced call of that tool only if the model declines the turn.
-9. On a `resolve` invocation (`resolve <reason>` as a tool command, or the top-level `resolve` tool when tool commands are not mounted), the queued callback reruns the same rewrite set with `dryRun: false`, recomputes counts, and returns an error result if the live result no longer matches the preview (`stalePreview`). The current implementation compares replacement totals and per-file counts after the rerun; if the new run has already written different counts, the result is marked error.
+9. `resolve` reruns the rules with `dryRun: false` and `expectedPreview` set to the approved `previewId`. Before writing, the native layer compares a fingerprint of all matched paths, full source contents, replacement spans and replacement text. Only the checked, rendered changes are written.
 10.   On a non-stale apply, the callback returns `Applied N replacements in M files.` (in hashline mode followed by fresh `[path#tag]` snapshot headers re-recorded from the post-apply content); on discard (`reject <reason>`), the invocation returns a discard message without mutating files.
 
 ## Modes / Variants
 
 - Single file: preview or apply against one file.
 - Directory + optional glob: native scan walks the directory, then filters by compiled glob.
-- Multiple explicit paths/globs: wrapper unions them into one synthetic scope or runs per-target native calls when paths only meet at root.
+- Multiple explicit paths/globs: the wrapper passes a union scope or a list of roots to one native call. Overlapping roots visit each candidate path once.
 - Internal URL inputs: only file-writable schemes (`local://`); read-only and handler-written schemes are refused upfront. Native preview and apply read and write them through the URL filesystem, which redirects to their host files; the apply pass builds its own filesystem (no call signal) at the same tier. Approval is the highest write tier among the targeted schemes; hits are named by full URL and hashline snapshots bind to the located host file.
 - Preview mode: always the direct `ast_edit` tool result.
 - Apply mode: only reachable through the queued resolve callback — `resolve <reason>` or `reject <reason>` as a tool command, or the top-level `resolve`/`reject` tools when tool commands are not mounted — after a preview.
@@ -86,7 +86,7 @@ Shared AST pattern grammar and language catalog: see [`ast_grep`](./ast-grep.md#
 
 - Filesystem
    - Preview reads files and scans directories.
-   - Each native apply pass stages its changed files in memory before writing; a compute/overlap failure in that pass cannot partially mutate earlier files. Write failures or cancellation during the write loop can still leave earlier writes applied. Multi-target calls run separate passes, so a later target's failure does not roll back earlier targets.
+   - Apply stages all roots before the first write. Stale previews and matching errors leave every target unchanged. Writes are sequential: concurrent writers are not locked out, and a write failure or cancellation may leave earlier writes in place.
 - Session state (transcript, memory, jobs, checkpoints, registries)
    - Registers a non-forcing pending resolve invoker through `queueResolveHandler(...)`.
    - Surfaces a `SoftToolRequirement` (with the resolve reminder) while pending; the agent runtime escalates to a forced call of its `toolName` (`bash` while tool commands are mounted, `resolve` otherwise) only on non-compliance — no steering message and no per-preview forced tool choice.
@@ -122,13 +122,12 @@ Shared AST pattern grammar and language catalog: see [`ast_grep`](./ast-grep.md#
 - With `failOnParseError: false` (the wrapper always uses this), pattern compile failures and file parse failures become `parseErrors` instead of aborting the whole run.
 - If every rewrite pattern fails to compile, native `ast_edit` returns a successful zero-replacement result with `parseErrors` populated.
 - Files containing tree-sitter error nodes are skipped for rewriting; they do not get partial edits.
-- Apply can fail after a successful preview if the preview becomes stale. The resolve callback compares replacement totals and per-file counts and returns an error result rather than silently reporting success for a mismatched preview.
+- A changed match set or a changed file in the proposal makes the preview stale, even with the same number of matches. Run `ast_edit` again to review the new proposal.
 
 ## Notes
 
 - `ast_edit` does not expose the native `lang`, `strictness`, `selector`, `maxReplacements`, `failOnParseError`, or `timeoutMs` fields to the model. The runtime fixes the call shape to a preview-first, smart-strictness, best-effort parse mode.
 - Mixed-language scopes are supported: the native layer infers each candidate's language and compiles each rule per discovered language. A pattern that parses for only some languages rewrites those files and reports parse issues for incompatible languages.
 - Idempotency is not enforced. An identity rewrite such as `foo($A) -> foo($A)` still reports matching replacements in preview; apply skips the physical write when a file's resulting content is unchanged. Rewrites that keep matching their output can report replacements on repeated calls.
-- Rewrites are accumulated per file, then applied from the end of the file backward after an overlap check. Exact duplicate edits (same range and replacement) from multiple rules are counted once. Other overlapping edits abort apply; the dry-run preview does not perform that apply-time check.
+- Exact duplicate edits (same range and replacement) from multiple rules are counted once. Other overlapping edits abort staging during preview or apply.
 - Native rewrite rule order is by pattern-string sort, not by the original `ops` array order, because `normalize_rewrite_map(...)` sorts the `(pattern, rewrite)` pairs.
-- Preview/apply parity is validated by totals and per-file counts after the apply rerun, not by a byte-for-byte diff of every replacement payload.
