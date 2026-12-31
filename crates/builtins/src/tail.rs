@@ -920,16 +920,17 @@ mod chunks {
 			// if possible
 			while chunk.fill(reader)?.is_some() {
 				self.bytes += chunk.bytes as u64;
-				self.chunks.push_back(chunk.clone());
-	
-				if let Some(first) =
+				self.chunks.push_back(chunk);
+
+				// One large read can displace several short reads from the requested suffix.
+				let mut reusable = None;
+				while let Some(first) =
 					self.chunks.pop_front_if(|first| self.bytes - first.bytes as u64 > self.num_print)
 				{
-					chunk = first;
-					self.bytes -= chunk.bytes as u64;
-				} else {
-					*chunk = BytesChunk::new();
+					self.bytes -= first.bytes as u64;
+					reusable = Some(first);
 				}
+				chunk = reusable.unwrap_or_else(|| Box::new(BytesChunk::new()));
 			}
 	
 			// quit early if there are no chunks for example in case the pipe was empty
@@ -1255,7 +1256,19 @@ mod chunks {
 	
 	#[cfg(test)]
 	mod tests {
-		use crate::tail::chunks::{BUFFER_SIZE, BytesChunk};
+		use std::io::{BufReader, Read};
+
+		use crate::tail::chunks::{BUFFER_SIZE, BytesChunk, BytesChunkBuffer};
+
+		#[test]
+		fn prints_only_the_requested_suffix_after_short_reads() {
+			let input = b"a".as_slice().chain(b"b".as_slice()).chain(b"12345678".as_slice());
+			let mut chunks = BytesChunkBuffer::new(4);
+			chunks.fill(&mut BufReader::new(input)).unwrap();
+			let mut output = Vec::new();
+			chunks.print(&mut output).unwrap();
+			assert_eq!(output, b"5678");
+		}
 	
 		#[test]
 		fn test_bytes_chunk_from_when_offset_is_zero() {
