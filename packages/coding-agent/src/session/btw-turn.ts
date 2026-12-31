@@ -269,9 +269,10 @@ export async function runCheckpointedBtwTurn(
 					typeof message.content === "string"
 						? message.content
 						: message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+				// Older checkpoints used the ephemeral question wrapper for injected turns.
 				return (
 					text === question ||
-					text === prompt.render(btwUserPrompt, { question, inject: true }) ||
+					text === prompt.render(btwUserPrompt, { question, inject: true, persistent: true }) ||
 					text === prompt.render(btwUserPrompt, { question, inject: true })
 				);
 			});
@@ -308,7 +309,9 @@ export async function runCheckpointedBtwTurn(
 		args.signal.throwIfAborted();
 		let fragment = "";
 		turn = conversation.prompt(
-			args.inject ? prompt.render(btwUserPrompt, { question: args.question, inject: true }) : args.question,
+			args.inject
+				? prompt.render(btwUserPrompt, { question: args.question, inject: true, persistent: true })
+				: args.question,
 			{
 				images: args.images,
 				replyMaxBytes: Number.POSITIVE_INFINITY,
