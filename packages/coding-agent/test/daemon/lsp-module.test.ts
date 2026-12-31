@@ -9,9 +9,19 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as daemonClientModule from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
+import { lspModule } from "@oh-my-pi/pi-coding-agent/daemon/modules/lsp";
+import { DaemonStore } from "@oh-my-pi/pi-coding-agent/daemon/store";
+import { type UnitConnection, UnitTable } from "@oh-my-pi/pi-coding-agent/daemon/units";
 import type { DaemonClient, DaemonTunnel } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { encodeMessageFrame, MessageFramer } from "@oh-my-pi/pi-coding-agent/jsonrpc/message-framing";
-import { getOrCreateClient, holdSharedLsp, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import {
+	checkIdleClients,
+	getOrCreateClient,
+	holdSharedLsp,
+	sendNotification,
+	sendRequest,
+	shutdownAll,
+} from "@oh-my-pi/pi-coding-agent/lsp/client";
 import {
 	LSP_ACQUIRE_METHOD,
 	LSP_MODULE_KIND,
@@ -23,7 +33,8 @@ import {
 	muxServerKey,
 } from "@oh-my-pi/pi-coding-agent/lsp/mux/protocol";
 import { Process } from "@oh-my-pi/pi-natives";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { isAlive, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { attachTunnel } from "../fixtures/local-module-daemon";
 
 setDefaultTimeout(60_000);
 
@@ -173,6 +184,84 @@ async function connect(
 }
 
 describe("daemon lsp module", () => {
+	test("memory pressure reclaims only a detached, unreserved server with no outstanding requests", async () => {
+		const store = DaemonStore.open(path.join(cwd, "units.db"));
+		const table = new UnitTable({
+			store,
+			modules: [lspModule],
+			resumed: false,
+			leaseGraceMs: 0,
+			onLivenessChange() {},
+		});
+		const connection: UnitConnection = {
+			client: { connectionId: crypto.randomUUID(), pid: process.pid, build: "test" },
+			closed: false,
+			send() {},
+		};
+		const server = serverParams();
+		const reserve = async () => {
+			const reply = await table.call(connection, {
+				op: "call",
+				module: LSP_MODULE_KIND,
+				method: LSP_ACQUIRE_METHOD,
+				params: server,
+			});
+			return reply.result as LspAcquireResult;
+		};
+		await table.start();
+		try {
+			const { key, scope, token } = await reserve();
+			const opened = await table.open(connection, {
+				kind: LSP_MODULE_KIND,
+				key,
+				scope,
+				params: { ...server, spawnEnv: BASE_ENV },
+			});
+			const attach = (channel: string) =>
+				new LspSession(
+					attachTunnel(
+						{
+							attach: tunnel => table.attach(opened.unit.id, channel, tunnel),
+						},
+						connection.client,
+					),
+				);
+			const first = attach(token);
+			await first.initialize();
+			const pid = (await first.state()).pid;
+			first.send(encodeMessageFrame({ jsonrpc: "2.0", id: 90, method: "fake/echo", params: { hold: true } }));
+			await first.state();
+			first.close();
+			table.release(connection, opened.lease!);
+			await table.reclaimIdle(true);
+			const next = await reserve();
+			const second = attach(next.token);
+			await second.initialize();
+			second.notify("fake/release", {});
+			await second.request("fake/drain", {});
+			await table.reclaimIdle(true);
+			expect((await second.state()).pid).toBe(pid);
+			second.close();
+
+			const reserved = await reserve();
+			await table.reclaimIdle(true);
+			expect(isAlive(pid)).toBe(true);
+			await table.call(connection, {
+				op: "call",
+				module: LSP_MODULE_KIND,
+				method: LSP_UNRESERVE_METHOD,
+				params: reserved,
+			});
+			await table.reclaimIdle(false);
+			expect(isAlive(pid)).toBe(true);
+			await table.reclaimIdle(true);
+			expect(isAlive(pid)).toBe(false);
+		} finally {
+			await table.shutdown();
+			store.close();
+		}
+	});
+
 	test("a sequential session reuses the idle server: cached initialize, departed session's documents and late answers cleaned up", async () => {
 		const client = await daemon();
 		const server = serverParams();
@@ -305,6 +394,32 @@ describe("lsp client shared-server connector", () => {
 		harness.track(state.pid);
 		return state.ppid;
 	}
+
+	test.skipIf(process.platform === "win32")(
+		"a removed checkout releases its own server after the last request",
+		async () => {
+			await daemon();
+			const checkout = path.join(cwd, "worktree");
+			await fs.mkdir(checkout);
+			const primary = await getOrCreateClient(fixtureConfig, cwd);
+			const other = await getOrCreateClient(fixtureConfig, checkout);
+			const state = (await sendRequest(other, "fake/state", {})) as FakeState;
+			harness.track(state.pid);
+			const pending = sendRequest(other, "fake/echo", { value: "pending", hold: true });
+			await fs.rmdir(checkout);
+			await checkIdleClients();
+			await sendNotification(other, "fake/release", {});
+			expect(await pending).toEqual({ value: "pending" });
+
+			await checkIdleClients();
+			await waitFor(
+				() => Process.fromPid(state.pid)?.status() !== "running",
+				"removed checkout server to exit",
+				10_000,
+			);
+			expect(await sendRequest(primary, "fake/echo", { value: "live" })).toEqual({ value: "live" });
+		},
+	);
 
 	test("with the lsp module the server runs under the daemon; a failed open releases its reservation", async () => {
 		const client = await daemon();

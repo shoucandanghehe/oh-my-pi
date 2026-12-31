@@ -529,6 +529,7 @@ export class UnitTable {
 	/** Fds the previous image kept across the re-exec that no unit has claimed yet. */
 	readonly #inheritedFds = new Set<number>();
 	#holdIdleUntil = 0;
+	#reclaimTimer?: NodeJS.Timeout;
 	#shuttingDown = false;
 
 	constructor(options: UnitTableOptions) {
@@ -1108,6 +1109,8 @@ export class UnitTable {
 	 */
 	async prepareReexec(): Promise<void> {
 		this.#shuttingDown = true;
+		clearTimeout(this.#reclaimTimer);
+		this.#reclaimTimer = undefined;
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
 			if (this.#releaseForExit(entry)) continue;
@@ -1230,6 +1233,7 @@ export class UnitTable {
 	/** Stop everything except units that outlive the daemon; used by `shutdown`, the Windows `upgrade`, and daemon exit. */
 	async shutdown(): Promise<void> {
 		this.#shuttingDown = true;
+		clearTimeout(this.#reclaimTimer);
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
 			if (this.#releaseForExit(entry)) continue;
@@ -1784,6 +1788,49 @@ export class UnitTable {
 		}
 	}
 
+	/** Only poll while an unleased module is keeping a reusable process warm. */
+	#scheduleReclaim(): void {
+		if (this.#reclaimTimer || this.#shuttingDown) return;
+		this.#reclaimTimer = setTimeout(async () => {
+			try {
+				let pressure = false;
+				if (process.platform === "linux") {
+					// PSI's full avg10 measures time all runnable tasks stalled on memory.
+					// Drop warm caches at one second lost in ten, before sustained pressure triggers oomd.
+					const psi = await Bun.file("/proc/pressure/memory")
+						.text()
+						.catch(() => "");
+					pressure = Number(/^full avg10=([\d.]+)/m.exec(psi)?.[1]) >= 10;
+				}
+				await this.reclaimIdle(pressure);
+			} catch (error) {
+				logger.warn("Idle cache reclamation failed", { error: errorMessage(error) });
+			} finally {
+				this.#reclaimTimer = undefined;
+				for (const entry of this.#units.values()) {
+					if (entry.snapshot.idleAt !== undefined && entry.moduleRuntime?.unit?.shouldReclaimIdle) {
+						this.#scheduleReclaim();
+						break;
+					}
+				}
+			}
+		}, 5_000).unref();
+	}
+
+	async reclaimIdle(memoryPressure: boolean): Promise<void> {
+		if (this.#shuttingDown || Date.now() < this.#holdIdleUntil) return;
+		for (const entry of this.#units.values()) {
+			const unit = entry.moduleRuntime?.unit;
+			const timer = entry.idleTimer;
+			if (!unit?.shouldReclaimIdle || !timer || entry.snapshot.idleAt === undefined) continue;
+			if (Date.now() < (entry.idleNotBefore ?? 0) || this.#busy(entry)) continue;
+			if (!(await unit.shouldReclaimIdle(memoryPressure))) continue;
+			// A new lease invalidates the timer. Recheck reservations and tunnels after the filesystem lookup.
+			if (this.#shuttingDown || timer !== entry.idleTimer || entry.leases.size || this.#busy(entry)) continue;
+			await this.#stopEntry(entry, 2_000, memoryPressure ? "memory pressure" : "idle cache expired");
+		}
+	}
+
 	/** Arm or clear the idle timer from the unit's policy, leases, and in-flight work. */
 	#evaluateIdle(entry: UnitEntry): void {
 		const policy = entry.snapshot.policy;
@@ -1815,8 +1862,8 @@ export class UnitTable {
 		clearTimeout(entry.idleTimer);
 		const now = Date.now();
 		const at = Math.max(now + Math.max(0, policy.idleMs), this.#holdIdleUntil, entry.idleNotBefore ?? 0);
-		entry.idleNotBefore = undefined;
 		entry.snapshot.idleAt = at;
+		if (entry.moduleRuntime?.unit?.shouldReclaimIdle) this.#scheduleReclaim();
 		entry.idleTimer = setTimeout(() => {
 			entry.idleTimer = undefined;
 			entry.snapshot.idleAt = undefined;

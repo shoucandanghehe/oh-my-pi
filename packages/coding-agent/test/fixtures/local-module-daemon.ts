@@ -14,7 +14,7 @@ const SNAPSHOT = { id: "local-unit" } as UnitSnapshot;
 export const delivered = (): Promise<void> => Bun.sleep(0);
 
 /** An in-memory tunnel to `unit`; returns the client's end. */
-function attachTunnel(unit: ModuleUnit, client: ModuleClient): DaemonTunnel {
+export function attachTunnel(unit: Pick<ModuleUnit, "attach">, client: ModuleClient): DaemonTunnel {
 	const encoder = new TextEncoder();
 	let toUnit: ((chunk: Uint8Array) => void) | undefined;
 	let toClient: ((chunk: Uint8Array) => void) | undefined;

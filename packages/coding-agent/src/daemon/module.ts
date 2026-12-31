@@ -114,6 +114,8 @@ export interface ModuleUnit {
 	ready: Promise<void>;
 	/** In-flight work; a busy unit is never idle-stopped or evicted. */
 	busy(): boolean;
+	/** Whether an idle cache can be dropped before its normal reuse deadline. */
+	shouldReclaimIdle?(memoryPressure: boolean): Promise<boolean>;
 	/** A client attached. `channel` selects a sub-stream when the unit has several. */
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void | Promise<void>;
 	/** A lease was released or its connection closed. */

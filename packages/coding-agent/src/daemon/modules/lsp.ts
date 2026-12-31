@@ -14,7 +14,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { encodeMessageFrame, MessageFramer } from "../../jsonrpc/message-framing";
 import {
 	LSP_ACQUIRE_METHOD,
@@ -359,7 +359,20 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	busy(): boolean {
-		return this.#sessions.size > 0;
+		return this.#sessions.size > 0 || reservations.has(this.#slot);
+	}
+
+	async shouldReclaimIdle(memoryPressure: boolean): Promise<boolean> {
+		if (!memoryPressure) {
+			try {
+				await fs.stat(this.#cwd);
+				return false;
+			} catch (error) {
+				if (!isEnoent(error)) return false;
+			}
+		}
+		// A departed session may still have requests awaiting cancellation acknowledgements.
+		return this.#initializedSent && this.#pending.size === 0 && this.available;
 	}
 
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void {

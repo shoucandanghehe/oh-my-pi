@@ -122,7 +122,7 @@ const INIT_FAILURE_BACKOFF_MS = 3 * 60 * 1000;
 const initFailures = new Map<string, { at: number; message: string }>();
 const READER_EXIT_GRACE_MS = 100;
 
-// Idle timeout configuration (disabled by default)
+// A null override leaves the workspace's idle timeout in effect.
 let idleTimeoutMs: number | null = null;
 let idleCheckInterval: NodeJS.Timeout | null = null;
 const IDLE_CHECK_INTERVAL_MS = 60 * 1000;
@@ -359,55 +359,26 @@ export function isIdleClient(client: LspClient, now: number, timeoutMs: number):
 	return now - client.lastActivity > timeoutMs;
 }
 
-function hasConfiguredIdleTimeout(client?: LspClient): boolean {
-	if (idleTimeoutMs && idleTimeoutMs > 0) return true;
-	if (client) {
-		const timeoutMs = getIdleTimeoutMs(client.cwd);
-		if (timeoutMs && timeoutMs > 0) return true;
-	}
-	for (const c of clients.values()) {
-		const timeoutMs = getIdleTimeoutMs(c.cwd);
-		if (timeoutMs && timeoutMs > 0) return true;
-	}
-	return false;
-}
-
-function maybeStartIdleChecker(client?: LspClient): void {
-	if (hasConfiguredIdleTimeout(client)) {
-		startIdleChecker();
-	}
-}
-
-/**
- * Reconcile the background idle checker interval against currently configured timeouts.
- * Starts the checker if any registered client or workspace has a positive timeout,
- * or stops it if none do.
- */
+/** A deleted checkout also needs cleanup when the user disabled time-based eviction. */
 export function reconcileIdleChecker(): void {
-	if (hasConfiguredIdleTimeout()) {
-		startIdleChecker();
-	} else {
-		stopIdleChecker();
-	}
+	if (clients.size) startIdleChecker();
+	else stopIdleChecker();
 }
 
-function maybeStopIdleChecker(): void {
-	if (!hasConfiguredIdleTimeout()) {
-		stopIdleChecker();
-	}
-}
-
-/**
- * Sweeps all registered LSP clients against their workspace idle timeout.
- * Exported for tests.
- */
+/** Release idle clients and clients whose checkout disappeared, leaving other workspaces alone. */
 export async function checkIdleClients(): Promise<void> {
 	const now = Date.now();
 	for (const [key, client] of Array.from(clients.entries())) {
-		const timeoutMs = idleTimeoutMs ?? getIdleTimeoutMs(client.cwd);
-		if (timeoutMs && timeoutMs > 0 && isIdleClient(client, now, timeoutMs)) {
-			await shutdownClient(key);
+		if (client.pendingRequests.size) continue;
+		const lastActivity = client.lastActivity;
+		const missing = await fs.stat(client.cwd).then(() => false, isEnoent);
+		// The checkout can be recreated and a new client published while the stat is in flight.
+		if (clients.get(key) !== client || client.lastActivity !== lastActivity || client.pendingRequests.size) continue;
+		if (!missing) {
+			const timeoutMs = idleTimeoutMs ?? getIdleTimeoutMs(client.cwd);
+			if (!timeoutMs || timeoutMs <= 0 || !isIdleClient(client, now, timeoutMs)) continue;
 		}
+		await shutdownClientInstance(client);
 	}
 }
 
@@ -416,7 +387,7 @@ function startIdleChecker(): void {
 	idleCheckInterval = logger.withoutContext(() =>
 		setInterval(() => {
 			void checkIdleClients();
-		}, IDLE_CHECK_INTERVAL_MS),
+		}, IDLE_CHECK_INTERVAL_MS).unref(),
 	);
 }
 
@@ -1726,8 +1697,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
  *
  * `reload *` re-reads config from disk. Identity-aware keys make a changed
  * server resolve to a fresh client, but the process spawned from the old
- * config would stay registered and running — the idle checker that would
- * eventually reap it is opt-in and off by default.
+ * config would stay registered and running until it idles out.
  */
 export function shutdownStaleClients(
 	cwd: string,
@@ -1854,7 +1824,6 @@ export async function getOrCreateClient(
 	const existingClient = clients.get(key);
 	if (existingClient && !invalidatedClientKeys.has(key)) {
 		existingClient.lastActivity = Date.now();
-		maybeStartIdleChecker(existingClient);
 		return existingClient;
 	}
 
@@ -1879,7 +1848,6 @@ export async function getOrCreateClient(
 		const clientAfterReload = clients.get(key);
 		if (clientAfterReload && !invalidatedClientKeys.has(key)) {
 			clientAfterReload.lastActivity = Date.now();
-			maybeStartIdleChecker(clientAfterReload);
 			return clientAfterReload;
 		}
 		const lockAfterReload = clientLocks.get(key);
@@ -1976,7 +1944,7 @@ export async function getOrCreateClient(
 				stderr ? `LSP server exited (code ${code}): ${stderr}` : `LSP server exited unexpectedly (code ${code})`,
 			);
 			if (clients.get(key) === client) clients.delete(key);
-			maybeStopIdleChecker();
+			reconcileIdleChecker();
 			client.resolveProjectLoaded();
 			client.watchedFiles?.close();
 
@@ -2036,7 +2004,7 @@ export async function getOrCreateClient(
 				throw new Error(`LSP configuration was superseded during initialization: ${config.command}`);
 			}
 			clients.set(key, client);
-			maybeStartIdleChecker(client);
+			startIdleChecker();
 			initFailures.delete(key);
 			return client;
 		} catch (err) {
@@ -2853,7 +2821,7 @@ async function waitForExit(client: LspClient, timeoutMs: number): Promise<boolea
  */
 export async function shutdownClientInstance(client: LspClient): Promise<boolean> {
 	if (clients.get(client.name) === client) clients.delete(client.name);
-	maybeStopIdleChecker();
+	reconcileIdleChecker();
 
 	const err = new Error("LSP client shutdown");
 	for (const pending of Array.from(client.pendingRequests.values())) {
@@ -2874,7 +2842,7 @@ export async function shutdownClientInstance(client: LspClient): Promise<boolean
 	const exited = await waitForExit(client, EXIT_TIMEOUT_MS);
 	if (!exited && !clients.has(client.name)) {
 		clients.set(client.name, client);
-		maybeStartIdleChecker(client);
+		startIdleChecker();
 	}
 	return exited;
 }
