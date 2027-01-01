@@ -3623,10 +3623,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable("passive-job-result") ||
 			this.yieldQueue.hasDeliverable("passive-job-notify");
-		// Passive asides (`deliverAs: "aside"`) also end an interruptible `wait`
-		// instead of sitting behind it. Deferred wakes are not peeked: no
-		// boundary injection would drain them. Foreground tools are unaffected.
-		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
+		// Passive asides and approved BTW summaries end an interruptible `wait`.
+		// Deferred wakes are not peeked: no boundary injection would drain them.
+		this.agent.hasQueuedAsides = () =>
+			this.#irc.hasAsides() || this.yieldQueue.hasDeliverable(BTW_SUMMARY_MESSAGE_TYPE);
 		this.agent.setAsideMessageProvider(boundary => {
 			// A passive result not yet presented when the final answer is ready belongs
 			// to explicit wait/proc inspection, not another model call at the stop boundary.

@@ -407,6 +407,22 @@ describe("AgentSession queued steer delivery", () => {
 		});
 	}
 
+	it("an approved BTW summary wakes an interruptible wait and reaches the next model call", async () => {
+		const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "received"]);
+		const tool = await pauseTool(session, { interruptible: true });
+		const summary = "The benchmark finished in 42 seconds";
+		const run = session.prompt("start");
+		try {
+			await tool.started();
+			const receipt = session.publishBtwSummary({ threadKey: "bench", threadTitle: "Timing", summary });
+			await withTimeout(Promise.all([tool.aborted, receipt]), 2_000, "BTW summary stuck behind wait");
+		} finally {
+			tool.release();
+			await run;
+		}
+		expect(sent(mock, 1)).toContain(summary);
+	});
+
 	it("a second empty Enter while the interrupt's continuation prepares its request does not interrupt it again", async () => {
 		const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "answered"]);
 		const tool = await pauseTool(session);

@@ -72,6 +72,7 @@
 
 ### Fixed
 
+- Approved BTW summaries now wake Main from `wait` while background jobs keep running.
 - Tool commands such as `lsp` already running in a Bash background job now finish normally when the foreground command returns.
 - Pasted and named secret references keep working across tool calls. Codex WebSockets verify references on each request and send only new input when the masked prefix still matches.
 - LSP finds nested Cargo projects and keeps session language servers available across linked worktrees. Symbol positions now respect case.
